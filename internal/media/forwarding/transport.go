@@ -18,12 +18,12 @@ import (
 	"github.com/livekit/livekit-server/pkg/sfu/ccutils"
 	"github.com/livekit/livekit-server/pkg/sfu/pacer"
 	"github.com/livekit/livekit-server/pkg/sfu/streamallocator"
+	packetpacer "github.com/livekit/mediatransportutil/pkg/pacer"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/pion/interceptor"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
-	"github.com/pion/transport/v5/packetio"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -74,7 +74,7 @@ func NewTransport(options TransportOptions) (_ *Transport, err error) {
 	}()
 	codec := options.Source.Codec()
 	media := &webrtc.MediaEngine{}
-	if err = media.RegisterCodec(codec, webrtc.RTPCodecTypeVideo); err != nil {
+	if err = registerVideoCodec(media, codec); err != nil {
 		return nil, err
 	}
 	if options.Audio != nil {
@@ -95,21 +95,7 @@ func NewTransport(options TransportOptions) (_ *Transport, err error) {
 	if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
 		settings.LoggerFactory = diagnostics.PionLoggerFactory("connectionId", diagnostics.ID(options.ConnectionID))
 	}
-	settings.BufferFactory = func(kind packetio.BufferPacketType, ssrc uint32) io.ReadWriteCloser {
-		if kind == packetio.RTCPBufferPacket {
-			if reader := factory.GetRTCPReader(ssrc); reader != nil {
-				return reader
-			}
-		}
-		// Preserve stock Pion SRTP/SRTCP bounds for unclaimed streams, including audio.
-		input := &packetBuffer{Buffer: packetio.NewBuffer()}
-		limit := 1_000_000
-		if kind == packetio.RTCPBufferPacket {
-			limit = 100_000
-		}
-		input.SetLimitSize(limit)
-		return input
-	}
+	settings.BufferFactory = packetBufferFactory(factory)
 	registry := &interceptor.Registry{}
 	// LiveKit records actual paced sends and owns this extension's sequence space.
 	if err = media.RegisterHeaderExtension(webrtc.RTPHeaderExtensionCapability{
@@ -118,8 +104,14 @@ func NewTransport(options TransportOptions) (_ *Transport, err error) {
 		return nil, err
 	}
 	// DownTrack owns video retransmission; registering default NACK interceptors
-	// here would create a second responder. Pion still owns normal RTCP reports.
-	if err = webrtc.ConfigureRTCPReports(registry); err != nil {
+	// here would create a second responder. Pion schedules reports, while the
+	// DownTrack supplies its projected video clock and matching RTT state.
+	if err = configureRTCPReports(registry, func(ssrc uint32) *sfu.DownTrack {
+		if transport.Output.SSRC() == ssrc {
+			return transport.Output.DownTrack
+		}
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	transport.PC, err = webrtc.NewAPI(webrtc.WithMediaEngine(media),
@@ -135,10 +127,7 @@ func NewTransport(options TransportOptions) (_ *Transport, err error) {
 	})
 	transport.estimator.SetBWEListener(transport)
 	transport.prober = ccutils.NewProber(ccutils.ProberParams{Listener: transport, Logger: log})
-	// Match LiveKit's send-side BWE default: a reduced estimate must not throttle
-	// already-encoded frames into a stale backlog after the writer recovers.
-	transport.pacer = newBoundedPacer(pacer.NewNoQueue(log, nil),
-		log, options.Source.maxPackets)
+	transport.pacer = newPacedQueue(log, options.Source.maxPackets, options.InitialBitrate)
 	transport.pacer.sender = pacer.NewBase(log, transport.estimator)
 	transport.pacer.SetPacerProbeObserverListener(transport)
 	track, err := sfu.NewDownTrack(sfu.DownTrackParams{
@@ -154,6 +143,7 @@ func NewTransport(options TransportOptions) (_ *Transport, err error) {
 	}
 	transport.Output = NewOutput(track, int64(options.InitialBitrate))
 	transport.Output.feedbackObserved = transport.observed.Load
+	transport.Output.congestionState = transport.estimator.CongestionState
 	track.Receiver().(*outputReceiver).output = transport.Output
 	transport.Output.onActivity = transport.mediaActivity
 	transport.Output.onDemandChanged = options.OnDemandChanged
@@ -279,6 +269,13 @@ func (transport *Transport) TargetBitrate() (int, bool) {
 	return int(transport.target.Load()), transport.observed.Load()
 }
 
+func (transport *Transport) BandwidthLimited() bool {
+	transport.mu.Lock()
+	defer transport.mu.Unlock()
+	return transport.Output.BandwidthLimited() || (transport.probe.Id == ccutils.ProbeClusterIdInvalid &&
+		transport.estimator.CongestionState() == bwe.CongestionStateCongested)
+}
+
 func (transport *Transport) RequiredActiveCount() int {
 	state := transport.Output.State()
 	highest := state.Target
@@ -301,6 +298,9 @@ func (transport *Transport) Egress() EgressStats {
 }
 
 func (transport *Transport) refreshBudgetLocked() {
+	if transport.probe.Id == ccutils.ProbeClusterIdInvalid || transport.probe.Result.EndTime != 0 {
+		transport.pacer.SetBitrate(int(transport.target.Load()))
+	}
 	transport.Output.SetBudget(transport.target.Load())
 }
 
@@ -341,11 +341,13 @@ func (transport *Transport) OnTransportCCFeedback(_ *sfu.DownTrack, packet *rtcp
 }
 
 // HandleTWCCFeedback invokes this synchronously under the transport's event
-// lock. Congestion can reduce committed capacity; only a valid completed probe
-// can increase it. Warning/clear transitions can carry the estimator's initial
-// ceiling, especially while a probe is pending, rather than a new measurement.
+// lock. Like LiveKit's allocator, retain committed capacity while a recovery
+// probe is sending or settling; its congestion ends exploration in driveProbeLocked.
+// Outside that probe, congestion can reduce capacity; only a valid completed
+// probe can increase it. Warning/clear transitions are not capacity measurements.
 func (transport *Transport) OnCongestionStateChange(_, state bwe.CongestionState, capacity int64) {
-	if state == bwe.CongestionStateCongested && capacity > 0 && capacity < transport.target.Load() {
+	if transport.probe.Id == ccutils.ProbeClusterIdInvalid &&
+		state == bwe.CongestionStateCongested && capacity > 0 && capacity < transport.target.Load() {
 		transport.target.Store(capacity)
 	}
 }
@@ -405,7 +407,8 @@ func (transport *Transport) driveProbeLocked() {
 		return
 	}
 	if transport.probe.Id != ccutils.ProbeClusterIdInvalid {
-		if transport.probe.Result.EndTime == 0 && (!transport.paddingReady ||
+		demand, _ := transport.Output.probeDemand()
+		if transport.probe.Result.EndTime == 0 && (!transport.paddingReady || demand <= 0 ||
 			transport.estimator.CongestionState() != bwe.CongestionStateNone || transport.estimator.ProbeClusterIsGoalReached() ||
 			time.Since(transport.probe.CreatedAt) >= transport.probe.Goal.Duration) {
 			transport.stopProbeLocked()
@@ -485,12 +488,16 @@ type EgressStats struct {
 	Packets, RTPBytes, DroppedPackets uint64
 }
 
-// LiveKit's queue has no capacity limit. Only these bounded tickets enter it;
-// the original packet remains ours until a ticket sends or Stop retires it.
+const pacingHeadroom = 1.5
+
+// The SDK owns packet timing; bounded tickets keep original packet ownership
+// here until a ticket sends or Stop retires it. SFU's unpaced writer assumes
+// already-paced input, which does not hold for locally encoded whole frames.
 type boundedPacer struct {
-	pacer.Pacer
+	packetpacer.Pacer
 	sender  *pacer.Base
 	recycle *pacer.Base
+	bitrate atomic.Int64
 	mu      sync.Mutex
 	pending map[*pacedPacket]struct{}
 	limit   int
@@ -501,9 +508,26 @@ type boundedPacer struct {
 	last    atomic.Int64
 }
 
-func newBoundedPacer(packetPacer pacer.Pacer, log logger.Logger, limit int) *boundedPacer {
+func newPacedQueue(log logger.Logger, limit, bitrate int) *boundedPacer {
+	// A 3 ms service interval spreads native frame bursts across shallow network
+	// queues; retain Pion's 1.5 pacing headroom. The SDK's 200 ms drain target
+	// prevents a stale low estimate from trapping already encoded frames for
+	// seconds; this is not a network latency promise.
+	queue := newBoundedPacer(packetpacer.NewPacerLeakyBucket(3*time.Millisecond,
+		int(float64(bitrate)*pacingHeadroom), 200*time.Millisecond, log), log, limit)
+	queue.bitrate.Store(int64(bitrate))
+	return queue
+}
+
+func newBoundedPacer(packetPacer packetpacer.Pacer, log logger.Logger, limit int) *boundedPacer {
+	packetPacer.Start()
 	return &boundedPacer{Pacer: packetPacer, sender: pacer.NewBase(log, nil), recycle: pacer.NewBase(log, nil),
 		pending: make(map[*pacedPacket]struct{}), limit: limit}
+}
+
+func (queue *boundedPacer) SetBitrate(bitrate int) {
+	queue.bitrate.Store(int64(bitrate))
+	queue.Pacer.SetBitrate(int(float64(bitrate) * pacingHeadroom))
 }
 
 func (queue *boundedPacer) Enqueue(packet *pacer.Packet) {
@@ -516,10 +540,16 @@ func (queue *boundedPacer) Enqueue(packet *pacer.Packet) {
 	}
 	ticket := &pacedPacket{owner: queue, packet: packet}
 	queue.pending[ticket] = struct{}{}
-	proxy := pacer.PacketFactory.Get().(*pacer.Packet)
-	// The library uses the byte count to pace; it never owns a reference to the
-	// pooled payload/header that Stop can release before this ticket is visited.
-	*proxy = pacer.Packet{HeaderSize: packet.HeaderSize + len(packet.Payload), WriteStream: ticket}
+	// The SDK reads the cloned header and payload length, then writes through the
+	// ticket. Only our sender reads payload bytes or assigns TWCC identity;
+	// cancellation can release its pools before the scheduling ticket is visited.
+	header := packet.Header.Clone()
+	proxy := &packetpacer.Packet{Header: &header, Payload: packet.Payload, Writer: ticket.WriteRTP}
+	// The SDK counts header and payload, but omits RTP padding. This proxy is
+	// only a scheduling ticket; the original packet owns serialization below.
+	if header.PaddingSize > 0 {
+		proxy.Payload = make([]byte, len(packet.Payload)+int(header.PaddingSize))
+	}
 	queue.mu.Unlock()
 	queue.Pacer.Enqueue(proxy)
 }
@@ -537,7 +567,7 @@ func (queue *boundedPacer) cancelProbes(id ccutils.ProbeClusterId) {
 		if ticket.packet != nil && ticket.packet.IsProbe && ticket.packet.ProbeClusterId == id {
 			packets = append(packets, ticket.packet)
 			ticket.packet = nil
-			// The header-free proxy still occupies the library queue. Keep its
+			// The scheduling proxy still occupies the library queue. Keep its
 			// admission slot charged until that proxy is actually dequeued.
 		}
 	}
@@ -554,9 +584,11 @@ func (queue *boundedPacer) SetPacerProbeObserverListener(listener pacer.PacerPro
 
 func (queue *boundedPacer) StartProbeCluster(info ccutils.ProbeClusterInfo) {
 	queue.sender.StartProbeCluster(info)
+	queue.Pacer.SetBitrate(int(float64(info.Goal.DesiredBps) * pacingHeadroom))
 }
 
 func (queue *boundedPacer) EndProbeCluster(id ccutils.ProbeClusterId) ccutils.ProbeClusterInfo {
+	queue.Pacer.SetBitrate(int(float64(queue.bitrate.Load()) * pacingHeadroom))
 	return queue.sender.EndProbeCluster(id)
 }
 
@@ -612,9 +644,6 @@ func (ticket *pacedPacket) WriteRTP(*rtp.Header, []byte) (int, error) {
 	if packet == nil {
 		return 0, io.ErrClosedPipe
 	}
-	if packet.Header.Padding {
-		packet.WriteStream = pionPaddingWriter{packet.WriteStream}
-	}
 	written, err := queue.sender.SendPacket(packet)
 	if err == nil && written > 0 {
 		queue.packets.Add(1)
@@ -625,18 +654,6 @@ func (ticket *pacedPacket) WriteRTP(*rtp.Header, []byte) (int, error) {
 }
 
 func (*pacedPacket) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
-
-// LiveKit's padding payload already includes its trailing padding bytes. Keep
-// that size for pacing/BWE, but let Pion serialize the padding exactly once.
-type pionPaddingWriter struct{ webrtc.TrackLocalWriter }
-
-func (writer pionPaddingWriter) WriteRTP(header *rtp.Header, payload []byte) (int, error) {
-	padding := int(header.PaddingSize)
-	if padding == 0 || padding > len(payload) {
-		return 0, errors.New("invalid forwarding padding")
-	}
-	return writer.TrackLocalWriter.WriteRTP(header, payload[:len(payload)-padding])
-}
 
 type closedPacketWriter struct{}
 

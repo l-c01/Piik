@@ -66,6 +66,13 @@ const opaqueIdSchema = z
   .max(128)
   .regex(/^[A-Za-z0-9_-]+$/);
 
+const coPlayGrantSchema = z.object({
+  endpointId: z.string().regex(/^[0-9a-f]{32}$/),
+}).strict();
+const coPlayParticipantSchema = z.object({ peerId: opaqueIdSchema }).strict();
+export type CoPlayGrant = z.infer<typeof coPlayGrantSchema>;
+export type CoPlayParticipant = z.infer<typeof coPlayParticipantSchema>;
+
 const chatPayloadSchema = z.object({ kind: z.literal("chat"),
   text: z.string().min(1).max(MAX_CHAT_CODE_POINTS * 2)
     .refine(value => normalizeChatText(value) === value) }).strict();
@@ -109,29 +116,6 @@ const activeMediaRouteUpstreamSchema = z.discriminatedUnion("kind", [
   sfuMediaRouteUpstreamSchema,
 ]);
 
-export const participantPresenceEntrySchema = z.discriminatedUnion("role", [
-  z
-    .object({
-      role: z.literal("host"),
-      peerId: opaqueIdSchema,
-      displayName: displayNameSchema,
-      upstream: z.object({ kind: z.literal("none") }).strict(),
-    })
-    .strict(),
-  z
-    .object({
-      role: z.literal("viewer"),
-      peerId: opaqueIdSchema,
-      displayName: displayNameSchema,
-      upstream: mediaRouteUpstreamSchema,
-      mediaReady: z.literal(true).optional(),
-    })
-    .strict(),
-]);
-export type ParticipantPresenceEntry = z.infer<
-  typeof participantPresenceEntrySchema
->;
-
 export const viewerPresenceEntrySchema = z
   .object({
     role: z.literal("viewer"),
@@ -142,6 +126,21 @@ export const viewerPresenceEntrySchema = z
   })
   .strict();
 export type ViewerPresenceEntry = z.infer<typeof viewerPresenceEntrySchema>;
+
+export const participantPresenceEntrySchema = z.discriminatedUnion("role", [
+  z
+    .object({
+      role: z.literal("host"),
+      peerId: opaqueIdSchema,
+      displayName: displayNameSchema,
+      upstream: z.object({ kind: z.literal("none") }).strict(),
+    })
+    .strict(),
+  viewerPresenceEntrySchema,
+]);
+export type ParticipantPresenceEntry = z.infer<
+  typeof participantPresenceEntrySchema
+>;
 
 const tokenSchema = z
   .string()
@@ -222,6 +221,8 @@ export const routePolicySchema = z
   })
   .strict();
 export type RoutePolicy = z.infer<typeof routePolicySchema>;
+export const viewerRoutePreferenceSchema = z.enum(["auto", "p2p", "sfu"]);
+export type ViewerRoutePreference = z.infer<typeof viewerRoutePreferenceSchema>;
 export const DEFAULT_ROUTE_POLICY = {
   peerOnly: false,
   topologyOptimization: true,
@@ -233,7 +234,17 @@ export const runtimeCapabilitiesSchema = z.object({
   sfuOnly: z.boolean().optional(),
   natPrediction: z.boolean().default(false),
   roomInteractions: z.boolean().default(false),
+  roomVoice: z.boolean().default(false),
+  roomVoiceListeningPresence: z.boolean().default(false),
+  roomVoiceBitrate: z.boolean().optional(),
+  relayVolunteer: z.boolean().default(false),
+  roomRelayCapacity: z.boolean().optional(),
+  roomReactionIds: z.array(z.string().max(32).regex(/^[a-z][a-z0-9-]*$/)).max(64).optional(),
   hostRoomSession: z.boolean().default(false),
+  remoteInput: z.boolean().default(false),
+  viewerRouteSelection: z.boolean().default(false),
+  audioPresence: z.boolean().default(false),
+  coPlayPresence: z.boolean().default(false),
 });
 export type RuntimeCapabilities = z.infer<typeof runtimeCapabilitiesSchema>;
 
@@ -315,7 +326,7 @@ const sessionDescriptionSchema = z
   })
   .strict();
 
-const iceCandidateSchema = z
+export const iceCandidateSchema = z
   .object({
     candidate: z.string().max(4096),
     sdpMid: z.string().max(128).nullable().optional(),
@@ -323,6 +334,51 @@ const iceCandidateSchema = z
     usernameFragment: z.string().max(256).nullable().optional(),
   })
   .strict();
+
+export const voiceDescriptionSchema = z.object({
+  revision: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  sdp: sessionDescriptionSchema,
+  tracks: z.array(z.object({ mid: z.string().min(1).max(128), publicationId: opaqueIdSchema }).strict())
+    .max(MAX_PARTICIPANTS_PER_ROOM_LIMIT * 2),
+}).strict();
+export type VoiceDescription = z.infer<typeof voiceDescriptionSchema>;
+
+const voiceSignalShape = {
+  connectionId: opaqueIdSchema,
+  description: voiceDescriptionSchema.optional(),
+  candidate: iceCandidateSchema.optional(),
+  renegotiate: z.literal(true).optional(),
+};
+export const roomVoiceCommandSchema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("join") }).strict(),
+  z.object({ action: z.literal("leave") }).strict(),
+  z.object({ action: z.literal("publish") }).strict(),
+  z.object({ action: z.literal("unpublish"), publicationId: opaqueIdSchema }).strict(),
+  z.object({ action: z.literal("deafen"), deafened: z.boolean() }).strict(),
+  z.object({ action: z.literal("bitrate"), bitrate: maxAudioBitrateSchema }).strict(),
+]);
+export type RoomVoiceCommand = z.infer<typeof roomVoiceCommandSchema>;
+export const roomVoiceStateSchema = z.object({
+  type: z.literal("room-voice-state"),
+  bitrate: maxAudioBitrateSchema.optional(),
+  revision: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  enabled: z.boolean(),
+  hostPeerId: opaqueIdSchema.nullable(),
+  members: z.array(z.object({ peerId: opaqueIdSchema, connected: z.boolean(), joined: z.boolean(),
+    upstream: mediaRouteUpstreamSchema, publicationId: opaqueIdSchema.optional(), deafened: z.boolean().optional() }).strict())
+    .max(MAX_PARTICIPANTS_PER_ROOM_LIMIT),
+  publications: z.array(z.object({ id: opaqueIdSchema, peerId: opaqueIdSchema }).strict())
+    .max(MAX_PARTICIPANTS_PER_ROOM_LIMIT),
+  connections: z.array(z.object({ connectionId: opaqueIdSchema, parentPeerId: opaqueIdSchema.optional(),
+    childPeerId: opaqueIdSchema, transport: z.enum(["peer", "sfu"]), pending: z.boolean(),
+    revision: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+    send: z.array(opaqueIdSchema).max(MAX_PARTICIPANTS_PER_ROOM_LIMIT),
+    receive: z.array(opaqueIdSchema).max(MAX_PARTICIPANTS_PER_ROOM_LIMIT),
+  }).strict()).max(MAX_PARTICIPANTS_PER_ROOM_LIMIT + 1),
+  unavailable: z.array(opaqueIdSchema).max(MAX_PARTICIPANTS_PER_ROOM_LIMIT),
+}).strict();
+export type RoomVoiceState = z.infer<typeof roomVoiceStateSchema>;
+export type VoiceConnection = RoomVoiceState["connections"][number];
 
 export const punchPredictionSchema = z.object({
   address: z.ipv4(),
@@ -430,6 +486,7 @@ export const routeDemandReasonSchema = z.enum([
   "direct-convergence",
   "quality-convergence",
   "root-convergence",
+  "publication-attach",
 ]);
 export type RouteDemandReason = z.infer<typeof routeDemandReasonSchema>;
 
@@ -503,12 +560,12 @@ const routeDiagnosticChildSchema = z
       .number()
       .int()
       .min(0)
-      .max(MAX_ENDPOINT_MEDIA_COPY_CAPACITY),
+      .max(MAX_VIEWERS_PER_ROOM_LIMIT),
     childCount: z
       .number()
       .int()
       .min(0)
-      .max(MAX_ENDPOINT_MEDIA_COPY_CAPACITY),
+      .max(MAX_VIEWERS_PER_ROOM_LIMIT),
     demandAgeMs: routeDiagnosticDurationSchema,
     queueWaitMs: routeDiagnosticDurationSchema,
     candidateStartMs: routeDiagnosticDurationSchema,
@@ -583,7 +640,7 @@ export const participantRouteAssignmentSchema = z
     upstream: mediaRouteUpstreamSchema,
     childPeerIds: z
       .array(opaqueIdSchema)
-      .max(MAX_ENDPOINT_MEDIA_COPY_CAPACITY)
+      .max(MAX_VIEWERS_PER_ROOM_LIMIT)
       .refine((peerIds) => new Set(peerIds).size === peerIds.length),
     sfuPublicationGeneration: sfuPublicationGenerationSchema.nullable(),
   })
@@ -863,6 +920,7 @@ const authenticateMessageSchema = z.discriminatedUnion("role", [
       clientId: opaqueIdSchema,
       viewerGrant: viewerGrantSchema.optional(),
       viewerPassword: viewerPasswordSchema.optional(),
+      routePreference: viewerRoutePreferenceSchema.optional(),
       displayName: displayNameSchema.optional(),
       viewerPresence: z.literal(true).optional(),
     })
@@ -876,6 +934,25 @@ const signalingChallengeSequenceSchema = z
   .max(Number.MAX_SAFE_INTEGER);
 
 export const clientMessageSchema = z.union([
+  z.object({ type: z.literal("set-relay-volunteer"), enabled: z.boolean(),
+    capacity: z.number().int().min(0).max(MAX_VIEWERS_PER_ROOM_LIMIT),
+    settings: z.boolean().optional(), physicalCapacity: z.number().int().min(0).max(MAX_VIEWERS_PER_ROOM_LIMIT).optional(),
+  }).strict().refine(value => Boolean(value.settings) === (value.physicalCapacity !== undefined)),
+  z.object({ type: z.literal("subscribe-room-voice"), deafened: z.boolean().optional(), bitrate: z.literal(true).optional() }).strict(),
+  z.object({ type: z.literal("room-voice-command"), command: roomVoiceCommandSchema }).strict(),
+  z.object({ type: z.literal("room-voice-signal"), ...voiceSignalShape }).strict()
+    .refine(value => Number(!!value.description) + Number(!!value.candidate) + Number(!!value.renegotiate) === 1),
+  z.object({ type: z.literal("room-voice-transport"), connectionId: opaqueIdSchema,
+    state: z.enum(["connected", "failed"]) }).strict(),
+  z.object({ type: z.literal("set-viewer-route-preference"), preference: viewerRoutePreferenceSchema }).strict(),
+  z.object({ type: z.literal("subscribe-audio-presence") }).strict(),
+  z.object({ type: z.literal("subscribe-co-play-presence") }).strict(),
+  z.object({ type: z.literal("set-co-play-presence"), shareGeneration: opaqueIdSchema,
+    grants: z.array(coPlayGrantSchema).max(MAX_VIEWERS_PER_ROOM_LIMIT)
+      .refine(grants => new Set(grants.map(grant => grant.endpointId)).size === grants.length) }).strict(),
+  z.object({ type: z.literal("set-audio-presence"), shareGeneration: opaqueIdSchema, available: z.boolean() }).strict(),
+  z.object({ type: z.literal("subscribe-remote-input"), endpointId: z.string().regex(/^[0-9a-f]{32}$/).optional(),
+    secret: z.string().regex(/^[0-9a-f]{64}$/).optional() }).strict(),
   z.object({ type: z.literal("subscribe-room-interactions") }).strict(),
   z.object({ type: z.literal("send-room-interaction"), requestId: opaqueIdSchema,
     payload: interactionPayloadSchema }).strict(),
@@ -1053,6 +1130,21 @@ const authenticatedMessageSchema = z.union([
 ]);
 
 export const serverMessageSchema = z.union([
+  z.object({ type: z.literal("relay-volunteer"), enabled: z.boolean(),
+    capacity: z.number().int().min(0).max(MAX_VIEWERS_PER_ROOM_LIMIT),
+    roomCapacity: z.number().int().min(1).max(MAX_VIEWERS_PER_ROOM_LIMIT).optional(),
+  }).strict(),
+  roomVoiceStateSchema,
+  z.object({ type: z.literal("room-voice-signal"), ...voiceSignalShape }).strict()
+    .refine(value => Number(!!value.description) + Number(!!value.candidate) + Number(!!value.renegotiate) === 1),
+  z.object({ type: z.literal("room-voice-error"),
+    code: z.enum(["not-allowed", "not-enabled", "connection-unavailable"]) }).strict(),
+  z.object({ type: z.literal("viewer-route-preference"), preference: viewerRoutePreferenceSchema, accepted: z.boolean() }).strict(),
+  z.object({ type: z.literal("audio-presence"), available: z.boolean().nullable() }).strict(),
+  z.object({ type: z.literal("co-play-presence"), participants: z.array(coPlayParticipantSchema).max(MAX_VIEWERS_PER_ROOM_LIMIT)
+    .refine(participants => new Set(participants.map(person => person.peerId)).size === participants.length) }).strict(),
+  z.object({ type: z.literal("remote-input-peers"), peers: z.array(z.object({ peerId: opaqueIdSchema,
+    endpointId: z.string().regex(/^[0-9a-f]{32}$/), secret: z.string().regex(/^[0-9a-f]{64}$/) }).strict()).max(MAX_VIEWERS_PER_ROOM_LIMIT) }).strict(),
   z.object({ type: z.literal("room-interactions-ready"), serverTime: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER) }).strict(),
   z.object({ type: z.literal("room-interaction-rejected"), requestId: opaqueIdSchema,
     reason: z.enum(["rate-limited", "target-unavailable", "not-subscribed", "busy"]) }).strict(),

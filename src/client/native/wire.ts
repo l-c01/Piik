@@ -1,10 +1,10 @@
 import { z } from "zod";
-import { sfuMediaSchema, positiveUint32Schema, qualityResolutionSchema, punchPredictionSchema,
+import { NATIVE_CLIENT_PORT_START, NATIVE_CLIENT_PORT_END } from "./discovery-ports";
+import { remoteControlModeSchema, remoteInputPlatformSchema, remoteShortcutKeySchema } from "../remote-control/protocol";
+import { iceCandidateSchema, sfuMediaSchema, positiveUint32Schema, qualityResolutionSchema, punchPredictionSchema,
   nullableSafeEvidenceNumber, nullableSafeEvidenceInteger } from "../../shared/protocol";
 
 export const NATIVE_CLIENT_PROTOCOL = 10;
-export const NATIVE_CLIENT_PORT_START = 39_721;
-export const NATIVE_CLIENT_PORT_END = 39_730;
 export const NATIVE_CLIENT_SUBPROTOCOL = "piik-client-v10";
 
 const decimalIdentifierSchema = z.string().regex(/^[1-9]\d{0,19}$/);
@@ -27,7 +27,11 @@ export const nativeDiscoveryIdentitySchema = z.object({
 
 export const nativeHealthSchema = nativeDiscoveryIdentitySchema.extend({
   protocol: z.literal(NATIVE_CLIENT_PROTOCOL),
+  version: z.string().optional(),
+  revision: z.string().optional(),
+  packageTarget: z.string().optional(),
   qualityPreference: z.boolean().optional(),
+  activationURL: z.literal("piik://media").optional(),
   instanceToken: z
     .string()
     .length(43)
@@ -41,11 +45,18 @@ export const nativeHealthSchema = nativeDiscoveryIdentitySchema.extend({
       maxVideoFramerate: z.number().positive().max(Number.MAX_SAFE_INTEGER).optional(),
       maxVideoBitrate: positiveUint32Schema.optional(),
       receiverReuse: z.boolean().default(false),
+      maxRelayChildren: positiveUint32Schema.optional(),
+      remoteInput: z.boolean().optional(),
+      remoteStopShortcut: z.boolean().optional(),
+      remoteCoPlay: z.boolean().optional(),
       video: z.boolean().default(false),
       processAudio: z.boolean().default(false),
       systemAudio: z.boolean().default(false),
       processAudioExclusion: z.boolean().default(false),
       microphone: z.boolean().default(false),
+      shareVolume: z.boolean().optional(),
+      sourceCancellation: z.boolean().optional(),
+      captureFailureDetails: z.boolean().optional(),
       // API availability, not Windows approval or observed border visibility.
       captureBorderControl: z.boolean().default(false),
       hardwareH264: z.boolean().default(false),
@@ -54,6 +65,12 @@ export const nativeHealthSchema = nativeDiscoveryIdentitySchema.extend({
     .prefault({}),
 });
 export type NativeHealth = z.infer<typeof nativeHealthSchema>;
+
+// Native receiver lifetime uses the selected backend's physical capability;
+// room authority independently limits admitted children until the user opts in.
+export function nativeRelayCapacity(capacity: number, health?: Pick<NativeHealth, "nativeMedia">): number {
+  return Math.min(capacity, health?.nativeMedia.maxRelayChildren ?? 3);
+}
 
 export const nativeConnectSchema = nativeDiscoveryIdentitySchema.extend({
   protocol: z.literal(NATIVE_CLIENT_PROTOCOL),
@@ -111,19 +128,14 @@ const nativeAdapterSchema = z
   .strict();
 export type NativeAdapter = z.infer<typeof nativeAdapterSchema>;
 
-const candidateSchema = z
-  .object({
-    candidate: z.string().max(4096),
-    sdpMid: z.string().max(128).nullable().optional(),
-    sdpMLineIndex: z.number().int().min(0).max(255).nullable().optional(),
-    usernameFragment: z.string().max(256).nullable().optional(),
-  })
-  .strict();
-
 const responseBase = {
   version: z.literal(NATIVE_CLIENT_PROTOCOL),
   id: opaqueIdentifierSchema,
 };
+
+export const remoteStopShortcutSchema = z.object({ key: remoteShortcutKeySchema, available: z.boolean() });
+export type RemoteStopShortcut = z.infer<typeof remoteStopShortcutSchema>;
+export const remoteStopShortcutResponseSchema = remoteStopShortcutSchema.extend({ ...responseBase, type: z.literal("remote-stop-shortcut") }).strict();
 
 export const punchPreparedResponseSchema = z.object({
   ...responseBase, type: z.literal("punch-prepared"), prediction: punchPredictionSchema.nullable(),
@@ -145,7 +157,7 @@ export const requestFailedResponseSchema = z
   .object({
     ...responseBase,
     type: z.literal("request-failed"),
-    code: z.literal("operation-failed"),
+    code: z.enum(["operation-failed", "source-canceled"]),
   })
   .strict();
 export const captureOptionsResponseSchema = z
@@ -256,6 +268,8 @@ export const nativeAckResponseSchema = z
       "share-stopped",
       "share-paused",
       "microphone-set",
+      "share-volume-set",
+      "remote-control-set",
       "publication-answer-accepted",
       "publication-candidate-accepted",
       "publication-layers-accepted",
@@ -269,7 +283,19 @@ const eventBase = {
   shareId: opaqueIdentifierSchema,
 };
 
+const remoteControlRequestSchema = z.object({
+  id: opaqueIdentifierSchema,
+  peerId: opaqueIdentifierSchema,
+  state: z.enum(["pending", "active", "suspended"]),
+  endpointId: z.string().regex(/^[0-9a-f]{32}$/).optional(),
+}).strict();
+export type RemoteControlRequest = z.infer<typeof remoteControlRequestSchema>;
+
+export const remoteControlStateSchema = z.object({ mode: remoteControlModeSchema, platform: remoteInputPlatformSchema, requests: z.array(remoteControlRequestSchema), coPlay: z.boolean().optional(), gamepad: z.boolean().optional(), simultaneous: z.boolean().optional() });
+export type RemoteControlState = z.infer<typeof remoteControlStateSchema>;
+
 export const nativeEventSchema = z.discriminatedUnion("type", [
+  remoteControlStateSchema.extend({ ...eventBase, type: z.literal("remote-control-state") }).strict(),
   z.object({ ...eventBase, type: z.literal("audio-state"), sourceAudio: z.boolean(), microphone: z.boolean(), failed: z.boolean() }).strict(),
   z
     .object({
@@ -317,7 +343,7 @@ export const nativeEventSchema = z.discriminatedUnion("type", [
       type: z.literal("publication-candidate"),
       publicationGeneration: opaqueIdentifierSchema,
       connectionId: opaqueIdentifierSchema,
-      candidate: candidateSchema.nullable(),
+      candidate: iceCandidateSchema.nullable(),
     })
     .strict(),
   z
@@ -348,7 +374,7 @@ export const nativeEventSchema = z.discriminatedUnion("type", [
       ...eventBase,
       type: z.literal("edge-candidate"),
       connectionId: opaqueIdentifierSchema,
-      candidate: candidateSchema.nullable(),
+      candidate: iceCandidateSchema.nullable(),
     })
     .strict(),
   z
@@ -421,9 +447,14 @@ export const nativeEventSchema = z.discriminatedUnion("type", [
       ...eventBase,
       type: z.literal("share-ended"),
       failed: z.boolean(),
+      failure: z.object({
+        stage: z.string().regex(/^[a-z][a-z0-9-]{0,63}$/).optional(),
+        hresult: z.string().regex(/^0x[0-9a-f]{8}$/).optional(),
+        exitCode: z.number().int().min(-0x80000000).max(0xffffffff),
+      }).strict().optional(),
     })
-    .strict(),
+    .strict().refine(value => value.failed || !value.failure),
 ]);
 export type NativeClientEvent = z.infer<typeof nativeEventSchema>;
 
-export type NativeIceCandidate = z.infer<typeof candidateSchema>;
+export type NativeIceCandidate = z.infer<typeof iceCandidateSchema>;

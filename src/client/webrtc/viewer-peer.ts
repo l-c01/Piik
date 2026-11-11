@@ -1,4 +1,5 @@
 import type { CopyKey } from "../ui/copy";
+import { RemoteInputChannel } from "./remote-input-channel";
 import type { IceConfig, SignalPayload } from "../../shared/protocol";
 import { debugError } from "../lib/debug";
 import { observeDebugConnection } from "../lib/debug-webrtc";
@@ -13,7 +14,7 @@ import {
   decodedVideoFrames,
   type StatsAccumulator,
 } from "./stats";
-import { preferScreenAudioStereo } from "./screen-audio-sdp";
+import { preferScreenAudioStereo } from "./opus-receive-sdp";
 import { requireReceivingVideo, VideoReceiveRejectedError } from "./video-codec";
 import { observeDecodedFrameProof } from "../media/decoded-frame-proof";
 import {
@@ -68,6 +69,7 @@ export function createViewerRecoveryBudget(): ViewerRecoveryBudget {
 }
 
 export interface ViewerMediaPeer {
+  getRemoteInput?(): RTCDataChannel | null;
   acceptSignal(parentPeerId: string, payload: SignalPayload): Promise<void>;
   updateIceConfig(iceConfig: IceConfig): void;
   requestRecovery(rebuild?: boolean): boolean;
@@ -85,8 +87,11 @@ export interface ViewerMediaPeer {
 }
 
 export class ViewerPeer implements ViewerMediaPeer {
+  private readonly remoteInput = new RemoteInputChannel(() => this.emit());
+  getRemoteInput(): RTCDataChannel | null { return this.remoteInput.current; }
   private connection: RTCPeerConnection | null = null;
   private connectionLifetime: AbortController | null = null;
+  private releaseDebug: (() => void) | null = null;
   private connectionId: string | null = null;
   private parentPeerId: string | null = null;
   private remoteStream = new MediaStream();
@@ -281,7 +286,7 @@ export class ViewerPeer implements ViewerMediaPeer {
         this.currentIceConfig.natPredictionStunUrls,
       ),
     });
-    observeDebugConnection(connection, { connectionId, parentPeerId, role: "receive" });
+    this.releaseDebug = observeDebugConnection(connection, { connectionId, parentPeerId, role: "receive" });
     const localIceCandidates = new NatPredictionCandidateEmitter(
       this.natPredictionEnabled,
       (candidate) => {
@@ -300,6 +305,7 @@ export class ViewerPeer implements ViewerMediaPeer {
       ),
     );
     this.connection = connection;
+    this.remoteInput.attach(connection);
     this.connectionLifetime = new AbortController();
     this.localIceCandidates = localIceCandidates;
     this.snapshot = {
@@ -363,8 +369,8 @@ export class ViewerPeer implements ViewerMediaPeer {
           );
         },
         owns: () => this.isCurrentConnection(connection, connectionId),
-        onProof: () =>
-          this.events.onFirstDecodedFrame?.(connectionId) ?? true,
+        onProof: () => connection.connectionState === "connected" &&
+          (this.events.onFirstDecodedFrame?.(connectionId) ?? true),
       });
     }
     this.emit();
@@ -729,6 +735,9 @@ export class ViewerPeer implements ViewerMediaPeer {
   }
 
   private disposeConnection(): void {
+    this.releaseDebug?.();
+    this.releaseDebug = null;
+    this.remoteInput.dispose();
     this.clearDisconnectTimer();
     this.clearInitialConnectionTimer();
     this.clearRecoveryTimer();

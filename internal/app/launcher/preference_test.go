@@ -37,7 +37,7 @@ func TestSavedModeSurvivesRelaunchWithoutChangingLegacyConfig(t *testing.T) {
 		if err != nil || mode != test.chosen {
 			t.Fatalf("restored mode = %q, %v", mode, err)
 		}
-		server, err := Start(t.Context(), appAssets(), Options{Site: test.site, DefaultMode: mode})
+		server, err := Start(t.Context(), appAssets(), Options{Sites: siteList(test.site), DefaultMode: mode})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -46,13 +46,13 @@ func TestSavedModeSurvivesRelaunchWithoutChangingLegacyConfig(t *testing.T) {
 			t.Fatal(err)
 		}
 		var state struct {
-			DefaultMode Mode   `json:"defaultMode"`
-			Site        string `json:"site"`
+			DefaultMode Mode     `json:"defaultMode"`
+			Sites       []string `json:"sites"`
 		}
 		err = json.NewDecoder(response.Body).Decode(&state)
 		response.Body.Close()
 		server.Close()
-		if err != nil || state.DefaultMode != test.want || state.Site != test.site {
+		if err != nil || state.DefaultMode != test.want || strings.Join(state.Sites, ",") != test.site {
 			t.Fatalf("launcher lost mode or saved Site: %+v, %v", state, err)
 		}
 	}
@@ -75,5 +75,64 @@ func TestUnavailableModePreferenceDoesNotSupplyAnInvalidChoice(t *testing.T) {
 	}
 	if err := SaveMode(path, "invalid"); err == nil {
 		t.Fatal("saved an invalid mode")
+	}
+}
+
+func TestStarredSiteSurvivesOtherApprovalsAndClearsOnRevocation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "client.json")
+	config, err := appconfig.LoadOrCreate(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sites := []string{"https://share.example"}
+	server, err := Start(t.Context(), appAssets(), Options{Sites: sites, ControlPort: 39730,
+		SaveStartupSite: func(site string) error { return SaveStartupSite(path, site) },
+		ChangeSite: func(site string, allowed bool) ([]string, error) {
+			sites = editSites(sites, site, allowed)
+			return sites, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	origin := strings.TrimSuffix(server.URL(), "/client")
+	for _, test := range []struct {
+		setting, body, want string
+		status              int
+	}{
+		{"startup-site", `{"site":"https://share.example"}`, "https://share.example", 200},
+		{"startup-site", `{"site":"https://unapproved.example"}`, "https://share.example", 409},
+		{"site", `{"site":"https://other.example","allowed":true}`, "https://share.example", 200},
+		{"startup-site", `{"site":"https://other.example"}`, "https://other.example", 200},
+		{"site", `{"site":"https://share.example","allowed":false}`, "https://other.example", 200},
+		{"site", `{"site":"https://other.example","allowed":false}`, "", 200},
+	} {
+		response, err := localPost(origin+"/api/client-launcher/"+test.setting, "application/json", strings.NewReader(test.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var state struct {
+			Sites       []string
+			StartupSite string
+		}
+		err = json.NewDecoder(response.Body).Decode(&state)
+		response.Body.Close()
+		if err != nil || response.StatusCode != test.status || state.StartupSite != test.want {
+			t.Fatalf("%+v: %+v %v", test, state, err)
+		}
+		if saved, err := LoadStartupSite(path, state.Sites...); err != nil || saved != test.want {
+			t.Fatalf("saved startup: %q %v", saved, err)
+		}
+		entry := server.URL()
+		if test.want != "" {
+			entry = test.want + "/?piik-client-port=39730#piik-client=1"
+		}
+		if server.EntryURL() != entry {
+			t.Fatalf("startup entry lost its App endpoint: %q, want %q", server.EntryURL(), entry)
+		}
+	}
+	if server.attempt != nil || config.Site != "" {
+		t.Fatal("startup preference created room or access")
 	}
 }

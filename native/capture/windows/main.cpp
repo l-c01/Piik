@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include <windows.h>
+#include <dwmapi.h>
 
 #include <codecapi.h>
 #include <d3d10_1.h>
@@ -53,6 +54,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cwctype>
 #include <exception>
@@ -144,6 +146,7 @@ void PrintAdapters(const std::vector<Adapter>& adapters) {
   }
 }
 
+#ifdef PIIK_H264_FIXTURE
 std::vector<UINT8> SyntheticNv12(
     UINT32 frame_index, const VideoProfile& profile = kDefaultVideoProfile) {
   const auto width = profile.width;
@@ -191,7 +194,6 @@ ComPtr<ID3D11Texture2D> CreateSyntheticTexture(
   return texture;
 }
 
-#ifdef PIIK_H264_FIXTURE
 ComPtr<IMFSample> CreateInputSample(ID3D11Device* device, UINT32 frame_index) {
   auto texture = CreateSyntheticTexture(device, frame_index);
   return CreateSurfaceSample(texture.Get(),
@@ -795,6 +797,49 @@ class FrameConverter final {
   DXGI_COLOR_SPACE_TYPE input_color_ = kDesktopColor;
 };
 
+ComPtr<ID3D11Texture2D> CreateEncoderProbeTexture(
+    ID3D11Device* device, FrameConverter& converter, UINT32 frame_index,
+    const VideoProfile& profile) {
+  std::vector<UINT32> pixels(static_cast<size_t>(profile.width) * profile.height);
+  const UINT32 bar_start = (frame_index * 11) % profile.width;
+  for (UINT32 y = 0; y < profile.height; ++y) {
+    for (UINT32 x = 0; x < profile.width; ++x) {
+      const UINT32 distance = (x + profile.width - bar_start) % profile.width;
+      const UINT32 base = 16 + ((x / 8 + y / 8 + frame_index) % 180);
+      pixels[static_cast<size_t>(y) * profile.width + x] = distance < 96
+          ? 0xffebebeb : 0xff000000 | base |
+              ((96 + frame_index % 64) << 8) | ((160 - frame_index % 64) << 16);
+    }
+  }
+  D3D11_TEXTURE2D_DESC description{};
+  description.Width = profile.width;
+  description.Height = profile.height;
+  description.MipLevels = description.ArraySize = description.SampleDesc.Count = 1;
+  description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  description.Usage = D3D11_USAGE_DEFAULT;
+  description.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+  D3D11_SUBRESOURCE_DATA initial{};
+  initial.pSysMem = pixels.data();
+  initial.SysMemPitch = profile.width * 4;
+  ComPtr<ID3D11Texture2D> source;
+  Check(device->CreateTexture2D(&description, &initial, &source), "codec-probe-source");
+  // Match live capture's GPU-produced NV12 input instead of probing a separate
+  // initialized NV12 upload path. Each conversion owns its output surface.
+  return converter.Convert(source.Get(), profile.width, profile.height,
+      {static_cast<LONG>(profile.width), static_cast<LONG>(profile.height)}, kDesktopColor);
+}
+
+using EncoderProbeTextures = std::array<ComPtr<ID3D11Texture2D>, 8>;
+
+EncoderProbeTextures PrepareEncoderProbeTextures(ID3D11Device* device,
+                                                const VideoProfile& profile) {
+  FrameConverter converter(device, profile);
+  EncoderProbeTextures textures;
+  for (UINT32 index = 0; index < textures.size(); ++index)
+    textures[index] = CreateEncoderProbeTexture(device, converter, index * 7, profile);
+  return textures;
+}
+
 winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice
 CreateCaptureDevice(ID3D11Device* device) {
   ComPtr<IDXGIDevice> dxgi_device;
@@ -1164,7 +1209,68 @@ UINT32 WindowsBuild() {
   return version.dwBuildNumber;
 }
 
-void WriteCapabilityProbe() {
+// Optional WASAPI activation must not consume the helper's entire discovery
+// budget. These three workers belong to this one-shot probe process. Each owns
+// its COM apartment and shared results even if a driver returns after Snapshot.
+class AudioCapabilityProbe final {
+ public:
+  using Clock = std::chrono::steady_clock;
+  struct Capabilities final {
+    bool process = false;
+    bool system = false;
+    bool exclusion = false;
+  };
+  explicit AudioCapabilityProbe(
+      Clock::time_point deadline = Clock::now() + std::chrono::seconds(1),
+      std::function<bool(bool)> process = piik::capture::ProcessAudioAvailable,
+      std::function<bool()> system = piik::capture::SystemAudioAvailable)
+      : state_(std::make_shared<State>()), deadline_(deadline) {
+    Start([process](const std::shared_ptr<State>& state) {
+      const bool available = process(false);
+      std::lock_guard lock(state->mutex);
+      state->capabilities.process = available;
+    });
+    Start([process = std::move(process)](const std::shared_ptr<State>& state) {
+      const bool available = process(true);
+      std::lock_guard lock(state->mutex);
+      state->capabilities.exclusion = available;
+    });
+    Start([system = std::move(system)](const std::shared_ptr<State>& state) {
+      const bool available = system();
+      std::lock_guard lock(state->mutex);
+      state->capabilities.system = available;
+    });
+  }
+
+  Capabilities Snapshot() const {
+    std::unique_lock lock(state_->mutex);
+    state_->changed.wait_until(lock, deadline_, [state = state_]() { return state->pending == 0; });
+    return state_->capabilities;
+  }
+
+ private:
+  struct State final {
+    std::mutex mutex;
+    std::condition_variable changed;
+    Capabilities capabilities;
+    unsigned pending = 3;
+  };
+  void Start(std::function<void(const std::shared_ptr<State>&)> query) {
+    std::thread([state = state_, query = std::move(query)]() {
+      const HRESULT apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+      if (SUCCEEDED(apartment)) {
+        try { query(state); } catch (...) { /* Optional capabilities remain unavailable. */ }
+        CoUninitialize();
+      }
+      { std::lock_guard lock(state->mutex); --state->pending; }
+      state->changed.notify_one();
+    }).detach();
+  }
+  const std::shared_ptr<State> state_;
+  const Clock::time_point deadline_;
+};
+
+void WriteCapabilityProbe(AudioCapabilityProbe audio = AudioCapabilityProbe()) {
   const UINT32 build = WindowsBuild();
   bool window_capture = false;
   try {
@@ -1177,9 +1283,6 @@ void WriteCapabilityProbe() {
   } catch (const winrt::hresult_error&) {
     window_capture = false;
   }
-  const bool process_audio = piik::capture::ProcessAudioAvailable();
-  const bool system_audio = piik::capture::SystemAudioAvailable();
-  const bool process_audio_exclusion = piik::capture::ProcessAudioAvailable(true);
 
   std::vector<Adapter> adapters = EnumerateAdapters();
   std::ostringstream output;
@@ -1189,10 +1292,6 @@ void WriteCapabilityProbe() {
          << ",\"captureBorderControl\":"
          << (window_capture && piik::capture::CaptureBorder::Supported() ? "true" : "false")
          << ",\"microphone\":true,\"softwareVP8\":true"
-         << ",\"processAudio\":"
-         << (process_audio ? "true" : "false")
-         << ",\"processAudioExclusion\":" << (process_audio_exclusion ? "true" : "false")
-         << ",\"systemAudio\":" << (system_audio ? "true" : "false")
          << ",\"adapters\":[";
   for (size_t adapter_index = 0; adapter_index < adapters.size();
        ++adapter_index) {
@@ -1219,7 +1318,10 @@ void WriteCapabilityProbe() {
     }
     output << "]}";
   }
-  output << "]}";
+  const auto capabilities = audio.Snapshot();
+  output << "],\"processAudio\":" << (capabilities.process ? "true" : "false")
+         << ",\"processAudioExclusion\":" << (capabilities.exclusion ? "true" : "false")
+         << ",\"systemAudio\":" << (capabilities.system ? "true" : "false") << '}';
   std::cout << output.str();
   if (!std::cout.good()) {
     Fail("capability-output", "could not write the capability result");
@@ -1235,20 +1337,54 @@ UINT32 CadenceLagFrames(UINT32 frame_rate) {
   return std::max<UINT32>(1, (frame_rate + 9) / 10);
 }
 
-bool SustainsEncodedCadence(const AdaptiveEncoder::Factory& create, ID3D11Device* device,
-                            const VideoProfile& profile, EncoderClock::time_point deadline) {
-  RequireEncoderTime(deadline);
-  const UINT32 warmup_frames = (profile.frame_rate + 1) / 2;
-  const UINT32 sample_frames = profile.frame_rate;
-  const UINT32 lag = CadenceLagFrames(profile.frame_rate);
-  // Synthesis is CPU work of the probe, not the encoder; prepare it before pacing.
-  std::array<ComPtr<ID3D11Texture2D>, 8> textures;
-  for (UINT32 index = 0; index < textures.size(); ++index) {
-    textures[index] = CreateSyntheticTexture(device, index * 7, profile);
+struct CadenceTiming final {
+  explicit CadenceTiming(const VideoProfile& profile)
+      : warmup_frames((profile.frame_rate + 1) / 2),
+        sample_frames(profile.frame_rate),
+        interval(profile.frame_duration_100ns() * 100) {}
+
+  std::chrono::nanoseconds MinimumDuration() const {
+    // Each phase submits its first frame immediately; the measured phase
+    // starts a fresh schedule after warmup.
+    return interval * (warmup_frames + sample_frames - 2);
   }
-  AdaptiveEncoder encoder(OutputKind::h264, profile, device, create);
-  const auto interval = std::chrono::nanoseconds(
-      static_cast<INT64>(profile.frame_duration_100ns()) * 100);
+
+  UINT32 warmup_frames;
+  UINT32 sample_frames;
+  std::chrono::nanoseconds interval;
+};
+
+// Only the probe borrows the hardware codec. Destroy its synthetic adaptation
+// history before the same codec moves into the ordinary live output pipeline.
+class ProbeEncoder final : public VideoEncoder {
+ public:
+  explicit ProbeEncoder(VideoEncoder& encoder)
+      : VideoEncoder(encoder.kind, encoder.name, encoder.identity), encoder_(encoder) {}
+
+  EncodedAccessUnit Encode(ID3D11Texture2D* texture, UINT64 timestamp, bool key,
+      EncoderClock::time_point deadline) override {
+    return encoder_.Encode(texture, timestamp, key, deadline);
+  }
+  void SetBitrate(UINT32 bitrate) override { encoder_.SetBitrate(bitrate); }
+
+ private:
+  VideoEncoder& encoder_;
+};
+
+bool SustainsEncodedCadence(VideoEncoder& hardware, ID3D11Device* device,
+                            const VideoProfile& profile, EncoderClock::time_point deadline,
+                            const EncoderProbeTextures& textures) {
+  RequireEncoderTime(deadline);
+  const auto [warmup_frames, sample_frames, interval] = CadenceTiming(profile);
+  const UINT32 lag = CadenceLagFrames(profile.frame_rate);
+  AdaptiveEncoder encoder(OutputKind::h264, profile, device,
+      [&](const VideoProfile& selected) -> std::unique_ptr<VideoEncoder> {
+        if (selected.width != profile.width || selected.height != profile.height ||
+            selected.frame_rate != profile.frame_rate)
+          Fail("codec-probe-output", "encoder changed the probe profile");
+        hardware.SetBitrate(selected.bit_rate);
+        return std::make_unique<ProbeEncoder>(hardware);
+      });
   auto start = EncoderClock::now();
   UINT32 delivered = 0;
   for (UINT32 frame = 0; frame < warmup_frames + sample_frames; ++frame) {
@@ -1299,12 +1435,15 @@ void LogEncoderRejection(EncoderCandidate candidate, const GateFailure& error) {
 // keeps its selected device/encoder; source replacement owns any later change.
 template <typename Prepare>
 EncoderCandidate SelectEncoderCandidate(std::vector<EncoderCandidate> candidates,
-    EncoderCandidate preferred, EncoderClock::time_point deadline, Prepare prepare) {
+    EncoderCandidate preferred, EncoderClock::time_point deadline, Prepare prepare,
+    EncoderClock::duration minimum_time = EncoderClock::duration::zero()) {
   const auto first = std::find(candidates.begin(), candidates.end(), preferred);
   if (first != candidates.end()) std::rotate(candidates.begin(), first, first + 1);
   std::exception_ptr failure;
   for (const auto& candidate : candidates) {
-    RequireEncoderTime(deadline);
+    // Do not enter synchronous device setup for a probe that cannot finish
+    // its required measurement. Preserve the remaining startup time for VP8.
+    RequireEncoderTime(deadline - minimum_time);
     try {
       prepare(candidate);
       RequireEncoderTime(deadline);
@@ -1346,25 +1485,26 @@ VideoEncoderSelection SelectVideoEncoder(
           auto next_device = CreateDevice(adapter);
           try {
             const auto encoders = EnumerateHardwareEncoders(adapter);
-            // Retire the Auto probe before preparing the live encoder, so selection
-            // does not require two simultaneous hardware sessions on this device.
-            if (arguments.codec == "auto" && !SustainsEncodedCadence(
-                    [&](const VideoProfile& profile) -> std::unique_ptr<VideoEncoder> {
-                      auto activations = EnumerateHardwareEncoders(adapter);
-                      return std::make_unique<LiveEncoder>(ActivateTransform(
-                          activations, candidate.second, next_device.manager.Get()), profile);
-                    },
-                    next_device.device.Get(), arguments.profile, deadline)) {
-              Fail("codec-probe-cadence", "hardware H264 did not sustain the target frame rate");
-            }
-            RequireEncoderTime(deadline);
             auto selected = ActivateTransform(encoders, candidate.second, next_device.manager.Get());
             auto next = std::make_unique<LiveEncoder>(std::move(selected), arguments.profile);
-            // Enumeration and activation alone do not prove usable H264 output.
-            const auto texture = CreateSyntheticTexture(next_device.device.Get(), 0, arguments.profile);
-            next->Encode(texture.Get(), 0, true, deadline);
+            if (arguments.codec == "auto") {
+              RequireEncoderTime(deadline);
+              // Synthesis/conversion belongs to setup, outside the paced measurement.
+              const auto textures = PrepareEncoderProbeTextures(next_device.device.Get(), arguments.profile);
+              if (!SustainsEncodedCadence(*next, next_device.device.Get(),
+                      arguments.profile, deadline, textures))
+                Fail("codec-probe-cadence", "hardware H264 did not sustain the target frame rate");
+            }
+            if (arguments.codec == "h264") {
+              // Explicit H264 validates output without Auto's cadence measurement.
+              FrameConverter converter(next_device.device.Get(), arguments.profile);
+              const auto texture = CreateEncoderProbeTexture(
+                  next_device.device.Get(), converter, 0, arguments.profile);
+              next->Encode(texture.Get(), 0, true, deadline);
+            }
             RequireEncoderTime(deadline);
             device = std::move(next_device);
+            // Keep the proven hardware instance; the probe's VSE is already gone.
             hardware = std::move(next);
           } catch (const GateFailure& error) {
             // Query before destroying this candidate's device: the failing API
@@ -1376,7 +1516,8 @@ VideoEncoderSelection SelectVideoEncoder(
                    << std::setfill('0') << std::setw(8) << static_cast<UINT32>(reason);
             throw GateFailure(error.stage(), detail.str(), error.result());
           }
-        });
+        }, arguments.codec == "auto" ? CadenceTiming(arguments.profile).MinimumDuration()
+                                    : EncoderClock::duration::zero());
     arguments.adapter_index = chosen.first;
     arguments.mft_index = chosen.second;
     return {OutputKind::h264, std::move(hardware)};
@@ -1395,8 +1536,34 @@ struct CaptureInput final {
   UINT32 width = 0;
   UINT32 height = 0;
   SIZE presentation{};
+  // Presentation advances on still refresh; content identity does not.
   UINT64 timestamp = 0;
+  UINT64 capture_timestamp = 0;
 };
+
+UINT64 NextPresentationTimestamp(UINT64 candidate, UINT64 previous) {
+  constexpr UINT64 rtp_tick_100ns = (10'000'000 + 90'000 - 1) / 90'000;
+  return std::max(candidate, previous + rtp_tick_100ns);
+}
+
+std::shared_ptr<const CaptureInput> RefreshCaptureInput(
+    const CaptureInput& latest, UINT64 previous_presentation) {
+  auto input = std::make_shared<CaptureInput>(latest);
+  // WGC SystemRelativeTime and MFGetSystemTime share the 100 ns QPC clock.
+  // Delayed capture can already have advanced presentation beyond the clock.
+  input->timestamp = NextPresentationTimestamp(
+      static_cast<UINT64>(MFGetSystemTime()), previous_presentation);
+  return input;
+}
+
+std::optional<UINT64> CapturePresentationTimestamp(
+    UINT64 captured, UINT64 previous_capture, UINT64 previous_presentation,
+    UINT64 minimum_capture) {
+  if (captured <= previous_capture || captured < minimum_capture) return std::nullopt;
+  // A real frame can have been captured before a requested still was presented.
+  // Retain its new pixels and keep separate access units at least one RTP tick apart.
+  return NextPresentationTimestamp(captured, previous_presentation);
+}
 
 class OutputWorker final {
  public:
@@ -1404,11 +1571,13 @@ class OutputWorker final {
   OutputWorker(UINT8 layer, VideoProfile profile, OutputKind kind, ID3D11Device* device,
                ProtocolWriter& writer, Factory create,
                std::unique_ptr<VideoEncoder> initial, bool active,
-               std::function<void(const EncodedAccessUnit&)> on_output,
-               std::function<void(std::exception_ptr)> on_failure)
+               std::function<void(const AdaptiveAccessUnit&)> on_output,
+               std::function<void(std::exception_ptr)> on_failure,
+               std::function<void()> on_refresh = {})
       : layer_(layer), profile_(profile), kind_(kind), device_(device), writer_(writer),
         create_(std::move(create)), initial_(std::move(initial)),
         on_output_(std::move(on_output)), on_failure_(std::move(on_failure)),
+        on_refresh_(std::move(on_refresh)),
         mailbox_(profile.bit_rate, active), thread_([this]() { Run(); }) {}
 
   ~OutputWorker() { Stop(); Join(); }
@@ -1446,6 +1615,7 @@ class OutputWorker final {
       Check(CoInitializeEx(nullptr, COINIT_MULTITHREADED), "output-com-apartment");
       apartment = true;
       UINT64 codec_generation = 0;
+      std::optional<std::pair<UINT64, UINT32>> delivered_input;
       UINT32 converted_width = 0, converted_height = 0;
       for (;;) {
         const auto work = mailbox_.Take();
@@ -1454,14 +1624,17 @@ class OutputWorker final {
           encoder.reset();
           initial.reset();
           converter.reset();
+          delivered_input.reset();
           continue;
         }
         const auto& input = work.input;
+        // Quiet pixels still need publication at a newly requested encoder budget.
+        const auto requested_input = std::pair{input->capture_timestamp, work.bitrate};
         if (codec_generation != work.generation) {
           encoder.reset();
-          initial.reset();
           converter.reset();
           codec_generation = work.generation;
+          delivered_input.reset();
         }
         std::optional<AdaptiveAccessUnit> output;
         try {
@@ -1497,7 +1670,13 @@ class OutputWorker final {
           converter.reset();
           continue;
         }
-        if (!output) continue;
+        auto request_refresh = [&] {
+          if (on_refresh_ && mailbox_.Retry(work.generation, work.recovery)) on_refresh_();
+        };
+        if (!output) {
+          if (delivered_input != requested_input || work.recovery) request_refresh();
+          continue;
+        }
         if (!mailbox_.Accept(work.generation)) continue;
         const auto& access_unit = output->access_unit;
         Check(writer_.Write(kind_, access_unit.key_frame ? 1 : 0,
@@ -1505,7 +1684,9 @@ class OutputWorker final {
                              access_unit.bytes.data(), static_cast<DWORD>(access_unit.bytes.size()),
                              layer_, static_cast<UINT16>(output->width),
                              static_cast<UINT16>(output->height)), "capture-video-output");
-        if (on_output_) on_output_(access_unit);
+        delivered_input = requested_input;
+        if (on_output_) on_output_(*output);
+        if (work.recovery && !access_unit.key_frame) request_refresh();
       }
     } catch (...) {
       if (mailbox_.Fail()) on_failure_(std::current_exception());
@@ -1523,8 +1704,9 @@ class OutputWorker final {
   ProtocolWriter& writer_;
   Factory create_;
   std::unique_ptr<VideoEncoder> initial_;
-  std::function<void(const EncodedAccessUnit&)> on_output_;
+  std::function<void(const AdaptiveAccessUnit&)> on_output_;
   std::function<void(std::exception_ptr)> on_failure_;
+  std::function<void()> on_refresh_;
   using Mailbox = piik::capture::OutputMailbox<CaptureInput>;
   Mailbox mailbox_;
   std::thread thread_;
@@ -1560,16 +1742,16 @@ void WriteVideoStarting(ProtocolWriter& writer, const ProductArguments& argument
 }
 
 void WriteVideoActive(ProtocolWriter& writer, const ProductArguments& arguments,
-                      bool hardware, const EncodedAccessUnit& output) {
+                      bool hardware, const AdaptiveAccessUnit& output) {
   std::ostringstream status;
   status << "{\"state\":\"active\",\"hardwareOnly\":" << (hardware ? "true" : "false")
          << ",\"codec\":" << JSONString(hardware ? "h264" : "vp8");
   if (hardware) {
-    const auto profile = InspectAnnexB(output.bytes).profile_level_id;
+    const auto profile = InspectAnnexB(output.access_unit.bytes).profile_level_id;
     if (!profile) Fail("capture-active-profile", "first H264 output did not carry an SPS profile");
     status << ",\"profileLevelId\":" << JSONString(*profile);
   }
-  status << ",\"width\":" << arguments.profile.width << ",\"height\":" << arguments.profile.height
+  status << ",\"width\":" << output.width << ",\"height\":" << output.height
          << ",\"fps\":" << arguments.profile.frame_rate;
   AppendOutputProfiles(status, arguments.outputs);
   status << '}';
@@ -1579,8 +1761,9 @@ void WriteVideoActive(ProtocolWriter& writer, const ProductArguments& arguments,
 std::vector<std::unique_ptr<OutputWorker>> CreateOutputWorkers(
     const ProductArguments& arguments, const Adapter& adapter, const DeviceContext& device,
     ProtocolWriter& writer, VideoEncoderSelection encoder,
-    const std::function<void(const EncodedAccessUnit&)>& on_active,
-    const std::function<void(size_t, std::exception_ptr)>& on_failure) {
+    const std::function<void(const AdaptiveAccessUnit&)>& on_active,
+    const std::function<void(size_t, std::exception_ptr)>& on_failure,
+    const std::function<void()>& on_refresh = {}) {
   const bool hardware = encoder.kind == OutputKind::h264;
   const UINT encoder_index = arguments.mft_index;
   const bool capture = arguments.mode == ProductArguments::Mode::video;
@@ -1600,8 +1783,8 @@ std::vector<std::unique_ptr<OutputWorker>> CreateOutputWorkers(
     workers.push_back(std::make_unique<OutputWorker>(
         static_cast<UINT8>(layer), profile, encoder.kind, device.device.Get(), writer,
         std::move(create), original ? std::move(encoder.initial) : nullptr, capture && layer < 2,
-        [original, on_active](const EncodedAccessUnit& output) { if (original) on_active(output); },
-        [layer, on_failure](std::exception_ptr error) { on_failure(layer, error); }));
+        [original, on_active](const AdaptiveAccessUnit& output) { if (original) on_active(output); },
+        [layer, on_failure](std::exception_ptr error) { on_failure(layer, error); }, on_refresh));
   }
   return workers;
 }
@@ -1738,7 +1921,7 @@ void RunEncodedVideo(ProductArguments arguments) {
   std::atomic<bool> active{false};
   std::atomic<size_t> failed{0};
   auto workers = CreateOutputWorkers(arguments, adapter, device, writer, std::move(encoder),
-      [&](const EncodedAccessUnit& output) {
+      [&](const AdaptiveAccessUnit& output) {
         if (!active.exchange(true)) WriteVideoActive(writer, arguments, hardware, output);
       },
       [&](size_t layer, std::exception_ptr error) {
@@ -1770,6 +1953,7 @@ void RunEncodedVideo(ProductArguments arguments) {
       input->height = height;
       input->presentation = {static_cast<LONG>(width), static_cast<LONG>(height)};
       input->timestamp = timestamp;
+      input->capture_timestamp = timestamp;
       Check(writer.WriteBegin(timestamp, duration), "decoded-frame-begin");
       for (auto& worker : workers) worker->Submit(input);
       began = true;
@@ -1845,6 +2029,17 @@ void RunVideoCapture(ProductArguments arguments) {
                   arguments.source_id, arguments.pid, arguments.creation_time)
             : piik::capture::ValidateDisplayTarget(arguments.source_id),
         "target-identity-before-capture");
+  if (window_target) {
+    DWORD affinity = 0;
+    const bool available = GetWindowDisplayAffinity(
+        reinterpret_cast<HWND>(static_cast<UINT_PTR>(arguments.source_id)), &affinity);
+    const DWORD error = available ? ERROR_SUCCESS : GetLastError();
+    std::osyncstream diagnostic(std::cerr);
+    diagnostic << "result=capture-window-policy";
+    if (available) diagnostic << " display-affinity=0x" << std::hex << affinity;
+    else diagnostic << " display-affinity=unknown error=" << error;
+    diagnostic << '\n';
+  }
   auto capture_device = CreateCaptureDevice(device.device.Get());
   GraphicsCaptureItem item = window_target
                                  ? CreateCaptureItem(reinterpret_cast<HWND>(
@@ -1882,6 +2077,7 @@ void RunVideoCapture(ProductArguments arguments) {
       piik::capture::CaptureEventHandler(frame_ready));
   auto closed_token = item.Closed(piik::capture::CaptureEventHandler(shutdown));
   std::vector<std::unique_ptr<OutputWorker>> workers;
+  std::atomic<bool> refresh_requested{false};
   std::atomic<bool> active_status_written{false};
   std::mutex failure_mutex;
   std::exception_ptr failure;
@@ -1922,7 +2118,7 @@ void RunVideoCapture(ProductArguments arguments) {
     const DWORD control_wait_ms = static_cast<DWORD>((frame_duration + 9'999) / 10'000);
     WriteVideoStarting(writer, arguments, adapter, encoder);
     workers = CreateOutputWorkers(arguments, adapter, device, writer, std::move(encoder),
-      [&](const EncodedAccessUnit& output) {
+      [&](const AdaptiveAccessUnit& output) {
         if (!active_status_written.exchange(true)) WriteVideoActive(writer, arguments, hardware, output);
       },
       [&](size_t layer, std::exception_ptr error) {
@@ -1931,11 +2127,17 @@ void RunVideoCapture(ProductArguments arguments) {
           return;
         }
         if (FAILED(writer.WriteUnavailable(static_cast<UINT8>(layer), OutputFailureDetail(layer, error)))) fail_capture(error);
+      }, [&] {
+        refresh_requested.store(true);
+        SetEvent(frame_ready->get());
       });
     if (!arguments.show_capture_border) border.Start(capture_session);
     capture_session.StartCapture();
 
     UINT64 previous_timestamp = 0;
+    UINT64 previous_capture_timestamp = 0;
+    UINT64 minimum_capture_timestamp = 0;
+    bool window_minimized = false;
     UINT64 next_output_timestamp = 0;
     UINT64 source_frames = 0;
     auto pool_size = initial_size;
@@ -1952,10 +2154,8 @@ void RunVideoCapture(ProductArguments arguments) {
     const HANDLE window_waits[] = {
         process.get(), shutdown->get(), frame_ready->get()};
     const HANDLE display_waits[] = {shutdown->get(), frame_ready->get()};
-    bool source_was_minimized = false;
     for (;;) {
-      if (window_target && IsIconic(reinterpret_cast<HWND>(
-              static_cast<UINT_PTR>(arguments.source_id)))) source_was_minimized = true;
+      refresh_input = refresh_requested.exchange(false) || refresh_input;
       for (const auto& control : controls.Read()) {
         if (control.kind == 'Q') {
           cleanup();
@@ -1969,6 +2169,18 @@ void RunVideoCapture(ProductArguments arguments) {
         refresh_input = true;
       }
       border.Apply(capture_session);
+      if (window_target && !IsWindow(reinterpret_cast<HWND>(
+              static_cast<UINT_PTR>(arguments.source_id)))) {
+        Fail("capture-closed", "selected source stopped capture");
+      }
+      // WGC can deliver a minimized title-bar frame after the window is restored.
+      // Fence that suspended content by capture time, not current window geometry.
+      const bool minimized = window_target && IsIconic(reinterpret_cast<HWND>(
+          static_cast<UINT_PTR>(arguments.source_id)));
+      if (window_minimized && !minimized) {
+        minimum_capture_timestamp = static_cast<UINT64>(MFGetSystemTime());
+      }
+      window_minimized = minimized;
       DWORD wait = window_target
                        ? WaitForMultipleObjects(3, window_waits, FALSE, control_wait_ms)
                        : WaitForMultipleObjects(2, display_waits, FALSE, control_wait_ms);
@@ -1990,9 +2202,7 @@ void RunVideoCapture(ProductArguments arguments) {
       if (wait == WAIT_TIMEOUT) {
         // An explicit output/control request may reuse a quiet source; silence is not EOF.
         if (refresh_input && latest_input) {
-          auto input = std::make_shared<CaptureInput>(*latest_input);
-          input->timestamp = previous_timestamp + frame_duration;
-          submit(input);
+          submit(RefreshCaptureInput(*latest_input, previous_timestamp));
         }
         continue;
       }
@@ -2007,19 +2217,10 @@ void RunVideoCapture(ProductArguments arguments) {
         latest = std::move(next);
       }
       if (!latest) continue;
-      // Minimized content is a placeholder, including queued frames after
-      // restoration. Retire that pool generation before admitting pictures.
+      // A minimized window has no capturable picture.
       if (window_target && IsIconic(reinterpret_cast<HWND>(
               static_cast<UINT_PTR>(arguments.source_id)))) {
-        source_was_minimized = true;
         latest.Close();
-        continue;
-      }
-      if (source_was_minimized) {
-        latest.Close();
-        latest = nullptr;
-        pool.Recreate(capture_device, static_cast<DirectXPixelFormat>(pool_format), 2, pool_size);
-        source_was_minimized = false;
         continue;
       }
       INT64 signed_timestamp = latest.SystemRelativeTime().count();
@@ -2027,14 +2228,14 @@ void RunVideoCapture(ProductArguments arguments) {
         Fail("capture-timestamp", "captured frame has no QPC timestamp");
       }
       UINT64 timestamp = static_cast<UINT64>(signed_timestamp);
-      if (previous_timestamp != 0 && timestamp <= previous_timestamp) continue;
-      const UINT64 timing_tolerance = frame_duration / 20;
-      if (next_output_timestamp != 0 && timestamp < next_output_timestamp &&
-          next_output_timestamp - timestamp > timing_tolerance) {
-        continue;
-      }
+      const auto presentation_timestamp = CapturePresentationTimestamp(
+          timestamp, previous_capture_timestamp, previous_timestamp,
+          minimum_capture_timestamp);
+      if (!presentation_timestamp) continue;
       auto content_size = latest.ContentSize();
       if (content_size.Width <= 0 || content_size.Height <= 0) continue;
+      // ContentSize owns this rendered frame's geometry. Item/window bounds can
+      // differ on Windows 10; comparing them would discard every valid frame.
       const auto color = display_color.Resolve();
       if (content_size.Width != pool_size.Width ||
           content_size.Height != pool_size.Height || color.Format() != pool_format) {
@@ -2059,11 +2260,20 @@ void RunVideoCapture(ProductArguments arguments) {
       input->texture = sdr.Convert(source.Get(), color);
       input->width = content_width;
       input->height = content_height;
-      input->timestamp = timestamp;
+      input->timestamp = *presentation_timestamp;
+      input->capture_timestamp = timestamp;
       input->presentation = presentation.Resolve(content_width, content_height,
           source_frames % arguments.profile.gop_frames() == 0);
       latest.Close();
       latest = nullptr;
+      previous_capture_timestamp = timestamp;
+      latest_input = input;
+      const UINT64 timing_tolerance = frame_duration / 20;
+      if (next_output_timestamp != 0 && timestamp < next_output_timestamp &&
+          next_output_timestamp - timestamp > timing_tolerance) {
+        refresh_input = true;
+        continue;
+      }
       if (next_output_timestamp == 0) {
         next_output_timestamp = timestamp + frame_duration;
       } else {
@@ -2073,11 +2283,12 @@ void RunVideoCapture(ProductArguments arguments) {
         next_output_timestamp +=
             (elapsed / frame_duration + 1) * frame_duration;
       }
-      latest_input = input;
       submit(input);
     }
   } catch (...) {
+    const HRESULT removed = device.device->GetDeviceRemovedReason();
     cleanup();
+    Check(removed, "capture-device-lost");
     throw;
   }
 }

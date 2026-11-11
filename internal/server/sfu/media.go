@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/TNTcraftHIM/Piik/internal/media/forwarding"
+	"github.com/TNTcraftHIM/Piik/internal/media/inputroute"
 	"github.com/TNTcraftHIM/Piik/internal/server/protocol"
 	"github.com/pion/interceptor"
 	"github.com/pion/rtcp"
@@ -34,8 +35,9 @@ type MediaEvent struct {
 }
 
 type MediaOptions struct {
-	// Settings can contain the application-owned UDP mux. Media never closes it.
-	Settings webrtc.SettingEngine
+	// Settings returns a fresh, nonblocking snapshot for each peer. It may
+	// contain the application-owned UDP mux, which Media never closes.
+	Settings func() webrtc.SettingEngine
 	// Events run without media locks and hand exact handles back to room authority.
 	// Physical close must be scheduled asynchronously from these callbacks.
 	Events func(MediaEvent)
@@ -63,6 +65,7 @@ type Media struct {
 	options      MediaOptions
 	mu           sync.Mutex
 	publications map[ResourceFence]*mediaPublication
+	voice        *voiceMedia
 	closed       bool
 	closeOnce    sync.Once
 	closeErr     error
@@ -74,6 +77,7 @@ type mediaPublication struct {
 	connectionID string
 	metadata     PublicationMedia
 	pc           *webrtc.PeerConnection
+	input        *inputroute.Relay
 	source       *forwarding.Source
 	audio        *webrtc.TrackLocalStaticRTP
 	ready        chan struct{}
@@ -100,18 +104,23 @@ type subscriptionKey struct {
 }
 
 type mediaSubscription struct {
-	key       subscriptionKey
-	transport *forwarding.Transport
-	signaling sync.Mutex
-	ctx       context.Context
-	cancel    context.CancelFunc
-	prepared  chan struct{}
-	closeOnce sync.Once
-	closeErr  error
+	key subscriptionKey
+	// Admission belongs to the room edge; its video transport can be replaced.
+	resourceConnectionID string
+	transport            *forwarding.Transport
+	signaling            sync.Mutex
+	ctx                  context.Context
+	cancel               context.CancelFunc
+	prepared             chan struct{}
+	closeOnce            sync.Once
+	closeErr             error
 }
 
 func NewMedia(options MediaOptions) *Media {
-	return &Media{options: options, publications: make(map[ResourceFence]*mediaPublication)}
+	if options.Settings == nil {
+		options.Settings = func() webrtc.SettingEngine { return webrtc.SettingEngine{} }
+	}
+	return &Media{options: options, publications: make(map[ResourceFence]*mediaPublication), voice: newVoiceMedia(options.Settings)}
 }
 
 func (media *Media) HasPublication(fence ResourceFence, connectionID string) bool {
@@ -164,11 +173,11 @@ func (media *Media) PreparePublication(fence ResourceFence, connectionID string,
 		return err
 	}
 	registry := &interceptor.Registry{}
-	if err := webrtc.RegisterDefaultInterceptors(engine, registry); err != nil {
+	if err := forwarding.RegisterIngressInterceptors(engine, registry); err != nil {
 		return err
 	}
 	pc, err := webrtc.NewAPI(webrtc.WithMediaEngine(engine), webrtc.WithInterceptorRegistry(registry),
-		webrtc.WithSettingEngine(media.options.Settings)).NewPeerConnection(webrtc.Configuration{})
+		webrtc.WithSettingEngine(media.options.Settings())).NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		return err
 	}
@@ -190,17 +199,29 @@ func (media *Media) PreparePublication(fence ResourceFence, connectionID string,
 		}
 		publication.emit(MediaEvent{Candidate: value})
 	})
-	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
-		if state == webrtc.PeerConnectionStateFailed {
-			publication.fail(errors.New("SFU publisher transport failed"))
-			return
-		}
-		publication.emit(MediaEvent{State: state})
-	})
+	pc.OnConnectionStateChange(publication.connectionStateChanged)
 	pc.OnTrack(publication.consumeTrack)
+	pc.OnDataChannel(func(channel *webrtc.DataChannel) {
+		publication.mu.Lock()
+		input := publication.input
+		publication.mu.Unlock()
+		if input != nil {
+			input.AttachUp(channel)
+		} else {
+			_ = channel.Close()
+		}
+	})
 	media.publications[fence] = publication
 	go publication.runDemand()
 	return nil
+}
+
+func (publication *mediaPublication) connectionStateChanged(state webrtc.PeerConnectionState) {
+	if state == webrtc.PeerConnectionStateFailed {
+		publication.fail(errors.New("SFU publisher transport failed"))
+		return
+	}
+	publication.emit(MediaEvent{State: publication.pc.ConnectionState()})
 }
 
 func (publication *mediaPublication) wakeDemand() {
@@ -323,6 +344,16 @@ func (media *Media) AcceptPublisherOffer(fence ResourceFence, connectionID strin
 	if offer.Type != webrtc.SDPTypeOffer {
 		return webrtc.SessionDescription{}, errors.New("SFU publisher requires an offer")
 	}
+	publication.mu.Lock()
+	if publication.closed {
+		publication.mu.Unlock()
+		return webrtc.SessionDescription{}, errors.New("SFU publication is closed")
+	}
+	if publication.input == nil && strings.Contains(offer.SDP, "\nm=application ") {
+		publication.input = inputroute.New(nil)
+		inputroute.ObserveTransport(publication.pc.SCTP().Transport().ICETransport(), publication.input.SetUpAvailable)
+	}
+	publication.mu.Unlock()
 	if err = publication.pc.SetRemoteDescription(offer); err != nil {
 		return webrtc.SessionDescription{}, err
 	}
@@ -371,7 +402,7 @@ func (media *Media) AddPublisherICE(fence ResourceFence, connectionID string, ca
 	if err != nil {
 		return err
 	}
-	return publication.pc.AddICECandidate(candidate)
+	return forwarding.AddICECandidate(publication.pc, candidate)
 }
 
 func (media *Media) UpdatePublication(fence ResourceFence, connectionID string, metadata PublicationMedia) error {
@@ -422,10 +453,11 @@ func (publication *mediaPublication) consumeTrack(track *webrtc.TrackRemote, rec
 				Codec: track.Codec(), Formats: publication.metadata.Formats,
 				HeaderExtensions: receiver.GetParameters().HeaderExtensions,
 				OnRTCP: func(_ int, packets []rtcp.Packet) {
-					// Pion's ingress interceptors already own NACK and receiver reports.
+					// The buffer sees repaired primary sequence numbers and owns NACK;
+					// Pion retains receiver reports and transport-wide feedback.
 					for _, packet := range packets {
 						switch packet.(type) {
-						case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+						case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest, *rtcp.TransportLayerNack:
 							_ = publication.pc.WriteRTCP([]rtcp.Packet{packet})
 						}
 					}
@@ -526,7 +558,8 @@ func (media *Media) PrepareSubscriber(ctx context.Context, fence SubscriptionFen
 	key := subscriptionKey{peerID: fence.ViewerPeerID, connectionID: connectionID}
 	// The route-operation context bounds preparation, not committed media lifetime.
 	lifetime, cancel := context.WithCancel(context.Background())
-	subscriber := &mediaSubscription{key: key, ctx: lifetime, cancel: cancel, prepared: make(chan struct{})}
+	subscriber := &mediaSubscription{key: key, resourceConnectionID: fence.ConnectionID,
+		ctx: lifetime, cancel: cancel, prepared: make(chan struct{})}
 	publication.mu.Lock()
 	if publication.closed || publication.failure != nil || publication.subscribers[key] != nil {
 		publication.mu.Unlock()
@@ -566,7 +599,7 @@ func (media *Media) PrepareSubscriber(ctx context.Context, fence SubscriptionFen
 		audio = publication.audio
 	}
 	transport, err := forwarding.NewTransport(forwarding.TransportOptions{
-		Source: source, Settings: media.options.Settings, ConnectionID: fence.ViewerPeerID + ":" + connectionID,
+		Source: source, Settings: media.options.Settings(), ConnectionID: fence.ViewerPeerID + ":" + connectionID,
 		InitialBitrate: int(metadata.Formats[len(metadata.Formats)-1].Bitrate), Audio: audio,
 		OnDemandChanged: publication.wakeDemand,
 	})
@@ -580,7 +613,20 @@ func (media *Media) PrepareSubscriber(ctx context.Context, fence SubscriptionFen
 		return webrtc.SessionDescription{}, errors.New("SFU subscription media is unavailable")
 	}
 	subscriber.transport = transport
+	input := publication.input
 	publication.mu.Unlock()
+	if input != nil {
+		channel, channelErr := transport.PC.CreateDataChannel(inputroute.Label, nil)
+		if channelErr != nil {
+			return webrtc.SessionDescription{}, channelErr
+		}
+		lost := input.AttachDown(fence.ViewerPeerID+":"+connectionID, channel)
+		inputroute.ObserveTransport(transport.PC.SCTP().Transport().ICETransport(), func(available bool) {
+			if !available {
+				lost()
+			}
+		})
+	}
 	transport.PC.OnICECandidate(func(candidate *webrtc.ICECandidate) {
 		var value *webrtc.ICECandidateInit
 		if candidate != nil {
@@ -590,13 +636,7 @@ func (media *Media) PrepareSubscriber(ctx context.Context, fence SubscriptionFen
 		publication.emitSubscriber(subscriber, MediaEvent{Candidate: value})
 	})
 	transport.PC.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
-		if state == webrtc.PeerConnectionStateConnected {
-			if err := transport.SetConnected(); err != nil {
-				state = webrtc.PeerConnectionStateFailed
-			}
-		}
-		publication.emitSubscriber(subscriber, MediaEvent{State: state})
-		publication.wakeDemand()
+		publication.subscriberStateChanged(subscriber, state)
 	})
 	offer, err := transport.PC.CreateOffer(nil)
 	if err == nil {
@@ -606,6 +646,27 @@ func (media *Media) PrepareSubscriber(ctx context.Context, fence SubscriptionFen
 		return webrtc.SessionDescription{}, err
 	}
 	return offer, nil
+}
+
+func (publication *mediaPublication) subscriberStateChanged(subscriber *mediaSubscription, state webrtc.PeerConnectionState) {
+	publication.mu.Lock()
+	current := !publication.closed && publication.failure == nil && publication.subscribers[subscriber.key] == subscriber && subscriber.ctx.Err() == nil
+	publication.mu.Unlock()
+	if !current {
+		return
+	}
+	// Failed still belongs to the route's terminal failure owner. Other queued
+	// states describe current readiness, never permission to attach an old PC.
+	if state != webrtc.PeerConnectionStateFailed {
+		state = subscriber.transport.PC.ConnectionState()
+	}
+	if state == webrtc.PeerConnectionStateConnected {
+		if err := subscriber.transport.SetConnected(); err != nil {
+			state = webrtc.PeerConnectionStateFailed
+		}
+	}
+	publication.emitSubscriber(subscriber, MediaEvent{State: state})
+	publication.wakeDemand()
 }
 
 func (media *Media) subscriber(fence SubscriptionFence, connectionID string) (*mediaSubscription, error) {
@@ -660,7 +721,7 @@ func (media *Media) AddSubscriberICE(fence SubscriptionFence, connectionID strin
 	if err != nil {
 		return err
 	}
-	return subscriber.transport.PC.AddICECandidate(candidate)
+	return forwarding.AddICECandidate(subscriber.transport.PC, candidate)
 }
 
 func (media *Media) CloseSubscription(fence SubscriptionFence, connectionID string) error {
@@ -670,12 +731,19 @@ func (media *Media) CloseSubscription(fence SubscriptionFence, connectionID stri
 	}
 	key := subscriptionKey{peerID: fence.ViewerPeerID, connectionID: connectionID}
 	publication.mu.Lock()
-	subscriber := publication.subscribers[key]
-	publication.mu.Unlock()
-	if subscriber != nil {
-		return publication.closeSubscriber(subscriber)
+	var subscribers []*mediaSubscription
+	for _, subscriber := range publication.subscribers {
+		if subscriber.key == key || connectionID == fence.ConnectionID &&
+			subscriber.key.peerID == fence.ViewerPeerID && subscriber.resourceConnectionID == connectionID {
+			subscribers = append(subscribers, subscriber)
+		}
 	}
-	return nil
+	publication.mu.Unlock()
+	var closeErr error
+	for _, subscriber := range subscribers {
+		closeErr = errors.Join(closeErr, publication.closeSubscriber(subscriber))
+	}
+	return closeErr
 }
 
 func (publication *mediaPublication) closeSubscriber(subscriber *mediaSubscription) error {
@@ -711,6 +779,20 @@ func (media *Media) ClosePublication(fence ResourceFence) error {
 	return err
 }
 
+// RetirePublication detaches only the identified video publisher. Its logical
+// room reservation remains admitted; a replacement may be prepared immediately.
+// The caller owns scheduling and joining the returned physical close.
+func (media *Media) RetirePublication(fence ResourceFence, connectionID string) func() error {
+	media.mu.Lock()
+	defer media.mu.Unlock()
+	publication := media.publications[fence]
+	if publication == nil || publication.connectionID != connectionID {
+		return nil
+	}
+	delete(media.publications, fence)
+	return publication.close
+}
+
 func (publication *mediaPublication) close() error {
 	publication.closeOnce.Do(func() {
 		publication.mu.Lock()
@@ -727,8 +809,12 @@ func (publication *mediaPublication) close() error {
 			}
 		}
 		source := publication.source
+		input := publication.input
 		publication.mu.Unlock()
 		publication.closeErr = publication.pc.Close()
+		if input != nil {
+			input.Close()
+		}
 		for _, transport := range transports {
 			_ = transport.PC.Close()
 		}
@@ -752,6 +838,7 @@ func (media *Media) Close() error {
 		publications := media.publications
 		media.publications = nil
 		media.mu.Unlock()
+		media.closeErr = media.voice.close()
 		for _, publication := range publications {
 			media.closeErr = errors.Join(media.closeErr, publication.close())
 		}

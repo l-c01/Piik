@@ -66,11 +66,14 @@ const PRESENTATIONS: Partial<Record<ComicKind | HintKind, ComicPresentation>> = 
   "hint-admission-password": { tone: "off", motion: "still" },
   "hint-admission-invite": { tone: "off", motion: "still" },
   "hint-route-p2p-required": LIMITED,
-  "hint-nat-unavailable": LIMITED,
+  "hint-route-sfu-required": LIMITED,
   "hint-volume-basic": LIMITED,
   "hint-no-audio": LIMITED,
   "hint-pip-unavailable": LIMITED,
   "hint-fullscreen-unavailable": LIMITED,
+  "hint-voice-closed": LIMITED,
+  "hint-voice-host-microphone-unavailable": LIMITED,
+  "hint-voice-microphone-unavailable": LIMITED,
   "hint-share-audio-fixed": LIMITED,
   "hint-silent-share-fixed": LIMITED,
 };
@@ -81,17 +84,17 @@ export function getComicPresentation(kind?: ComicKind | HintKind): ComicPresenta
 
 const COLOURS: Record<ComicTone, string> = {
   off: "var(--comic-neutral, var(--ink))",
-  busy: "var(--action)",
+  busy: "var(--busy)",
   live: "var(--live)",
   warn: "var(--warn)",
   bad: "var(--danger)",
 };
 
-export function comicStyle(tone: ComicTone, motion: ComicMotion): CSSProperties {
+export function comicStyle(tone: ComicTone): CSSProperties {
   return {
     "--comic-tone": COLOURS[tone],
     "--comic-duration": "3.2s",
-    // Explanations inherit the tooltip's loop; standalone results play once.
-    "--comic-repeat": motion === "progress" ? "infinite" : undefined,
+    // Scene poses distinguish progress from a settled result, not repetition.
+    "--comic-repeat": "infinite",
   } as CSSProperties;
 }

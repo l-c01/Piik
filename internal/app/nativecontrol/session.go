@@ -22,6 +22,7 @@ import (
 	"github.com/TNTcraftHIM/Piik/internal/app/nativecapture"
 	"github.com/TNTcraftHIM/Piik/internal/app/nativehost"
 	"github.com/TNTcraftHIM/Piik/internal/app/nativeviewer"
+	"github.com/TNTcraftHIM/Piik/internal/app/remoteinput"
 	"github.com/TNTcraftHIM/Piik/internal/diagnostics"
 	"github.com/TNTcraftHIM/Piik/internal/server/protocol"
 	"github.com/pion/webrtc/v4"
@@ -33,15 +34,18 @@ const (
 	maxSTUNURLBytes   = 512
 	maxICEServers     = 8
 	maxURLsPerServer  = 8
-	maxEdgeCapacity   = 3
+	maxEdgeCapacity   = mediaedge.MaxRelayChildren
 )
 
 var identityPattern = regexp.MustCompile("^[A-Za-z0-9_-]{8,256}$")
 
 type Session struct {
 	captureProcess string
+	capture        nativehost.CaptureProvider
+	sources        sourceProvider
 	capabilities   nativecapture.Capabilities
 	portMapping    bool
+	remoteInput    *remoteinput.Manager
 	ctx            context.Context
 	cancel         context.CancelFunc
 	events         chan any
@@ -69,12 +73,27 @@ func New(
 	captureProcess string,
 	capabilities nativecapture.Capabilities,
 	portMapping bool,
+	remoteInput *remoteinput.Manager,
+) *Session {
+	return newSession(captureProcess, capabilities, portMapping, remoteInput, nil, processSources{captureProcess})
+}
+
+func newSession(
+	captureProcess string,
+	capabilities nativecapture.Capabilities,
+	portMapping bool,
+	remoteInput *remoteinput.Manager,
+	capture nativehost.CaptureProvider,
+	sources sourceProvider,
 ) *Session {
 	ctx, cancel := context.WithCancel(context.Background())
 	session := &Session{
 		captureProcess: captureProcess,
+		capture:        capture,
+		sources:        sources,
 		capabilities:   capabilities,
 		portMapping:    portMapping,
+		remoteInput:    remoteInput,
 		ctx:            ctx,
 		cancel:         cancel,
 		events:         make(chan any, 256),
@@ -135,7 +154,7 @@ func (session *Session) Handle(ctx context.Context, payload []byte) (result any,
 		if !session.capabilities.Microphone {
 			return operationFailure(envelope, errors.New("native microphone is unavailable")), nil
 		}
-		devices, err := nativecapture.ListMicrophones(ctx, session.captureProcess)
+		devices, err := session.sources.ListMicrophones(ctx)
 		if err != nil {
 			return operationFailure(envelope, err), nil
 		}
@@ -148,7 +167,7 @@ func (session *Session) Handle(ctx context.Context, payload []byte) (result any,
 		if err := decodeStrict(payload, &request); err != nil || request.Type != envelope.Type {
 			return nil, protocolViolation("native list-sources request is invalid")
 		}
-		targets, err := nativecapture.ListSources(ctx, session.captureProcess)
+		targets, err := session.sources.ListSources(ctx)
 		if err != nil {
 			return operationFailure(envelope, err), nil
 		}
@@ -161,11 +180,7 @@ func (session *Session) Handle(ctx context.Context, payload []byte) (result any,
 		if err := decodeStrict(payload, &request); err != nil || request.Type != envelope.Type {
 			return nil, protocolViolation("native source-preview request is invalid")
 		}
-		preview, err := nativecapture.PreviewSource(
-			ctx,
-			session.captureProcess,
-			request.Source,
-		)
+		preview, err := session.sources.PreviewSource(ctx, request.Source)
 		data := ""
 		if err == nil {
 			data = base64.StdEncoding.EncodeToString(preview)
@@ -200,9 +215,106 @@ func (session *Session) Handle(ctx context.Context, payload []byte) (result any,
 		slog.Debug("piik-client", "event", "native-profile-requested", "requestId", envelope.ID,
 			"share", diagnostics.ID(request.ShareID), "profile", nativeQualityProfile(request.Profile), "codec", request.Codec, "audio", request.Audio,
 			"sourceKind", request.Source.Kind, "adapterIndex", request.AdapterIndex, "encoderIndex", request.EncoderIndex)
+		envelope.reportSourceCancellation = request.ReportSourceCancellation
 		result = session.beginShare(ctx, envelope, request, complete)
 		asynchronous = result == nil
 		return result, nil
+	case "set-remote-input-peers":
+		var request remoteInputPeersRequest
+		if err := decodeStrict(payload, &request); err != nil || !validIdentities(request.ShareID) || len(request.Peers) > 20 {
+			return nil, protocolViolation("native input endpoints are invalid")
+		}
+		host := session.current(request.ShareID)
+		if host == nil {
+			return nil, errors.New("native share does not exist")
+		}
+		if err := host.SetRemoteInputPeers(request.Peers); err != nil {
+			return nil, err
+		}
+		return response(envelope, "remote-control-set"), nil
+	case "set-remote-control-policy":
+		var request remoteControlPolicyRequest
+		if err := decodeStrict(payload, &request); err != nil || !validIdentities(request.ShareID) {
+			return nil, protocolViolation("native remote-control policy is invalid")
+		}
+		host := session.current(request.ShareID)
+		if host == nil {
+			return nil, errors.New("native share does not exist")
+		}
+		// Revocation is independent of capture preparation and its operation slot.
+		if request.Mode == "off" {
+			apply, err := host.PrepareRemoteInputPolicy(request.Mode, request.Password, request.CoPlay)
+			if err != nil {
+				return nil, err
+			}
+			return response(envelope, "remote-control-set"), apply()
+		}
+		var apply func() error
+		result = session.runHostOperation(host, envelope, func() error {
+			var err error
+			apply, err = host.PrepareRemoteInputPolicy(request.Mode, request.Password, request.CoPlay)
+			return err
+		}, func() (any, error) {
+			err := apply()
+			return response(envelope, "remote-control-set"), err
+		}, complete)
+		asynchronous = result == nil
+		return result, nil
+	case "set-remote-control":
+		var request remoteControlRequest
+		if err := decodeStrict(payload, &request); err != nil ||
+			!validIdentities(request.ShareID, request.RequestID) || request.Allow == nil {
+			return nil, protocolViolation("native remote-control decision is invalid")
+		}
+		host := session.current(request.ShareID)
+		if host == nil {
+			return nil, errors.New("native share does not exist")
+		}
+		if err := host.DecideRemoteInput(request.RequestID, *request.Allow); err != nil {
+			return nil, err
+		}
+		return response(envelope, "remote-control-set"), nil
+	case "set-remote-control-simultaneous":
+		var request remoteControlSimultaneousRequest
+		if err := decodeStrict(payload, &request); err != nil || !validIdentities(request.ShareID) || request.Enabled == nil {
+			return nil, protocolViolation("native simultaneous control policy is invalid")
+		}
+		host := session.current(request.ShareID)
+		if host == nil {
+			return nil, errors.New("native share does not exist")
+		}
+		if err := host.SetRemoteInputSimultaneous(*request.Enabled); err != nil {
+			return nil, err
+		}
+		return response(envelope, "remote-control-set"), nil
+	case "get-remote-stop-shortcut", "set-remote-stop-shortcut":
+		var request remoteStopShortcutRequest
+		if err := decodeStrict(payload, &request); err != nil || !validIdentities(request.ShareID) ||
+			(envelope.Type == "get-remote-stop-shortcut" && request.Key != 0) ||
+			(envelope.Type == "set-remote-stop-shortcut" && !remoteinput.ValidStopKey(request.Key)) {
+			return nil, protocolViolation("native remote-control shortcut is invalid")
+		}
+		if session.current(request.ShareID) == nil || !session.remoteInput.SupportsStopShortcut() {
+			return nil, errors.New("native remote-control shortcut is unavailable")
+		}
+		var state remoteinput.StopShortcut
+		var err error
+		if envelope.Type == "get-remote-stop-shortcut" {
+			state, err = session.remoteInput.ReadStopShortcut()
+		} else {
+			state, err = session.remoteInput.SetStopShortcut(request.Key)
+		}
+		return remoteStopShortcutResponse{responseEnvelope{envelope.Version, envelope.ID, "remote-stop-shortcut"}, state}, err
+	case "set-share-volume":
+		var request shareVolumeRequest
+		if err := decodeStrict(payload, &request); err != nil || !validIdentities(request.ShareID) || request.Volume == nil {
+			return nil, protocolViolation("native share volume request is invalid")
+		}
+		host := session.current(request.ShareID)
+		if host == nil {
+			return nil, errors.New("native share does not exist")
+		}
+		return response(envelope, "share-volume-set"), host.SetVolume(*request.Volume)
 	case "set-microphone":
 		var request microphoneRequest
 		if err := decodeStrict(payload, &request); err != nil || !validIdentities(request.ShareID) ||
@@ -225,7 +337,7 @@ func (session *Session) Handle(ctx context.Context, payload []byte) (result any,
 		if request.Enabled == nil && request.DeviceID == nil {
 			return response(envelope, "microphone-set"), nil
 		}
-		result = session.runHostOperation(host, envelope, func() (any, error) {
+		result = session.runHostOperation(host, envelope, nil, func() (any, error) {
 			err := host.SetMicrophone(request.Enabled, nil, request.DeviceID)
 			return response(envelope, "microphone-set"), err
 		}, complete)
@@ -262,6 +374,7 @@ func (session *Session) Handle(ctx context.Context, payload []byte) (result any,
 			!validIdentities(request.ShareID) || !request.Source.Valid() {
 			return nil, protocolViolation("native replace-share-source request is invalid")
 		}
+		envelope.reportSourceCancellation = request.ReportSourceCancellation
 		if err := session.validateAudioExclusion(request.Source, request.Audio, request.ExcludeAudio); err != nil {
 			return nil, err
 		}
@@ -275,7 +388,7 @@ func (session *Session) Handle(ctx context.Context, payload []byte) (result any,
 		slog.Debug("piik-client", "event", "native-source-requested", "requestId", envelope.ID,
 			"share", diagnostics.ID(request.ShareID), "sourceKind", request.Source.Kind, "audio", audio,
 			"adapterIndex", request.AdapterIndex, "encoderIndex", request.EncoderIndex)
-		result = session.runHostOperation(host, envelope, func() (any, error) {
+		result = session.runHostOperation(host, envelope, nil, func() (any, error) {
 			err := host.ReplaceSource(nativecapture.VideoOptions{
 				Target:            request.Source,
 				ShowCaptureBorder: request.ShowCaptureBorder && session.capabilities.CaptureBorderControl,
@@ -472,7 +585,7 @@ func (session *Session) Close() error {
 }
 
 func (session *Session) updateHost(host *nativehost.Session, request requestEnvelope, shareID string, profile nativehost.QualityProfile, complete func(any, error)) any {
-	return session.runHostOperation(host, request, func() (any, error) {
+	return session.runHostOperation(host, request, nil, func() (any, error) {
 		err := host.UpdateProfile(profile)
 		return session.shareUpdateResult(request, shareID, profile, err), err
 	}, complete)
@@ -480,11 +593,19 @@ func (session *Session) updateHost(host *nativehost.Session, request requestEnve
 
 // Capture mutations share one bounded operation slot. Stop remains
 // synchronous and cancels the owning share before joining this completion.
-func (session *Session) runHostOperation(host *nativehost.Session, request requestEnvelope, operation func() (any, error), complete func(any, error)) any {
+func (session *Session) runHostOperation(host *nativehost.Session, request requestEnvelope, prepare func() error, operation func() (any, error), complete func(any, error)) any {
 	session.mu.Lock()
 	if session.closed || session.host != host || session.updateDone != nil || session.startCancel != nil {
 		session.mu.Unlock()
 		return operationFailure(request, errors.New("native share operation is unavailable or already active"))
+	}
+	// Register an authority-changing intent before asynchronous work can be
+	// overtaken by off/pause. This step never waits for an OS permission dialog.
+	if prepare != nil {
+		if err := prepare(); err != nil {
+			session.mu.Unlock()
+			return operationFailure(request, err)
+		}
 	}
 	done := make(chan struct{})
 	session.updateDone = done
@@ -588,9 +709,17 @@ func (session *Session) startShare(
 		return nil, errors.New("native share is already active")
 	}
 	session.mu.Unlock()
+	// Old pages reject unknown events. Only an opted-in page can own input
+	// requests; this advertises support, not permission for any Viewer.
+	var input *remoteinput.Manager
+	if request.RemoteInput {
+		input = session.remoteInput
+	}
 	host, err := nativehost.Start(ctx, nativehost.Options{
+		RemoteInput:    input,
 		ShareID:        request.ShareID,
 		CaptureProcess: session.captureProcess,
+		Capture:        session.capture,
 		Video: nativecapture.VideoOptions{
 			Target:            request.Source,
 			ShowCaptureBorder: request.ShowCaptureBorder && session.capabilities.CaptureBorderControl,
@@ -599,7 +728,7 @@ func (session *Session) startShare(
 			EncoderIndex:      request.EncoderIndex,
 			Profile:           profile.Video,
 		},
-		MicrophoneMixing: request.MicrophoneMixing && session.capabilities.Microphone,
+		MicrophoneMixing: request.MicrophoneMixing,
 		ExcludeAudio:     request.ExcludeAudio,
 		Profile:          profile,
 		EdgeCapacity:     request.EdgeCapacity,
@@ -633,7 +762,7 @@ func (session *Session) startShare(
 	codec := host.Codec()
 	slog.Debug("piik-client", "event", "native-profile-applied", "requestId", envelope.ID,
 		"share", diagnostics.ID(request.ShareID), "profile", profile, "codec", codec, "audio", host.HasAudio())
-	go func() { defer cancel(); session.watchHost(host) }()
+	go func() { defer cancel(); session.watchHost(host, request.ReportCaptureFailure) }()
 	return shareStartedResponse{
 		responseEnvelope: response(envelope, "share-started"),
 		ShareID:          request.ShareID,
@@ -870,20 +999,37 @@ func (session *Session) stopViewer(shareID string) {
 	_ = viewer.Close()
 }
 
-func (session *Session) watchHost(host *nativehost.Session) {
-	err, open := <-host.Done()
-	session.mu.Lock()
-	if session.host == host {
-		session.host = nil
-	}
-	session.mu.Unlock()
-	if open {
-		session.emit(shareEndedEvent{
-			Version: loopback.ProtocolVersion,
-			Type:    "share-ended",
-			ShareID: host.ShareID(),
-			Failed:  err != nil,
-		})
+func (session *Session) watchHost(host *nativehost.Session, reportFailure bool) {
+	for {
+		select {
+		case <-host.RemoteInputChanges():
+			session.emit(loopback.ControlEvent{
+				Value: remoteControlStateEvent{
+					eventEnvelope: eventEnvelope{Version: loopback.ProtocolVersion, Type: "remote-control-state", ShareID: host.ShareID()},
+					State:         host.RemoteInputState(),
+				},
+				Current: func() bool { return session.current(host.ShareID()) == host },
+			})
+		case err, open := <-host.Done():
+			session.mu.Lock()
+			if session.host == host {
+				session.host = nil
+			}
+			session.mu.Unlock()
+			if open {
+				ended := shareEndedEvent{
+					Version: loopback.ProtocolVersion,
+					Type:    "share-ended",
+					ShareID: host.ShareID(),
+					Failed:  err != nil,
+				}
+				if reportFailure && err != nil {
+					ended.Failure = nativecapture.FailureDetails(err)
+				}
+				session.emit(ended)
+			}
+			return
+		}
 	}
 }
 
@@ -918,22 +1064,7 @@ func viewerEventMessage(event nativeviewer.Event) any {
 			NatTraversalPath: event.NatTraversalPath,
 		}
 	case "edge-quality":
-		quality := event.Quality
-		return edgeQualityEvent{
-			eventEnvelope:         base,
-			SampleTimestampMs:     quality.SampleTimestampMs,
-			SampleWindowMs:        quality.SampleWindowMs,
-			RTPStatsID:            quality.RTPStatsID,
-			TrackIdentifier:       quality.TrackIdentifier,
-			State:                 quality.State,
-			Reason:                quality.Reason,
-			IntervalFramesEncoded: quality.IntervalFramesEncoded,
-			FramesPerSecond:       quality.FramesPerSecond,
-			BitrateKbps:           quality.BitrateKbps,
-			AvailableOutgoingKbps: quality.AvailableOutgoingKbps,
-			Width:                 quality.Width,
-			Height:                quality.Height,
-		}
+		return qualityEvent(base, event.Quality)
 	default:
 		return edgeStateEvent{eventEnvelope: base, State: event.State}
 	}
@@ -971,24 +1102,27 @@ func eventMessage(event nativehost.Event) any {
 			NatTraversalPath: event.NatTraversalPath,
 		}
 	case "edge-quality":
-		quality := event.Quality
-		return edgeQualityEvent{
-			eventEnvelope:         base,
-			SampleTimestampMs:     quality.SampleTimestampMs,
-			SampleWindowMs:        quality.SampleWindowMs,
-			RTPStatsID:            quality.RTPStatsID,
-			TrackIdentifier:       quality.TrackIdentifier,
-			State:                 quality.State,
-			Reason:                quality.Reason,
-			IntervalFramesEncoded: quality.IntervalFramesEncoded,
-			FramesPerSecond:       quality.FramesPerSecond,
-			BitrateKbps:           quality.BitrateKbps,
-			AvailableOutgoingKbps: quality.AvailableOutgoingKbps,
-			Width:                 quality.Width,
-			Height:                quality.Height,
-		}
+		return qualityEvent(base, event.Quality)
 	default:
 		return captureStateEvent{eventEnvelope: base, State: event.State}
+	}
+}
+
+func qualityEvent(base eventEnvelope, quality *mediaedge.QualitySample) edgeQualityEvent {
+	return edgeQualityEvent{
+		eventEnvelope:         base,
+		SampleTimestampMs:     quality.SampleTimestampMs,
+		SampleWindowMs:        quality.SampleWindowMs,
+		RTPStatsID:            quality.RTPStatsID,
+		TrackIdentifier:       quality.TrackIdentifier,
+		State:                 quality.State,
+		Reason:                quality.Reason,
+		IntervalFramesSent:    quality.IntervalFramesSent,
+		FramesPerSecond:       quality.FramesPerSecond,
+		BitrateKbps:           quality.BitrateKbps,
+		AvailableOutgoingKbps: quality.AvailableOutgoingKbps,
+		Width:                 quality.Width,
+		Height:                quality.Height,
 	}
 }
 
@@ -1103,9 +1237,13 @@ func operationFailure(request requestEnvelope, causes ...error) requestFailedRes
 		slog.Debug("piik-client", "event", "native-operation-failed", "requestId", request.ID,
 			"requestType", diagnostics.SafeText(request.Type), diagnostics.Error(causes[0]))
 	}
+	code := "operation-failed"
+	if request.reportSourceCancellation && len(causes) > 0 && errors.Is(causes[0], nativecapture.ErrSourceCanceled) {
+		code = "source-canceled"
+	}
 	return requestFailedResponse{
 		responseEnvelope: response(request, "request-failed"),
-		Code:             "operation-failed",
+		Code:             code,
 	}
 }
 

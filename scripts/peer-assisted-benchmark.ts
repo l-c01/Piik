@@ -602,9 +602,6 @@ function parseBenchmarkConfig(
       "BENCHMARK_QUALITY_SMOKE requires a selected viewer count of at least 3",
     );
   }
-  if (environment.BENCHMARK_CANARY && environment.BENCHMARK_CANARY !== "none") {
-    throw new Error("BENCHMARK_CANARY is obsolete; this gate covers topology and relay-loss recovery");
-  }
   const recoveryText = environment.BENCHMARK_RECOVERY_VIEWERS?.trim();
   const recoveryViewerCount = recoveryText ? Number(recoveryText) : null;
   if (
@@ -2545,15 +2542,13 @@ async function startHost(
     5_000, "sharing settings", signal);
   if (codecMode !== "auto") {
     await evaluate(cdp, page, `(() => {
-      const technical = document.querySelector('#host-advanced-door details');
-      if (technical instanceof HTMLDetailsElement && !technical.open) technical.querySelector('summary')?.click();
+      const picture = document.querySelector('#host-advanced-door .lr-sharing-picture-details');
+      if (picture instanceof HTMLDetailsElement && !picture.open) picture.querySelector('summary')?.click();
     })()`);
     await waitForPage(
       cdp,
       page,
-      `Array.from(document.querySelectorAll('#host-advanced-door button')).some(
-        (button) => button instanceof HTMLButtonElement && button.getAttribute('aria-label')?.startsWith('${codecMode.toUpperCase()}')
-      )`,
+      `document.querySelector('#host-advanced-door button[name="videoCodec"][value="${codecMode}"]') instanceof HTMLButtonElement`,
       5_000,
       `${codecMode} codec control`,
       signal,
@@ -2562,9 +2557,7 @@ async function startHost(
       cdp,
       page,
       `(() => {
-        const button = Array.from(document.querySelectorAll('#host-advanced-door button')).find(
-          (candidate) => candidate instanceof HTMLButtonElement && candidate.getAttribute('aria-label')?.startsWith('${codecMode.toUpperCase()}')
-        );
+        const button = document.querySelector('#host-advanced-door button[name="videoCodec"][value="${codecMode}"]');
         if (!(button instanceof HTMLButtonElement)) throw new Error('Codec mode button missing');
         button.click();
         return true;
@@ -2586,9 +2579,16 @@ async function startHost(
       return true;
     })()`,
   );
-  await waitForPage(cdp, page, "document.querySelector('.lr-source-option.is-browser')",
-    5_000, "Browser capture choice", signal);
-  await evaluate(cdp, page, "document.querySelector('.lr-source-option.is-browser').click()");
+  await waitForPage(cdp, page, `(() => {
+    const tab = document.querySelector('button[data-source-tab="browser"]');
+    return tab instanceof HTMLButtonElement && !tab.disabled && tab.getClientRects().length > 0;
+  })()`, 5_000, "Browser capture tab", signal);
+  await evaluate(cdp, page, `document.querySelector('button[data-source-tab="browser"]').click()`);
+  await waitForPage(cdp, page, `(() => {
+    const choice = document.querySelector('[role="tabpanel"] button.lr-source-option');
+    return choice instanceof HTMLButtonElement && !choice.disabled && choice.getClientRects().length > 0;
+  })()`, 5_000, "Browser capture choice", signal);
+  await evaluate(cdp, page, `document.querySelector('[role="tabpanel"] button.lr-source-option').click()`);
   await waitForPage(
     cdp,
     page,

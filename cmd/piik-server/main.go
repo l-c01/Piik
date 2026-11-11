@@ -1,6 +1,6 @@
 // Command piik-server is the Hosted Piik entry point: it loads the
 // environment, serves the embedded Browser UI together with the signaling and
-// room API, and stops on SIGINT or SIGTERM.
+// room API, and performs ordered process shutdown.
 //
 // Two maintenance modes exit without serving: --check-config validates the
 // environment (the release wrapper runs it as the service user before cutover)
@@ -17,16 +17,16 @@ import (
 	"log"
 	"log/slog"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/TNTcraftHIM/Piik/internal/diagnostics"
+	"github.com/TNTcraftHIM/Piik/internal/processsignal"
 	"github.com/TNTcraftHIM/Piik/internal/server/app"
 	"github.com/TNTcraftHIM/Piik/internal/server/config"
 	"github.com/TNTcraftHIM/Piik/internal/server/webassets"
+	"github.com/TNTcraftHIM/Piik/internal/tlsconfig"
 )
 
 // shutdownTimeout bounds the ordered stop (signaling, listener, room store).
@@ -138,8 +138,11 @@ func serve(debug bool) (returnedErr error) {
 		"host", configuration.ListenHost, "port", port, "publicUrl", config.Origin(configuration.PublicBaseURL),
 		"sqlite", configuration.RoomDatabasePath != "", "siteAccessProtected", configuration.SiteAccessPassword != "",
 		"sfu", configuration.SFU != nil, "natPrediction", configuration.NATPredictionEnabled)
+	if configuration.TLS != nil {
+		logger.Info("HTTPS certificate", "sha256", tlsconfig.Fingerprint(configuration.TLS))
+	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := processsignal.NotifyContext(context.Background())
 	// One bounded background lookup never delays serving. Join it before closing
 	// diagnostic outputs so shutdown cannot leave a late writer behind.
 	releaseChecked := make(chan struct{})
@@ -154,10 +157,14 @@ func serve(debug bool) (returnedErr error) {
 		stop()
 		<-releaseChecked
 	}()
-	<-ctx.Done()
+	var serveErr error
+	select {
+	case <-ctx.Done():
+	case serveErr = <-server.Done():
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
-	return server.Close(shutdownCtx)
+	return errors.Join(serveErr, server.Close(shutdownCtx))
 }
 
 func serverDebugEnabled(value string) bool {

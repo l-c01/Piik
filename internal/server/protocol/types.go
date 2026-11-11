@@ -37,7 +37,7 @@ var (
 var (
 	degradationPreferences       = []string{"maintain-resolution", "balanced", "maintain-framerate"}
 	mediaRoutePhases             = []string{"prepare", "active"}
-	routeDemandReasons           = []string{"join", "edge-unavailable", "parent-departed", "capacity-reduction", "sfu-bootstrap", "direct-convergence", "quality-convergence", "root-convergence"}
+	routeDemandReasons           = []string{"join", "edge-unavailable", "parent-departed", "capacity-reduction", "sfu-bootstrap", "direct-convergence", "quality-convergence", "root-convergence", "publication-attach"}
 	routeDiagnosticFinalRoutes   = []string{"direct", "sfu", "waiting", "failed"}
 	routeDiagnosticBuckets       = []string{"none", "stale", "endpoint-capacity", "sfu-admission", "candidate-failed", "first-frame-timeout", "operation-deadline", "aborted"}
 	routeDiagnosticStages        = []string{"admission", "first-frame", "quality-proof"}
@@ -185,11 +185,21 @@ func (v *RoutePolicy) UnmarshalJSON(data []byte) error {
 
 // RuntimeCapabilities mirrors runtimeCapabilitiesSchema.
 type RuntimeCapabilities struct {
-	Sfu              bool `json:"sfu"`
-	SfuOnly          bool `json:"sfuOnly,omitempty"`
-	NatPrediction    bool `json:"natPrediction"`
-	RoomInteractions bool `json:"roomInteractions,omitempty"`
-	HostRoomSession  bool `json:"hostRoomSession,omitempty"`
+	Sfu                        bool     `json:"sfu"`
+	SfuOnly                    bool     `json:"sfuOnly,omitempty"`
+	NatPrediction              bool     `json:"natPrediction"`
+	RoomInteractions           bool     `json:"roomInteractions,omitempty"`
+	RoomVoice                  bool     `json:"roomVoice,omitempty"`
+	RoomVoiceListeningPresence bool     `json:"roomVoiceListeningPresence,omitempty"`
+	RoomVoiceBitrate           bool     `json:"roomVoiceBitrate,omitempty"`
+	RelayVolunteer             bool     `json:"relayVolunteer,omitempty"`
+	RoomRelayCapacity          bool     `json:"roomRelayCapacity,omitempty"`
+	HostRoomSession            bool     `json:"hostRoomSession,omitempty"`
+	RemoteInput                bool     `json:"remoteInput,omitempty"`
+	ViewerRouteSelection       bool     `json:"viewerRouteSelection,omitempty"`
+	AudioPresence              bool     `json:"audioPresence,omitempty"`
+	CoPlayPresence             bool     `json:"coPlayPresence,omitempty"`
+	RoomReactionIDs            []string `json:"roomReactionIds,omitempty"`
 }
 
 // UnmarshalJSON implements json.Unmarshaler.
@@ -202,17 +212,39 @@ func (v *RuntimeCapabilities) UnmarshalJSON(data []byte) error {
 	if present == nil {
 		return errors.New("runtime capabilities must be an object")
 	}
-	if err := present.optional("sfu", "sfuOnly", "roomInteractions", "hostRoomSession", "natPrediction"); err != nil {
+	if err := present.optional("sfu", "sfuOnly", "roomInteractions", "roomVoice", "roomVoiceListeningPresence", "roomVoiceBitrate", "relayVolunteer", "roomRelayCapacity", "hostRoomSession", "natPrediction", "remoteInput", "viewerRouteSelection", "audioPresence", "coPlayPresence", "roomReactionIds"); err != nil {
 
 		return err
 	}
 	for key, target := range map[string]*bool{
 		"sfu": &v.Sfu, "sfuOnly": &v.SfuOnly, "natPrediction": &v.NatPrediction,
 		"roomInteractions": &v.RoomInteractions, "hostRoomSession": &v.HostRoomSession,
+		"roomVoice":                  &v.RoomVoice,
+		"roomVoiceListeningPresence": &v.RoomVoiceListeningPresence,
+		"roomVoiceBitrate":           &v.RoomVoiceBitrate,
+		"relayVolunteer":             &v.RelayVolunteer,
+		"roomRelayCapacity":          &v.RoomRelayCapacity,
+		"remoteInput":                &v.RemoteInput,
+		"viewerRouteSelection":       &v.ViewerRouteSelection,
+		"audioPresence":              &v.AudioPresence,
+		"coPlayPresence":             &v.CoPlayPresence,
 	} {
 		if value, ok := present[key]; ok {
 			if err := json.Unmarshal(value, target); err != nil {
 				return err
+			}
+		}
+	}
+	if value, ok := present["roomReactionIds"]; ok {
+		if err := json.Unmarshal(value, &v.RoomReactionIDs); err != nil {
+			return err
+		}
+		if len(v.RoomReactionIDs) > 64 {
+			return errors.New("too many room reaction identifiers")
+		}
+		for _, id := range v.RoomReactionIDs {
+			if !reactionIDPattern.MatchString(id) {
+				return errors.New("invalid room reaction identifier")
 			}
 		}
 	}
@@ -609,7 +641,7 @@ func (v *ParticipantRouteAssignment) UnmarshalJSON(data []byte) error {
 	if err := present.requireNullable("sfuPublicationGeneration"); err != nil {
 		return err
 	}
-	if len(v.ChildPeerIDs) > MaxEndpointMediaCopyCapacity {
+	if len(v.ChildPeerIDs) > MaxViewersPerRoomLimit {
 		return errors.New("childPeerIds holds too many entries")
 	}
 	seen := make(map[string]struct{}, len(v.ChildPeerIDs))
@@ -742,8 +774,8 @@ func (v *RouteDiagnosticChild) UnmarshalJSON(data []byte) error {
 	if !inRangeInt(v.Ordinal, 1, MaxViewersPerRoomLimit) {
 		return errors.New("route diagnostic ordinal is out of range")
 	}
-	if !inRangeInt(v.EffectiveCapacity, 0, MaxEndpointMediaCopyCapacity) ||
-		!inRangeInt(v.ChildCount, 0, MaxEndpointMediaCopyCapacity) {
+	if !inRangeInt(v.EffectiveCapacity, 0, MaxViewersPerRoomLimit) ||
+		!inRangeInt(v.ChildCount, 0, MaxViewersPerRoomLimit) {
 		return errors.New("route diagnostic capacity is out of range")
 	}
 	for _, duration := range []*Int{v.DemandAgeMs, v.QueueWaitMs, v.CandidateStartMs,

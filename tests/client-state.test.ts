@@ -47,7 +47,7 @@ import {
   SignalingClient,
 } from "../src/client/lib/signaling.ts";
 import { deriveParticipantTopology } from "../src/client/lib/participant-topology.ts";
-import { labelParticipantSnapshot } from "../src/client/lib/viewer-presence.ts";
+import { labelParticipantNames, labelParticipantSnapshot } from "../src/client/lib/viewer-presence.ts";
 import { qualityEvidenceWindowFromMetrics } from "../src/client/media/viewer-quality-evidence.ts";
 import {
   collectConnectionMetrics,
@@ -83,6 +83,18 @@ function routeAuthenticated(
 }
 
 describe("browser-local display name", () => {
+  it("disambiguates distinct chat senders while retaining repeated and historical names", () => {
+    const first = { peerId: "viewer_AAAAAAsuffix", displayName: "观众" };
+    const other = { peerId: "viewer_BBBBBBsuffix", displayName: "观众" };
+    expect(labelParticipantNames([first, first]).map(sender => sender.label)).toEqual(["观众", "观众"]);
+    const senders = labelParticipantNames([first, first, other, { ...first, displayName: "新昵称" }]);
+    expect(senders[0].label).toBe(senders[1].label);
+    expect(senders[0].label).not.toBe(senders[2].label);
+    expect(senders[0].peerIdSuffix.length).toBeGreaterThan(6);
+    expect(senders.map(sender => sender.displayName)).toEqual(["观众", "观众", "观众", "新昵称"]);
+    expect(senders[3].label).toBe("新昵称");
+  });
+
   it("localizes text defaults and uses visual emoji identities", () => {
     setCopy({ lang: "zh", vis: false });
     expect(defaultViewerDisplayName(false)).toBe("观众");
@@ -1317,7 +1329,7 @@ describe("client signaling recovery policy", () => {
     signal.stop();
   });
 
-  it("enables negotiated room data after authentication without replacing signaling or exposing it to media handlers", () => {
+  it.each([false, true])("negotiates room reactions without replacing signaling (initial discovery: %s)", initial => {
     vi.useFakeTimers();
     const sockets: FakeWebSocket[] = [];
     class FakeWebSocket extends EventTarget {
@@ -1334,7 +1346,7 @@ describe("client signaling recovery policy", () => {
     const onMessage = vi.fn();
     const signal = new SignalingClient({ roomId: "1234", role: "viewer", clientId: "viewer-client" }, {
       onMessage, onStatus: vi.fn(), onTerminated: vi.fn(), onAccessRequired: vi.fn(),
-    });
+    }, undefined, initial ? { roomInteractions: true, roomReactionIds: ["heart"] } : {});
     const receive = (body: object) => {
       const event = new Event("message");
       Object.defineProperty(event, "data", { value: JSON.stringify(body) });
@@ -1347,10 +1359,13 @@ describe("client signaling recovery policy", () => {
       iceConfig: { iceServers: [], natPredictionStunUrls: [] }, codeEntryPolicy: "open",
       viewerAuthorizationGeneration: "viewer_generation_12345678", ...routeAuthenticated(),
     });
-    expect(signal.interactions).toBeNull();
-    expect(sockets[0].send).toHaveBeenCalledTimes(1);
-    const data = signal.enableRoomInteractions()!;
+    if (initial) expect(signal.interactions?.getSnapshot().reactionIds).toEqual(["heart"]);
+    else expect(signal.interactions).toBeNull();
+    expect(sockets[0].send).toHaveBeenCalledTimes(initial ? 2 : 1);
+    const data = signal.enableRoomInteractions(["heart", "thumbsup", "future-effect"])!;
+    expect(data.getSnapshot().reactionIds).toEqual(["thumbsup", "heart"]);
     expect(sockets[0].send).toHaveBeenLastCalledWith(JSON.stringify({ type: "subscribe-room-interactions" }));
+    expect(sockets[0].send).toHaveBeenCalledTimes(2);
     receive({ type: "room-interactions-ready", serverTime: Date.now() });
     expect(data.getSnapshot().ready).toBe(true);
     expect(sockets).toHaveLength(1);

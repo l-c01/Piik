@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import { z } from "zod";
 
 import { BrandMark } from "../components/living/BrandMark";
@@ -8,26 +8,28 @@ import { AppReleaseNotice } from "../components/living/AppReleaseNotice";
 import { AppHeader } from "../components/living/Header";
 import { LauncherForm, type AppMode } from "../components/living/LauncherForm";
 import { Btn, Pill } from "../components/living/primitives";
-import { hasCopyPreference, useCopy } from "../ui/copy";
+import { hasCopyPreference, isCopyKey, useCopy } from "../ui/copy";
 import { consoleLanguage } from "../locales";
 import { Glyph } from "../ui/icons";
-import { currentThemePreference } from "../ui/theme";
+import { currentThemePreference, subscribeTheme } from "../ui/theme";
 import { clientLaunchURL, type ClientLaunchPresentation } from "../lib/session";
-import {
-  checkReleaseUpdate,
-  type ReleaseUpdateNotice,
-} from "../lib/release-update";
+import type { AppReleaseIdentity } from "../lib/release-update";
+import { useReleaseUpdate } from "../lib/use-release-update";
 
 const launcherStateSchema = z.object({
-  site: z.string(),
+  sites: z.array(z.string()),
+  startupSite: z.string(),
   localAccessPassword: z.string(),
   defaultMode: z.enum(["local", "link"]),
+  modes: z.array(z.enum(["local", "link"])).default(["local", "link"]),
   target: z.string().optional(),
   starting: z.boolean().optional(),
+  reason: z.string().optional(),
   detail: z.string().optional(),
   revision: z.string(),
   version: z.string().default("development"),
   packageTarget: z.string().optional(),
+  controlPort: z.number().int().optional(),
   debug: z.boolean().optional(),
   lan: z.object({
     addresses: z.array(z.object({ address: z.string(), name: z.string() })),
@@ -35,48 +37,60 @@ const launcherStateSchema = z.object({
   }).optional(),
 });
 const launcherResultSchema = z.object({ target: z.string().url() }).strict();
-const launcherErrorSchema = z.object({ detail: z.string() });
+const launcherErrorSchema = z.object({ reason: z.string().optional(), detail: z.string() });
 
 export function AppLauncherPage() {
   const { lang, vis, t } = useCopy();
+  // Rendered entry URLs follow theme changes before any browser link action.
+  useSyncExternalStore(subscribeTheme, currentThemePreference);
   const [loading, setLoading] = useState(true);
   const [starting, setStarting] = useState(false);
   const [mode, setMode] = useState<AppMode>("link");
-  const [site, setSite] = useState("");
+  const [modes, setModes] = useState<readonly AppMode[]>(["local", "link"]);
+  const [sites, setSites] = useState<string[]>([]);
+  const [startupSite, setStartupSite] = useState("");
+  const [openOnApproval, setOpenOnApproval] = useState(false);
   const [localAccessPassword, setLocalAccessPassword] = useState("");
-  const [error, setError] = useState<{ kind: "load" | "launch"; detail?: string } | null>(null);
+  const [error, setError] = useState<{ kind: "load" | "launch"; reason?: string; detail?: string } | null>(null);
   const [appDebug, setAppDebug] = useState<boolean | undefined>();
   const [debug, setDebug] = useState(false);
   const [debugBusy, setDebugBusy] = useState(false);
   const [debugError, setDebugError] = useState(false);
   const [reload, setReload] = useState(0);
   const [lan, setLan] = useState<z.infer<typeof launcherStateSchema>["lan"]>();
-  const [update, setUpdate] = useState<ReleaseUpdateNotice | null>(null);
+  const [build, setBuild] = useState<AppReleaseIdentity>();
+  const { update } = useReleaseUpdate(build);
   const [version, setVersion] = useState<string>();
   const [target, setTarget] = useState<string>();
+  const [controlPort, setControlPort] = useState<number>();
   const [siteBusy, setSiteBusy] = useState(false);
   const [siteError, setSiteError] = useState<string>();
+  const [siteEntry, setSiteEntry] = useState({ origin: "", confirming: false });
   // Background reads cannot replace a newer command's result or optimistic state.
   const stateChanges = useRef({ revision: 0, pending: 0 });
-  const requestedSite = new URLSearchParams(window.location.search).get("site");
+  const externalSite = new URLSearchParams(window.location.search).get("site");
+  const manualSite = externalSite === null && siteEntry.confirming;
+  const requestedSite = externalSite ?? (manualSite ? siteEntry.origin : null);
   const validSite = requestedSite && (() => {
     try {
       const url = new URL(requestedSite);
       return ["http:", "https:"].includes(url.protocol) && url.origin === requestedSite;
     } catch { return false; }
   })();
-  const approvalCurrent = validSite && site === requestedSite;
+  const approvalCurrent = validSite && sites.includes(requestedSite);
+  const openSiteOnStart = Boolean(approvalCurrent && startupSite === requestedSite);
 
   useEffect(() => {
     // The App's saved exact origin owns permission, including repeat connections.
     // The requesting page still verifies authorized health before using App.
-    if (approvalCurrent) window.opener?.postMessage({ type: "piik-app-approved", site: requestedSite }, requestedSite);
-  }, [approvalCurrent, requestedSite]);
+    // The opener closes this page. Finish an explicitly selected startup
+    // preference first, and leave a failed save visible for correction.
+    if (!manualSite && approvalCurrent && !siteBusy && !siteError) window.opener?.postMessage({ type: "piik-app-approved", site: requestedSite }, requestedSite);
+  }, [manualSite, approvalCurrent, requestedSite, siteBusy, siteError]);
 
   useEffect(() => {
     let current = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let checkedRelease = false;
     let restoredSettings = false;
     let reading = false;
     const readState = () => {
@@ -98,30 +112,25 @@ export function AppLauncherPage() {
         if (!fresh()) return;
         if (!restoredSettings) {
           setMode(state.defaultMode);
+          setModes(state.modes);
           setLocalAccessPassword(state.localAccessPassword);
           setLan(state.lan);
           restoredSettings = true;
         }
-        setVersion(state.version);
+        setVersion(state.version === "development" && /^[a-f0-9]{40}$/i.test(state.revision)
+          ? `${state.version} (${state.revision.slice(0, 7)})` : state.version);
+        setControlPort(state.controlPort);
         setTarget(state.target);
         setStarting(state.starting === true);
-        setSite(state.site);
+        setSites(state.sites);
+        setStartupSite(state.startupSite);
         setAppDebug(state.debug);
         setDebug(state.debug === true);
-        setError(previous => state.detail ? { kind: "launch", detail: state.detail }
+        setError(previous => state.detail ? { kind: "launch", reason: state.reason, detail: state.detail }
           : previous?.kind === "load" ? null : previous);
         setLoading(false);
         if (state.starting) timer = setTimeout(() => void readState(), 750);
-        if (checkedRelease) return;
-        checkedRelease = true;
-        void checkReleaseUpdate({
-          version: state.version,
-          revision: state.revision,
-        }, { packageTarget: state.packageTarget })
-          .then((notice) => {
-            if (current && notice) setUpdate(notice);
-          })
-          .catch(() => undefined);
+        setBuild({ version: state.version, revision: state.revision, packageTarget: state.packageTarget });
       })
       .catch(() => {
         if (!fresh()) return;
@@ -174,7 +183,7 @@ export function AppLauncherPage() {
         ...(theme !== null ? ["theme" as const] : []),
       ],
     };
-    return clientLaunchURL(target, presentation, debug);
+    return clientLaunchURL(target, presentation, debug, controlPort);
   }
 
   async function launch(event: FormEvent<HTMLFormElement>): Promise<void> {
@@ -203,7 +212,7 @@ export function AppLauncherPage() {
       }
       if (!response.ok) {
         const failure = launcherErrorSchema.safeParse(await response.json().catch(() => null));
-        setError({ kind: "launch", detail: failure.success ? failure.data.detail : undefined });
+        setError({ kind: "launch", ...(failure.success ? failure.data : {}) });
         setStarting(false);
         return;
       }
@@ -215,35 +224,52 @@ export function AppLauncherPage() {
     } finally { finish(); }
   }
 
-  async function changeSite(nextSite: string): Promise<void> {
-    if (siteBusy) return;
+  async function changeSite(nextSite: string, setting: "site" | "startup-site" = "site", starAfterApproval = false, allowed = true): Promise<boolean> {
+    if (siteBusy) return false;
     const finish = beginStateChange();
     setSiteBusy(true);
     setSiteError(undefined);
-    try {
-      const response = await fetch("/api/client-launcher/site", {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8_000);
+    async function save(setting: "site" | "startup-site"): Promise<boolean> {
+      const response = await fetch(`/api/client-launcher/${setting}`, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ site: nextSite, expectedSite: site }),
+        body: JSON.stringify({ site: nextSite, ...(setting === "site" ? { allowed } : {}) }),
+        signal: controller.signal,
       });
-      const result = z.object({ site: z.string() }).safeParse(await response.json().catch(() => null));
-      if (result.success) setSite(result.data.site);
+      const result = launcherStateSchema.pick({ sites: true, startupSite: true }).safeParse(await response.json().catch(() => null));
+      if (result.success) {
+        setSites(result.data.sites);
+        setStartupSite(result.data.startupSite);
+      }
       if (response.status === 409 && result.success) {
         setSiteError(t("client.connect.changed"));
-        return;
+        return false;
       }
-      if (!response.ok || !result.success) throw new Error("App approval failed");
-      setSite(result.data.site);
+      if (!response.ok || !result.success) throw new Error("Could not save App settings");
+      return true;
+    }
+    try {
+      return await save(setting) && (!starAfterApproval || await save("startup-site"));
     } catch {
       setSiteError(t("client.connect.saveFailed"));
-    } finally { finish(); setSiteBusy(false); }
+      return false;
+    } finally { clearTimeout(timer); finish(); setSiteBusy(false); }
   }
 
+  async function approveSite(site: string): Promise<void> {
+    if (await changeSite(site, "site", openOnApproval) && manualSite) {
+      window.location.replace(launchURL(`${site}/#piik-client=1`));
+    }
+  }
+
+  const errorKey = `client.launch.failure.${error?.reason}`;
   return (
     <div className="lr-app">
       <AppHeader homeHref="/client" diagnosticControl={appDebug === undefined ? null : (
-        <Btn icon="cpu" title="client.launch.debugHint" cap="client.launch.debug"
+        <Btn icon="cpu" title="client.launch.debugHint" cap="debug.start" size="compact" quiet
           pressed={debug} tone={debug ? "on" : undefined} hint="debug-start"
-          disabled={appDebug || debugBusy || loading || starting || !!target || error !== null}
+          disabled={appDebug || debugBusy || loading || starting || !!target || error?.kind === "load"}
           onClick={() => void enableDebug()} />
       )} />
       <main className="lr-client-launch">
@@ -280,33 +306,64 @@ export function AppLauncherPage() {
                 {approvalCurrent && <Glyph name="check" size={20} className="lr-client-approval-check" />}
               </div>
               <p className={vis ? "visually-hidden" : undefined}>{t(approvalCurrent ? "client.connect.return" : "client.connect.approveHint")}</p>
-              {!approvalCurrent && site && site !== requestedSite && <p className="lr-client-approval-replace">{t("client.connect.replace", { site })}</p>}
             </div>
             {!validSite && <Pill icon="alert" tone="bad" label={t("client.connect.invalid")} comic="signal-failed" />}
             {siteError && <p role="alert">{siteError}</p>}
+            {validSite && <label className="lr-client-approval-startup">
+              <input type="checkbox" disabled={siteBusy}
+                checked={approvalCurrent ? openSiteOnStart : openOnApproval}
+                onChange={event => approvalCurrent
+                  ? void changeSite(event.target.checked ? requestedSite : "", "startup-site")
+                  : setOpenOnApproval(event.target.checked)} />
+              <Glyph name="star" size={18} />
+              <span className={vis ? "visually-hidden" : undefined}>{t("client.connect.openOnStart")}</span>
+            </label>}
             <div className="lr-client-approval-actions">
-              <Btn icon="x" title={approvalCurrent ? "client.connect.close" : "common.cancel"} cap={approvalCurrent ? "client.connect.close" : "common.cancel"}
-                onClick={() => window.close()} />
-              {!approvalCurrent && <Btn icon="check" title="client.connect.approve" cap="client.connect.approve" tone="primary"
-                hint="hint-client-site" busy={siteBusy} disabled={!validSite || siteBusy} onClick={() => void changeSite(requestedSite)} />}
+              <Btn icon="x" title={!manualSite && approvalCurrent ? "client.connect.close" : "common.cancel"} cap={!manualSite && approvalCurrent ? "client.connect.close" : "common.cancel"} hint="hint-close"
+                disabled={manualSite && siteBusy} onClick={() => {
+                  if (manualSite) {
+                    setSiteEntry(entry => ({ ...entry, confirming: false }));
+                    setSiteError(undefined);
+                    setOpenOnApproval(false);
+                  } else window.close();
+                }} />
+              {(!approvalCurrent || (manualSite && siteBusy)) && <Btn icon="check" title={manualSite ? "client.connect.approveAndOpen" : "client.connect.approve"}
+                cap={manualSite ? "client.connect.approveAndOpen" : "client.connect.approve"} tone="primary"
+                hint="hint-client-site" busy={siteBusy} disabled={!validSite || siteBusy} onClick={() => void approveSite(requestedSite)} />}
+              {manualSite && approvalCurrent && !siteBusy && <a className="lr-btn is-primary" href={launchURL(`${requestedSite}/#piik-client=1`)}>
+                <Glyph name="arrowRight" size={19} />
+                <span className={vis ? "visually-hidden" : "lr-cap"}>{t("client.connect.openSite")}</span>
+              </a>}
             </div>
           </section>
         ) : (
           <LauncherForm
             roomError={error?.kind === "launch" ? <>
               <Pill icon="alert" tone="bad" label={t("client.launch.error")} alert comic="signal-failed" />
-              {error.detail && <p className="lr-client-launch-detail">{error.detail}</p>}
-              <p className={vis ? "visually-hidden" : "lr-client-launch-status"}>{t("client.launch.reopen")}</p>
+              {isCopyKey(errorKey) && <p className={vis ? "visually-hidden" : "lr-client-launch-status"}>{t(errorKey)}</p>}
+              <p className={vis ? "visually-hidden" : "lr-client-launch-status"}>{t("client.launch.retryHint")}</p>
+              {error.detail && <details className="lr-client-launch-technical">
+                <summary>{t("client.launch.errorDetails")}</summary>
+                <p className="lr-client-launch-detail">{error.detail}</p>
+              </details>}
             </> : undefined}
             mode={mode}
-            site={site}
+            modes={modes}
+            sites={sites}
+            siteAddress={siteEntry.origin}
+            onSelectSite={origin => {
+              setSiteEntry({ origin, confirming: true });
+              setSiteError(undefined);
+            }}
+            startupSite={startupSite}
+            onToggleStartupSite={site => void changeSite(startupSite === site ? "" : site, "startup-site")}
             localAccessPassword={localAccessPassword}
             onModeChange={setMode}
-            onRemoveSite={() => void changeSite("")}
+            onRemoveSite={site => void changeSite(site, "site", false, false)}
             siteBusy={siteBusy}
             siteError={siteError}
             target={target}
-            onOpen={(event) => { event.currentTarget.href = launchURL(event.currentTarget.href); }}
+            entryURL={launchURL}
             onLocalAccessPasswordChange={setLocalAccessPassword}
             lan={lan && { ...lan, onChange: (selected) => setLan({ ...lan, selected }) }}
             onSubmit={launch}
@@ -316,7 +373,7 @@ export function AppLauncherPage() {
         )}
       </main>
       <footer className="lr-client-footer">
-        <a className="lr-btn" href="https://github.com/TNTcraftHIM/Piik" target="_blank" rel="noopener noreferrer">GitHub<span aria-hidden="true"> ↗</span></a>
+        <a className="lr-btn is-dense is-quiet" href="https://github.com/TNTcraftHIM/Piik" target="_blank" rel="noopener noreferrer">GitHub<span aria-hidden="true"> ↗</span></a>
         {version && <p className="lr-client-version">
           <span className={vis ? "visually-hidden" : undefined}>{t("client.launch.version", { version })}</span>
           {vis && <span aria-hidden="true">{version}</span>}

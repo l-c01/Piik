@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -14,24 +15,71 @@ func TestRuntimeCapabilities(t *testing.T) {
 		want RuntimeCapabilities
 	}{
 		{`{}`, RuntimeCapabilities{}},
+		{`{"relayVolunteer":true,"roomRelayCapacity":true}`, RuntimeCapabilities{RelayVolunteer: true, RoomRelayCapacity: true}},
 		{`{"sfu":true,"extra":{"enabled":true}}`, RuntimeCapabilities{Sfu: true}},
 		{`{"sfu":true,"sfuOnly":true}`, RuntimeCapabilities{Sfu: true, SfuOnly: true}},
 		{`{"natPrediction":true,"SFU":true}`, RuntimeCapabilities{NatPrediction: true}},
 		{`{"sfu":true,"natPrediction":true}`, RuntimeCapabilities{Sfu: true, NatPrediction: true}},
 		{`{"sfu":"ignored duplicate","sfu":true}`, RuntimeCapabilities{Sfu: true}},
+		{`{"roomReactionIds":["heart","future-effect"]}`, RuntimeCapabilities{RoomReactionIDs: []string{"heart", "future-effect"}}},
+		{`{"roomReactionIds":[]}`, RuntimeCapabilities{RoomReactionIDs: []string{}}},
 	} {
 		got := RuntimeCapabilities{Sfu: true, NatPrediction: true}
-		if err := json.Unmarshal([]byte(test.data), &got); err != nil || got != test.want {
+		if err := json.Unmarshal([]byte(test.data), &got); err != nil || !reflect.DeepEqual(got, test.want) {
 			t.Errorf("decode %s = %+v, %v; want %+v", test.data, got, err, test.want)
 		}
 	}
 	for _, data := range []string{
 		`null`, `[]`, `true`, `{"sfu":null}`, `{"sfu":"true"}`, `{"sfuOnly":null}`, `{"sfuOnly":"true"}`,
 		`{"natPrediction":null}`, `{"natPrediction":1}`,
+		`{"roomRelayCapacity":null}`, `{"roomRelayCapacity":"true"}`,
+		`{"roomReactionIds":null}`, `{"roomReactionIds":"heart"}`, `{"roomReactionIds":["bad id"]}`,
+		`{"roomReactionIds":[true]}`, `{"roomReactionIds":[""]}`,
 	} {
 		var got RuntimeCapabilities
 		if err := json.Unmarshal([]byte(data), &got); err == nil {
 			t.Errorf("expected %s to be rejected", data)
+		}
+	}
+}
+
+func TestRelayCapacitySettingsAreExplicitAndOptional(t *testing.T) {
+	for _, sample := range []struct {
+		data  string
+		valid bool
+	}{
+		{`{"type":"set-relay-volunteer","enabled":true,"capacity":20}`, true},
+		{`{"type":"set-relay-volunteer","enabled":true,"capacity":0,"settings":true,"physicalCapacity":20}`, true},
+		{`{"type":"set-relay-volunteer","enabled":false,"capacity":12,"settings":true,"physicalCapacity":3}`, true},
+		{`{"type":"set-relay-volunteer","enabled":true,"capacity":20,"settings":true}`, false},
+		{`{"type":"set-relay-volunteer","enabled":true,"capacity":20,"physicalCapacity":20}`, false},
+		{`{"type":"set-relay-volunteer","enabled":true,"capacity":20,"settings":true,"physicalCapacity":21}`, false},
+		{`{"type":"set-relay-volunteer","enabled":true,"capacity":20,"settings":true,"physicalCapacity":null}`, false},
+	} {
+		_, err := DecodeClientMessage([]byte(sample.data))
+		if (err == nil) != sample.valid {
+			t.Errorf("decode %s: %v", sample.data, err)
+		}
+	}
+	encoded, err := EncodeServerMessage(RelayVolunteerMessage{Type: "relay-volunteer", Enabled: false, Capacity: 2})
+	if err != nil || string(encoded) != `{"type":"relay-volunteer","enabled":false,"capacity":2}` {
+		t.Fatalf("published acknowledgement changed: %s, %v", encoded, err)
+	}
+	room := Int(20)
+	encoded, err = EncodeServerMessage(RelayVolunteerMessage{Type: "relay-volunteer", Capacity: 3, RoomCapacity: &room})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = DecodeServerMessage(encoded); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAdvertisedRoomReactionsAreRegisteredCommands(t *testing.T) {
+	for _, id := range append(append([]string{}, RoomReactionIDs...), "future-effect") {
+		_, err := DecodeClientMessage([]byte(fmt.Sprintf(`{"type":"send-room-interaction","requestId":"request_1234","payload":{"kind":"reaction","reaction":%q,"targetPeerId":"target_peer_1234"}}`, id)))
+		if (err == nil) != (id != "future-effect") {
+			t.Errorf("reaction %q: %v", id, err)
 		}
 	}
 }
@@ -435,6 +483,10 @@ func TestRouteDiagnosticSnapshot(t *testing.T) {
 // "keeps route messages strict alongside the single authenticated mode" and
 // "accepts every bounded hybrid upstream shape".
 func TestParticipantRouteAssignment(t *testing.T) {
+	children := make([]string, MaxViewersPerRoomLimit+1)
+	for index := range children {
+		children[index] = fmt.Sprintf(`"child_%08d"`, index)
+	}
 	routeUpdate := func(assignment string) []byte {
 		return []byte(`{"type":"route-update","revision":9,"phase":"active","assignment":` +
 			assignment + `}`)
@@ -456,7 +508,7 @@ func TestParticipantRouteAssignment(t *testing.T) {
 			`{"upstream":{"kind":"peer","peerId":"parent_12345678"},"childPeerIds":[],` +
 				`"sfuPublicationGeneration":"generation_12345678"}`, false},
 		{"too many children", `{"upstream":{"kind":"none"},"childPeerIds":` +
-			`["child_12345678","child_87654321","child_third_1234","child_overflow_1"],` +
+			`[` + strings.Join(children, ",") + `],` +
 			`"sfuPublicationGeneration":null}`, false},
 		{"duplicate children", `{"upstream":{"kind":"none"},` +
 			`"childPeerIds":["child_12345678","child_12345678"],` +

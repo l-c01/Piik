@@ -13,13 +13,20 @@ export class ViewerAudio {
   private source: MediaStreamAudioSourceNode | null = null;
   private track: MediaStreamTrack | null = null;
   private disposed = false;
+  private nativeVolume: number;
+  private nativeMuted: boolean;
 
   constructor(
-    private readonly video: HTMLVideoElement,
+    private readonly video: HTMLMediaElement,
     private readonly onChange: (snapshot: ViewerAudioSnapshot) => void,
+    // Room voice lends one context to all its local playback sinks.
+    private readonly createContext?: () => AudioContext,
+    private readonly maxLevel = 2,
   ) {
     this.level = video.volume;
     this.muted = video.muted;
+    this.nativeVolume = video.volume;
+    this.nativeMuted = video.muted;
     video.addEventListener("play", this.onPlay);
     video.addEventListener("volumechange", this.onNativeVolume);
     for (const event of ["pause", "ended"]) {
@@ -48,12 +55,12 @@ export class ViewerAudio {
 
   setLevel(level: number): void {
     if (this.disposed || !Number.isFinite(level)) return;
-    this.level = Math.max(0, Math.min(this.boostAvailable ? 2 : 1, level));
+    this.level = Math.max(0, Math.min(this.boostAvailable ? this.maxLevel : 1, level));
     // iPhone video.volume is system-owned. Explicit adjustment uses the same
     // gain node below and above 100%; untouched playback stays native.
     if (this.level !== 1 && this.boostAvailable && !this.context) {
       try {
-        this.context = new AudioContext();
+        this.context = this.createContext ? this.createContext() : new AudioContext();
         this.gain = this.context.createGain();
         this.gain.gain.value = 0;
         this.gain.connect(this.context.destination);
@@ -136,6 +143,10 @@ export class ViewerAudio {
     }
     this.video.volume = Math.min(this.level, 1);
     this.video.muted = this.muted || this.level === 0 || boosted;
+    // iPhone may ignore volume writes; echoes must match actual native state,
+    // while the requested listening level stays owned by the gain graph.
+    this.nativeVolume = this.video.volume;
+    this.nativeMuted = this.video.muted;
   };
 
   private readonly onPlay = (): void => {
@@ -144,12 +155,15 @@ export class ViewerAudio {
   };
 
   private readonly onNativeVolume = (): void => {
-    if (this.disposed || this.context) return;
+    if (this.disposed) return;
     const { volume, muted } = this.video;
-    if (this.level === volume && this.muted === muted) return;
+    // Ignore our queued writes, including the native mute while WebAudio plays.
+    if (volume === this.nativeVolume && muted === this.nativeMuted) return;
     this.level = volume;
     this.muted = muted;
-    this.onChange(this.snapshot);
+    // PiP/native controls now own listening intent. Retire the parallel graph
+    // before honoring an unmute; later explicit gain adjustment can restore it.
+    this.useNativeControls();
   };
 
   private disableBoost(): void {
@@ -166,7 +180,7 @@ export class ViewerAudio {
     this.context = null;
     if (context) {
       context.removeEventListener("statechange", this.sync);
-      void context.close().catch(() => undefined);
+      if (!this.createContext) void context.close().catch(() => undefined);
     }
   }
 }

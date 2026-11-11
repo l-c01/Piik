@@ -2,11 +2,11 @@ import { afterEach, expect, test, vi } from "vitest";
 import { HostAudio } from "../src/client/media/host-audio";
 import { captureBrowserSource, QUALITY_PROFILES } from "../src/client/media/quality";
 
-class Track {
+class Track extends EventTarget {
   enabled = true;
   readyState = "live";
   onended: (() => void) | null = null;
-  constructor(readonly kind: string) {}
+  constructor(readonly kind: string) { super(); }
   stop = vi.fn(() => { this.readyState = "ended"; });
 }
 class Stream {
@@ -18,32 +18,137 @@ class Stream {
 const media = (...tracks: Track[]) => new Stream(tracks) as unknown as MediaStream;
 
 function setup() {
-  const contexts: Context[] = [];
-  class Context {
-    output = new Stream([new Track("audio")]);
-    inputs: Stream[] = [];
-    nodes: { connect: ReturnType<typeof vi.fn>; disconnect: ReturnType<typeof vi.fn> }[] = [];
-    currentTime = 0;
-    gain = { gain: { value: 1, setTargetAtTime: vi.fn() }, connect: vi.fn(), disconnect: vi.fn() };
-    constructor() { contexts.push(this); }
-    createMediaStreamDestination() { return { stream: this.output }; }
-    createGain() { return this.gain; }
-    createMediaStreamSource(stream: Stream) {
-      this.inputs.push(stream);
-      const node = { connect: vi.fn(), disconnect: vi.fn() };
-      this.nodes.push(node);
-      return node;
-    }
-    resume = vi.fn(async () => {});
-    close = vi.fn(async () => {});
-  }
-  vi.stubGlobal("MediaStream", Stream);
-  vi.stubGlobal("AudioContext", Context);
   const getUserMedia = vi.fn();
   vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
-  return { contexts, getUserMedia };
+  return { getUserMedia };
 }
 afterEach(() => vi.unstubAllGlobals());
+
+class AudioNode {
+  connect = vi.fn();
+  disconnect = vi.fn();
+}
+class Context {
+  currentTime = 0;
+  state = "running";
+  close = vi.fn(async () => { this.state = "closed"; });
+  resume = vi.fn(async () => {});
+  createMediaStreamDestination() { return Object.assign(new AudioNode(), { stream: media(new Track("audio")) }); }
+  createMediaStreamSource = vi.fn(() => new AudioNode());
+  createGain = vi.fn(() => Object.assign(new AudioNode(), { gain: { value: 1, setTargetAtTime: vi.fn() } }));
+  createAnalyser() { return Object.assign(new AudioNode(), { fftSize: 256, getFloatTimeDomainData: vi.fn() }); }
+}
+function mixerSetup() {
+  const { getUserMedia } = setup();
+  const contexts: Context[] = [];
+  vi.stubGlobal("AudioContext", class extends Context { constructor() { super(); contexts.push(this); } });
+  vi.stubGlobal("MediaStream", Stream);
+  return { getUserMedia, contexts };
+}
+
+test("failed optional mixing preserves source sharing and retires its partial graph", async () => {
+  const { getUserMedia } = mixerSetup();
+  const context = new Context();
+  context.resume.mockRejectedValueOnce(new Error("Audio unavailable"));
+  vi.stubGlobal("AudioContext", class { constructor() { return context; } });
+  const destination = vi.spyOn(context, "createMediaStreamDestination");
+  const video = new Track("video"), sound = new Track("audio"), source = media(video, sound);
+  const audio = new HostAudio(source);
+  expect(await audio.start()).toBe(source);
+  expect(audio.commentaryAvailable).toBe(false);
+  expect(audio.audioAvailable).toBe(true);
+  expect(video.stop).not.toHaveBeenCalled(); expect(sound.stop).not.toHaveBeenCalled();
+  expect(destination.mock.results[0]!.value.stream.getAudioTracks()[0].readyState).toBe("ended");
+  expect(context.close).toHaveBeenCalledOnce();
+  await expect(audio.setMicrophone(true, { deviceId: "", volume: 1, voiceProcessing: true })).rejects.toThrow("Shared audio is unavailable");
+  expect(getUserMedia).not.toHaveBeenCalled();
+  const nextSound = new Track("audio"), replacement = media(video, nextSound);
+  expect(audio.attach(replacement)).toBe(replacement);
+  expect(sound.stop).toHaveBeenCalledOnce();
+  audio.dispose();
+  expect(nextSound.stop).toHaveBeenCalledOnce(); expect(video.stop).not.toHaveBeenCalled();
+});
+
+test("commentary and source replacement retain one published output and retire their own inputs", async () => {
+  const { getUserMedia, contexts } = mixerSetup();
+  const microphone = new Track("audio"), nextMic = new Track("audio"), video = new Track("video"), sound = new Track("audio");
+  const changed = vi.fn(), microphoneChanged = vi.fn();
+  const audio = new HostAudio(media(video, sound), "browser", changed, microphoneChanged);
+  const output = await audio.start(), outputTrack = output.getAudioTracks()[0];
+  expect(audio.commentaryAvailable).toBe(true);
+  expect(outputTrack!.contentHint).toBe("music");
+  audio.setVolume(.5);
+  expect(contexts[0]!.createGain.mock.results[0]!.value.gain.setTargetAtTime).toHaveBeenCalledWith(.5, 0, .01);
+  getUserMedia.mockResolvedValueOnce(media(microphone));
+  await audio.setMicrophone(true, { deviceId: "headset", volume: 1, voiceProcessing: true });
+  expect(getUserMedia).toHaveBeenCalledWith({ audio: expect.objectContaining({ deviceId: { exact: "headset" }, echoCancellation: true }), video: false });
+  const nextVideo = new Track("video");
+  const replacement = audio.attach(media(nextVideo), "camera");
+  expect(replacement.getAudioTracks()[0]).toBe(outputTrack);
+  expect(replacement.getVideoTracks()[0]).toBe(nextVideo);
+  expect(audio.sourceAudioAvailable).toBe(false);
+  expect(audio.audioAvailable).toBe(true);
+  expect(sound.stop).toHaveBeenCalledOnce();
+  getUserMedia.mockRejectedValueOnce(new Error("Device unavailable"));
+  await expect(audio.setMicrophone(true, { deviceId: "missing", volume: 1, voiceProcessing: true })).rejects.toThrow("Device unavailable");
+  expect(audio.audioAvailable).toBe(true);
+  expect(microphone.stop).not.toHaveBeenCalled();
+  getUserMedia.mockResolvedValueOnce(media(nextMic));
+  changed.mockClear();
+  microphoneChanged.mockClear();
+  await audio.setMicrophone(true, { deviceId: "other", volume: .5, voiceProcessing: false });
+  expect(changed).toHaveBeenCalledExactlyOnceWith(true);
+  expect(microphoneChanged).toHaveBeenCalledExactlyOnceWith(true);
+  expect(microphone.stop).toHaveBeenCalledOnce();
+  expect(outputTrack.readyState).toBe("live");
+  await audio.setMicrophone(false, { deviceId: "", volume: 1, voiceProcessing: true });
+  expect(nextMic.stop).toHaveBeenCalledOnce();
+  expect(changed).toHaveBeenLastCalledWith(false);
+  expect(contexts[0]!.close).not.toHaveBeenCalled();
+  audio.dispose();
+  expect(outputTrack.readyState).toBe("ended");
+  expect(contexts.every(context => context.state === "closed")).toBe(true);
+  expect(nextVideo.stop).not.toHaveBeenCalled();
+});
+
+test("ending a share retires microphone permission completed after disposal", async () => {
+  const { getUserMedia, contexts } = mixerSetup();
+  let complete!: (stream: MediaStream) => void;
+  getUserMedia.mockReturnValue(new Promise<MediaStream>(resolve => { complete = resolve; }));
+  const microphone = new Track("audio"), enabled = vi.fn();
+  const audio = new HostAudio(media(new Track("video")), "browser", () => {}, enabled);
+  await audio.start();
+  const pending = audio.setMicrophone(true, { deviceId: "", volume: 1, voiceProcessing: true });
+  expect(getUserMedia).toHaveBeenCalledOnce();
+  audio.dispose();
+  await pending;
+  expect(contexts.every(context => context.state === "closed")).toBe(true);
+  complete(media(microphone));
+  await Promise.resolve();
+  expect(microphone.stop).toHaveBeenCalledOnce();
+  expect(enabled).not.toHaveBeenCalledWith(true);
+  expect(contexts.every(context => context.state === "closed")).toBe(true);
+});
+
+test("source-audio availability follows live input and replacement without owning video or room voice", () => {
+  const video = new Track("video"), sound = new Track("audio"), next = new Track("audio");
+  const changed = vi.fn(), audio = new HostAudio(media(video, sound), "browser", changed);
+  expect(audio.audioAvailable).toBe(true);
+  sound.stop(); sound.dispatchEvent(new Event("ended"));
+  expect(changed).toHaveBeenLastCalledWith(false);
+  const replacement = media(video, next);
+  expect(audio.attach(replacement, "camera")).toBe(replacement);
+  expect(audio.sourceStream).toBe(replacement);
+  expect(audio.sourceKind).toBe("camera");
+  expect(changed).toHaveBeenLastCalledWith(true);
+  next.enabled = false;
+  expect(audio.audioAvailable).toBe(true);
+  audio.dispose(); changed.mockClear();
+  expect(next.stop).toHaveBeenCalledOnce();
+  expect(video.stop).not.toHaveBeenCalled();
+  next.dispatchEvent(new Event("ended"));
+  expect(changed).not.toHaveBeenCalled();
+});
 
 test("camera is a bounded video source and never implicitly requests a microphone", async () => {
   const { getUserMedia } = setup();
@@ -58,131 +163,6 @@ test("camera is a bounded video source and never implicitly requests a microphon
   } });
 });
 
-test("mixing and source changes retain one audio track, microphone intent and the capture-owned video", async () => {
-  const { contexts, getUserMedia } = setup();
-  const video = new Track("video"), sound = new Track("audio"), microphone = new Track("audio");
-  const change = vi.fn();
-  const audio = new HostAudio(media(video, sound), change);
-  getUserMedia.mockResolvedValue(media(microphone));
-  const mixed = (await audio.toggleMicrophone())!;
-  expect(mixed.getVideoTracks()).toEqual([video]);
-  expect(mixed.getAudioTracks()).toHaveLength(1);
-  await audio.toggleMicrophone();
-  expect(microphone.enabled).toBe(false);
-  expect(change).toHaveBeenLastCalledWith(false);
-  const camera = new Track("video");
-  const replaced = audio.attach(media(camera));
-  expect(audio.sourceStream.getAudioTracks()).toHaveLength(0);
-  expect(replaced.getAudioTracks()).toEqual(mixed.getAudioTracks());
-  expect(replaced.getVideoTracks()).toEqual([camera]);
-  expect(sound.stop).toHaveBeenCalledOnce();
-  expect(video.stop).not.toHaveBeenCalled(); // Host owns picture retirement.
-  await audio.toggleMicrophone();
-  microphone.stop(); microphone.onended!();
-  expect(getUserMedia).toHaveBeenCalledOnce(); // Mute/unmute must not open a second microphone.
-  expect(change).toHaveBeenLastCalledWith(false);
-  expect(mixed.getAudioTracks()[0].readyState).toBe("live");
-  expect(camera.stop).not.toHaveBeenCalled();
-  audio.dispose();
-  expect(contexts[0].close).toHaveBeenCalledOnce();
-  expect(mixed.getAudioTracks()[0].readyState).toBe("ended");
-});
-
-test("source audio facts are independent of mixed voice, mute, volume and share pause", async () => {
-  const { getUserMedia } = setup();
-  const camera = new Track("video"), microphone = new Track("audio");
-  const source = media(camera);
-  const audio = new HostAudio(source, vi.fn());
-  getUserMedia.mockResolvedValue(media(microphone));
-  const mixed = (await audio.toggleMicrophone())!;
-  expect(mixed.getAudioTracks()).toHaveLength(1);
-  expect(audio.sourceStream).toBe(source);
-  expect(audio.sourceStream.getAudioTracks()).toHaveLength(0);
-  await audio.toggleMicrophone();
-  audio.setMicrophoneVolume(0);
-  mixed.getTracks().forEach(track => { track.enabled = false; });
-  expect(audio.sourceStream.getAudioTracks()).toHaveLength(0);
-  const sourceSound = new Track("audio");
-  sourceSound.enabled = false;
-  const nextSource = media(new Track("video"), sourceSound);
-  audio.attach(nextSource);
-  expect(audio.sourceStream).toBe(nextSource);
-  expect(audio.sourceStream.getAudioTracks()).toHaveLength(1);
-  expect(microphone.enabled).toBe(false);
-  audio.dispose();
-  expect(sourceSound.stop).toHaveBeenCalledOnce();
-});
-
-test("microphone denial leaves source audio/video alone; late permission cannot revive a retired share", async () => {
-  const { contexts, getUserMedia } = setup();
-  const video = new Track("video"), sound = new Track("audio");
-  const changed = vi.fn();
-  const audio = new HostAudio(media(video, sound), changed);
-  getUserMedia.mockRejectedValueOnce(new DOMException("Denied", "NotAllowedError"));
-  await expect(audio.toggleMicrophone()).rejects.toThrow("Denied");
-  expect(contexts[0].close).toHaveBeenCalledOnce();
-  expect(video.stop).not.toHaveBeenCalled();
-  expect(sound.stop).not.toHaveBeenCalled();
-  let grant!: (stream: MediaStream) => void;
-  getUserMedia.mockImplementationOnce(() => new Promise<MediaStream>((resolve) => { grant = resolve; }));
-  const request = audio.toggleMicrophone();
-  audio.dispose();
-  const lateMicrophone = new Track("audio");
-  grant(media(lateMicrophone));
-  expect(await request).toBeNull();
-  expect(lateMicrophone.stop).toHaveBeenCalledOnce();
-  expect(changed).not.toHaveBeenCalled();
-  expect(contexts[1].close).toHaveBeenCalledOnce();
-});
-
-test("microphone volume changes only the microphone input without replacing the shared output", async () => {
-  const { contexts, getUserMedia } = setup();
-  const sound = new Track("audio"), microphone = new Track("audio");
-  const audio = new HostAudio(media(new Track("video"), sound), vi.fn());
-  audio.setMicrophoneVolume(0.5);
-  getUserMedia.mockResolvedValue(media(microphone));
-  const mixed = (await audio.toggleMicrophone())!;
-  const context = contexts[0];
-  expect(context.gain.gain.value).toBe(0.5);
-  expect(context.nodes[0].connect).not.toHaveBeenCalledWith(context.gain);
-  expect(context.nodes[1].connect).toHaveBeenCalledWith(context.gain);
-  audio.setMicrophoneVolume(1.5);
-  expect(context.gain.gain.setTargetAtTime).toHaveBeenLastCalledWith(1.5, 0, 0.01);
-  audio.setMicrophoneVolume(Number.NaN);
-  expect(context.gain.gain.setTargetAtTime).toHaveBeenCalledOnce();
-  await audio.toggleMicrophone();
-  const changed = audio.attach(media(new Track("video")));
-  expect(changed.getAudioTracks()).toEqual(mixed.getAudioTracks());
-  expect(microphone.enabled).toBe(false);
-  expect(getUserMedia).toHaveBeenCalledOnce();
-  audio.dispose();
-  expect(context.gain.disconnect).toHaveBeenCalledOnce();
-});
-
-test("switching microphone preserves output and leaves the old input on failure", async () => {
-  const { getUserMedia } = setup();
-  const video = new Track("video"), first = new Track("audio"), second = new Track("audio");
-  const audio = new HostAudio(media(video), vi.fn());
-  getUserMedia.mockResolvedValueOnce(media(first));
-  const output = (await audio.setMicrophone(true, "first"))!;
-  getUserMedia.mockRejectedValueOnce(new DOMException("missing", "NotFoundError"));
-  await expect(audio.setMicrophone(true, "missing")).rejects.toThrow("missing");
-  expect(first.stop).not.toHaveBeenCalled();
-  expect(video.stop).not.toHaveBeenCalled();
-  getUserMedia.mockResolvedValueOnce(media(second));
-  const replacement = await audio.setMicrophone(true, "second");
-  expect(getUserMedia).toHaveBeenLastCalledWith({ audio: expect.objectContaining({ deviceId: { exact: "second" } }) });
-  expect(replacement).toBeNull(); // No transport update for an input-only change.
-  expect(output.getAudioTracks()[0].readyState).toBe("live");
-  expect(first.stop).toHaveBeenCalledOnce();
-  first.onended!(); // Retired input cannot mute its replacement.
-  expect(second.enabled).toBe(true);
-  await audio.setMicrophone(false, "first");
-  expect(second.stop).toHaveBeenCalledOnce();
-  expect(getUserMedia).toHaveBeenCalledTimes(3); // Selecting while muted never captures.
-  audio.dispose();
-});
-
 test("camera selection requests one exact device without microphone permission", async () => {
   const { getUserMedia } = setup();
   getUserMedia.mockResolvedValue(media(new Track("video")));
@@ -190,63 +170,4 @@ test("camera selection requests one exact device without microphone permission",
   expect(getUserMedia).toHaveBeenCalledWith({ audio: false, video: expect.objectContaining({ deviceId: { exact: "front-camera" } }) });
   expect(getUserMedia.mock.calls[0][0].video).toHaveProperty("resizeMode", { exact: "none" });
   expect(getUserMedia.mock.calls[0][0].video).not.toHaveProperty("facingMode");
-});
-
-test("voice processing replaces only the input and commits only after successful capture", async () => {
-  const { getUserMedia } = setup();
-  const video = new Track("video"), first = new Track("audio"), raw = new Track("audio");
-  const audio = new HostAudio(media(video), vi.fn(), "camera");
-  getUserMedia.mockResolvedValueOnce(media(first));
-  const output = (await audio.setMicrophone(true, "virtual-input"))!;
-  expect(getUserMedia).toHaveBeenLastCalledWith({ audio: {
-    echoCancellation: true, noiseSuppression: true, autoGainControl: true,
-    deviceId: { exact: "virtual-input" },
-  } });
-  getUserMedia.mockRejectedValueOnce(new DOMException("Device busy", "NotReadableError"));
-  await expect(audio.setMicrophone(true, "virtual-input", false)).rejects.toThrow("Device busy");
-  expect(first.stop).not.toHaveBeenCalled();
-  await audio.setMicrophone(true, "virtual-input"); // Failure must retain the previous configuration.
-  expect(getUserMedia).toHaveBeenCalledTimes(2);
-
-  getUserMedia.mockResolvedValueOnce(media(raw));
-  expect(await audio.setMicrophone(true, "virtual-input", false)).toBeNull();
-  expect(getUserMedia).toHaveBeenLastCalledWith({ audio: {
-    echoCancellation: false, noiseSuppression: false, autoGainControl: false,
-    voiceIsolation: false, channelCount: { ideal: 2 }, deviceId: { exact: "virtual-input" },
-  } });
-  expect(first.stop).toHaveBeenCalledOnce();
-  expect(video.stop).not.toHaveBeenCalled();
-  expect(output.getAudioTracks()[0].readyState).toBe("live");
-  expect(audio.attach(media(video)).getAudioTracks()).toEqual(output.getAudioTracks());
-  await audio.setMicrophone(false, "virtual-input");
-  await audio.toggleMicrophone();
-  expect(raw.enabled).toBe(true);
-  expect(getUserMedia).toHaveBeenCalledTimes(3); // Mute and source replacement retain processing intent.
-
-  await audio.setMicrophone(false, "virtual-input", true);
-  expect(raw.stop).toHaveBeenCalledOnce();
-  expect(getUserMedia).toHaveBeenCalledTimes(3); // A settings change while muted never opens the input.
-  getUserMedia.mockResolvedValueOnce(media(new Track("audio")));
-  await audio.toggleMicrophone();
-  expect(getUserMedia).toHaveBeenLastCalledWith({ audio: expect.objectContaining({ echoCancellation: true }) });
-  audio.dispose();
-});
-
-test("share retirement also cancels a pending processing change", async () => {
-  const { getUserMedia } = setup();
-  const first = new Track("audio"), late = new Track("audio");
-  const changed = vi.fn();
-  const audio = new HostAudio(media(new Track("video")), changed);
-  getUserMedia.mockResolvedValueOnce(media(first));
-  const output = (await audio.setMicrophone(true, ""))!;
-  let complete!: (stream: MediaStream) => void;
-  getUserMedia.mockImplementationOnce(() => new Promise<MediaStream>(resolve => { complete = resolve; }));
-  const replacing = audio.setMicrophone(true, "", false);
-  audio.dispose();
-  complete(media(late));
-  expect(await replacing).toBeNull();
-  expect(first.stop).toHaveBeenCalledOnce();
-  expect(late.stop).toHaveBeenCalledOnce();
-  expect(output.getAudioTracks()[0].readyState).toBe("ended");
-  expect(changed).toHaveBeenCalledOnce();
 });

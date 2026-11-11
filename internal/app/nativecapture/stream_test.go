@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -83,6 +84,13 @@ func TestCaptureStopHelper(t *testing.T) {
 	if mode == "" {
 		return
 	}
+	if mode == "startup-exit" {
+		os.Exit(3)
+	}
+	if mode == "startup-stage" {
+		_, _ = io.WriteString(os.Stderr, "result=window-capture-failed\nstage=mft-output-timeout\nhresult=0x80004005\ndetail=private window title C:\\private\\capture.exe\n")
+		os.Exit(2)
+	}
 	if err := writeFrame(os.Stdout, Frame{Kind: FrameStatus, Data: []byte("ready")}); err != nil {
 		os.Exit(2)
 	}
@@ -107,6 +115,50 @@ func TestCaptureStopHelper(t *testing.T) {
 		os.Exit(5)
 	}
 	os.Exit(0)
+}
+
+func TestCaptureFailureSurvivesProcessRetirementWithoutDebugLogging(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := startStreamWithEnvironment(t.Context(), executable,
+		[]string{"-test.run=^TestCaptureStopHelper$"}, []string{"PIIK_CAPTURE_STOP_FIXTURE=startup-stage"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Read(); err == nil {
+		t.Fatal("failed process produced a ready frame")
+	}
+	err = stream.Close()
+	details := FailureDetails(errors.Join(errors.New("capture read ended"), err))
+	if details == nil || *details != (Failure{Stage: "mft-output-timeout", HRESULT: "0x80004005", ExitCode: 2}) {
+		t.Fatalf("process failure lost structured codes: %#v", details)
+	}
+	if FailureDetails(errors.New("stage=forged hresult=0x80004005")) != nil || FailureDetails(nil) != nil {
+		t.Fatal("failure metadata was inferred from an untyped error")
+	}
+	if err == nil || !strings.Contains(err.Error(), "mft-output-timeout") || !strings.Contains(err.Error(), "0x80004005") {
+		t.Fatalf("process retirement lost native failure stage: %v", err)
+	}
+	if strings.Contains(err.Error(), "private") {
+		t.Fatalf("native failure exposed raw stderr: %v", err)
+	}
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 2 {
+		t.Fatalf("native failure lost its process exit cause: %v", err)
+	}
+	stream, err = startStreamWithEnvironment(t.Context(), executable,
+		[]string{"-test.run=^TestCaptureStopHelper$"}, []string{"PIIK_CAPTURE_STOP_FIXTURE=startup-exit"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Read(); err == nil {
+		t.Fatal("uncoded process failure produced a frame")
+	}
+	if details = FailureDetails(stream.Close()); details == nil || *details != (Failure{ExitCode: 3}) {
+		t.Fatalf("uncoded process failure lost its exit status: %#v", details)
+	}
 }
 
 func TestCaptureStopUsesOneBoundedRetirementPath(t *testing.T) {
@@ -201,6 +253,41 @@ func TestCaptureStopPreservesAnInFlightFrame(t *testing.T) {
 	}
 	finish()
 	<-closed
+}
+
+func TestRemoteInputDoesNotBlockOnAStalledCapture(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := startStreamWithEnvironment(t.Context(), executable,
+		[]string{"-test.run=^TestCaptureStopHelper$"}, []string{"PIIK_CAPTURE_STOP_FIXTURE=unresponsive"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	if _, err := stream.Read(); err != nil {
+		t.Fatal(err)
+	}
+	stream.remoteInput = true
+	result := make(chan error, 1)
+	go func() {
+		for range 8192 {
+			if err := stream.SendRemoteInput("M 0.500000000 0.500000000"); err != nil {
+				result <- err
+				return
+			}
+		}
+		result <- nil
+	}()
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Fatal("unresponsive helper accepted input after its pipe filled")
+		}
+	case <-time.After(captureStopTimeout + 3*time.Second):
+		t.Fatal("input held its grant lock beyond the capture stop budget")
+	}
 }
 
 func TestDiagnosticStderrOverflowDoesNotStopTheChildReader(t *testing.T) {

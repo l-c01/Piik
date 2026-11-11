@@ -20,19 +20,21 @@ service secret store or an untracked access-restricted environment file.
 
 | Variable | Contract |
 | --- | --- |
-| `PIIK_ENV` | `development` or `production`, default `development`; required for every server deployment: `production` enables production-only validation and the `Secure` site-access cookie. |
+| `PIIK_ENV` | `development` or `production`, default `development`; set `production` for server deployments to enable production validation and Secure site-access cookies for configured HTTPS destinations. |
 | `LISTEN_HOST` | Defaults to `0.0.0.0`; bare-metal production normally uses `127.0.0.1`. |
 | `PORT` | Positive TCP port, default `8787`; the tracked release wrapper supports only that default. |
 | `PUBLIC_BASE_URL` | Exact public HTTP(S) origin; production requires HTTPS. |
 | `ALLOWED_ORIGINS` | Unset or empty follows `PUBLIC_BASE_URL`. A non-empty comma-separated list replaces that default; include every trusted browser origin (scheme, host and port). Wildcard is invalid. |
+| `TLS_SELF_SIGNED` | Optional direct HTTPS, default `false`. `true` generates an in-memory certificate for the exact `PUBLIC_BASE_URL` host; it changes on restart and requires browser confirmation. Requires an HTTPS public origin; cannot combine with certificate files. |
+| `TLS_CERT_FILE` / `TLS_KEY_FILE` | Optional PEM certificate chain and private key, configured together. Direct HTTPS uses the existing `LISTEN_HOST`/`PORT`. Startup and `--check-config` validate the pair, host and validity dates. Files are read at startup; renewal and restart remain the operator's responsibility. |
 | `SITE_ACCESS_PASSWORD` | Optional in every environment. Unset or empty allows entry without a site password. A configured value is matched exactly, including spaces and Unicode; there are no password length or character rules. General HTTP request limits still apply. Room ownership and Viewer admission remain independent. |
 | `ROOM_DATABASE_PATH` | Hosted defaults to `rooms.sqlite` in its working directory when unset or blank. An explicit absolute file path selects another SQLite file; `:memory:` opts into process-memory room authority. App Local remains in memory. |
 | `ROOM_EMPTY_TIMEOUT_SECONDS` | Integer `0..31536000`, default `0` (disabled). Positive values enable empty-room expiry and oldest-empty reclamation under allocation pressure. Apply at Server startup; App Local retains its process-only lifecycle. |
 | `MAX_VIEWERS_PER_ROOM` | `1..20`, default `20`; excludes the Host. |
-| `ENDPOINT_MEDIA_COPY_CAPACITY` | Shared endpoint steady-copy cap `1..3`, default `2`. |
+| `ENDPOINT_MEDIA_COPY_CAPACITY` | Site's initial room forwarding limit `1..3`, default `2`; capable pages can adjust room and personal limits. |
 | `STUN_URLS` | Comma-separated advertised `stun:` discovery URLs; at least one is required in production. These are not local bind addresses and may use an unproxied DNS name separate from the Web origin. |
-| `STUN_LISTEN_HOST` | Hosted IPv4 STUN bind address, default `0.0.0.0` when `STUN_URLS` is configured; independent of HTTP `LISTEN_HOST`. Local App construction creates no STUN listeners. |
-| `NAT_PREDICTION_ENABLED` | Optional bounded NAT prediction capability, default `false`; requires an ordinary `STUN_URLS` endpoint on UDP 3478. Hosted startup binds UDP 3479/3480 before advertising the capability. When unavailable, the visible NAT switch is locked off; ordinary ICE remains. Firewall reachability remains an operator requirement. |
+| `STUN_LISTEN_HOST` | Hosted IPv4 STUN bind address, default `0.0.0.0` when `STUN_URLS` is configured; independent of HTTP `LISTEN_HOST`. App Local configuration owns its separate LAN endpoint below. |
+| `NAT_PREDICTION_ENABLED` | Optional bounded NAT prediction capability, default `false`; requires an ordinary `STUN_URLS` endpoint on UDP 3478. Hosted startup binds UDP 3479/3480 before advertising the capability. Current pages use it automatically on P2P-first sites; ordinary ICE remains available without it. Firewall reachability remains an operator requirement. |
 
 ### Room capacity
 
@@ -65,7 +67,7 @@ Automatic SFU fallback runs inside the Hosted process when `SFU_UDP_PORT` is set
 | --- | --- |
 | `SFU_UDP_PORT` | Optional UDP media port `1..65535`; unset or blank disables SFU and fixes Privacy mode on for every room. Set `7882` for the standard public listener and allow the Host to choose Privacy mode. |
 | `SFU_LISTEN_HOST` | IPv4 bind address, default `0.0.0.0`; independent of HTTP `LISTEN_HOST`. Read only when SFU is enabled. |
-| `SFU_PUBLIC_IP` | Optional explicit IPv4 advertised-address override for a host behind NAT. It changes the advertised address, not the port: forward the same UDP port as `SFU_UDP_PORT`. Read only when SFU is enabled. |
+| `SFU_PUBLIC_IP` | Optional advertised IPv4 address or DNS hostname for a host behind NAT. A hostname resolves at startup and every minute; new media connections use the latest successful IPv4 result without restarting Piik. Forward the same UDP port as `SFU_UDP_PORT`. Read only when SFU is enabled. |
 | `SFU_ONLY` | `false` by default. `true` requires `SFU_UDP_PORT` and sends every room through SFU, without Peer candidates or background P2P convergence. Applies after Server restart. |
 
 SFU control uses the application's authenticated signaling connection. No
@@ -108,8 +110,37 @@ schema field. The user settings are:
 
 | Setting | Contract |
 | --- | --- |
-| `site` | One approved Piik Site origin. Local confirmation or explicit `--site` updates it; the launcher can revoke it. |
+| `site` / `sites` | The first approved Piik Site origin and optional additional origins. Local confirmation or explicit `--site` adds approval without replacing other sites; the launcher revokes each independently. Existing single-site configuration remains valid. |
 | `localAccessPassword` | Empty by default. Optional password for the App's Local room authority, with the same exact-match behavior as `SITE_ACCESS_PASSWORD`. It is separate from a hosted site's password. |
+
+Before rolling back to an App that supports only one approved Site, revoke all
+but one Site in the current launcher. This removes the additional `sites` field
+that older Apps cannot read, while preserving the remaining approval and password.
+
+For public invitations, the optional `PIIK_STUN_URLS` environment variable
+replaces all built-in STUN destinations. It accepts a comma-separated list of
+up to six `stun:` URLs, using the Server's URL validation. With three or more
+destinations, the second and third also supply NAT prediction observations;
+one or two use ordinary ICE only. Empty or unset retains the defaults. Local
+LAN mode ignores this setting, and an approved Site supplies its own ICE
+configuration. No settings panel or additional media transport is involved.
+
+LAN mode retains the Host's HTTP loopback entry and serves HTTPS on the selected
+LAN IPv4 address at the same TCP port. Both listeners share one HTTP server,
+room authority and shutdown owner. Its self-signed certificate and private key
+live only in memory for that run; the App terminal displays the SHA-256
+fingerprint for manual confirmation. No CA is installed and no TLS files are saved.
+The selected LAN address also runs the existing Binding-only STUN service on
+the App's numeric UDP port (default `8787`). This lets Browsers
+discover usable addresses on routed virtual LANs without relying on multicast
+name discovery or contacting a public STUN service. HTTP and STUN have one
+application startup/shutdown owner; public-link mode does not bind this LAN
+endpoint. Allow Piik through the firewall on the selected network for both TCP
+and UDP; STUN carries address discovery, not shared media.
+
+For example, in PowerShell, set `$env:PIIK_STUN_URLS = 'stun:your-stun.example:3478'`
+before running `./piik-app.exe`. Use a service you trust: STUN sees participants'
+public network addresses, but does not receive shared media.
 
 The Site's App button requests local confirmation for the page's exact origin.
 The `--site` automation input defaults to HTTPS when the scheme is omitted;
@@ -123,16 +154,21 @@ optional preference lives beside the configuration as `client.json.mode` (or
 changing saved settings. Without a valid Local/Public preference, the public
 invitation link is selected. Choosing a mode does not start it until confirmed.
 Local mode remains available for the same network.
+The star beside an approved Site selects it as the next ordinary startup page.
+This preference lives in `<config-path>.startup-site`, separately from access
+permission. Only one approved origin opens automatically; revoking that origin
+clears the star, while approving or revoking other sites leaves it intact.
+Unstarring restores launcher entry, and explicit CLI mode flags retain precedence.
 Selecting Local or Public Link, including through the CLI, preserves the saved
-Site and its allowed App origin; only local approval/revocation or `--site`
-changes it. The Site can use native capabilities while the App waits in its
+Sites and their allowed App origins; only local approval/revocation or `--site`
+changes them. A Site can use native capabilities while the App waits in its
 launcher; it does not need a Local room service.
 For Local mode, the launcher selects a sole active address or sole private IPv4
 address automatically. With several choices it shows interface names and IPs;
 an ambiguous choice must be selected before launch. `--lan-address` preselects
 an active address. Selection applies to this launch and is revalidated at startup.
-It sets the local invitation origin; HTTP still listens on the existing wildcard
-listener and ICE remains free to use available media interfaces. Public Link
+It sets the local HTTPS listener and invitation origin; the Host keeps its
+HTTP loopback entry and ICE remains free to use available media interfaces. Public Link
 and use through an approved Site require no local address selection.
 
 Command-line options select entry and local runtime behavior:
@@ -142,7 +178,7 @@ Command-line options select entry and local runtime behavior:
 | `--site <origin>` / `--local` | Save and use a Site, or select the self-contained Local mode. Mutually exclusive. |
 | `--link` | Create a public Viewer invitation for Local mode. |
 | `--config <path>` | Select another App configuration file. |
-| `--lan-address <IPv4>` / `--port <port>` | Override the Local invitation address or HTTP port (default `8787`). |
+| `--lan-address <IPv4>` / `--port <port>` | Override the Local invitation address or web port (default `8787`). |
 | `--capture-process <path>` / `--tunnel-process <path>` | Override packaged native capture or public tunnel helpers. Ordinary installations use the packaged paths. |
 | `--debug` / `--log-dir <path>` | Enable diagnostics or choose their destination as described below. |
 
@@ -164,7 +200,7 @@ Diagnostics are local and opt-in. Enable them **before** reproducing the problem
 | Surface | Enable | Export |
 | --- | --- | --- |
 | App | Enable **Debug launch** with the small chip icon after the theme control in the mode selector, or start with `--debug` / `PIIK_DEBUG=client` | Press `D` in the terminal for a ZIP |
-| Browser Host/Viewer | Click the **Debug** chip icon after the theme control and confirm the reload, or add `?debug=1` before any invitation fragment | The same control becomes a download arrow for the web report |
+| Browser Host/Viewer | Open **Help → Debug** after the theme control and confirm the reload, or add `?debug=1` before any invitation fragment | **Help → Web report** downloads the browser report |
 | Hosted Server | Start with `--debug`, `PIIK_DEBUG=server` or `PIIK_DEBUG=route` | On Unix, `kill -USR1 <pid>`; also exported at orderly shutdown |
 
 App **Debug launch** starts App collection immediately, including while waiting
@@ -269,7 +305,7 @@ project references and the reasons for this collection boundary.
 | UDP 3478 | public | in-process STUN-only Piik listener |
 | UDP 3479/3480 | public when NAT prediction is enabled | in-process auxiliary STUN-only Piik listeners |
 | UDP 7882 (or `SFU_UDP_PORT`) | public when SFU enabled | in-process Piik WebRTC media |
-| TCP 8787 | private | Piik application |
+| TCP 8787 | private behind a proxy, or reachable within the chosen LAN for direct HTTPS | Piik application |
 
 TCP 3478, TCP/TLS 5349, TURN relay ranges, media TCP, and other media
 ports remain closed. HTTPS/WSS transport is independent of the UDP-only media
@@ -277,8 +313,8 @@ contract.
 
 When `NAT_PREDICTION_ENABLED=true`, the server derives
 `stun:<same-hostname>:3479` and `:3480` from the first ordinary STUN authority
-on UDP 3478. The Host sees a pre-share switch that defaults on and may disable
-it. The capability adds no media route or third-party service. It needs both
+on UDP 3478. Current pages use the advertised capability automatically unless
+the site requires SFU-only media. It adds no media route or third-party service. It needs both
 cloud security-group rules and the host firewall. Piik
 binds every required UDP listener before opening room persistence or accepting
 signaling; a bind failure rolls back all newly owned sockets. Close and End
@@ -291,8 +327,9 @@ test requires a second public IPv4.
 
 ## Bounds
 
-- Site-access requests are rate-limited at the reverse proxy and use constant-
-  time secret comparison in the application.
+- Site access uses constant-time secret comparison in the application. Reverse-
+  proxy deployments also configure request rate limits there; direct HTTPS does
+  not add a proxy rate limiter.
 - HTTP body, WebSocket payload, total/unauthed connections, room count, Viewer
   count, output buffers, endpoint copies, and SFU resources are bounded.
 - The four-digit code space fixes the maximum managed Host publications at

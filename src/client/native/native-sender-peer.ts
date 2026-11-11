@@ -5,6 +5,7 @@ import type {
   SignalPayload,
 } from "../../shared/protocol";
 import { EMPTY_METRICS, type PeerSnapshot } from "../types";
+import { retireSenderQualityEvidence } from "../media/sender-quality-evidence";
 import type { HostMediaPeer } from "../webrtc/host-peer";
 import { NativeSenderEdge, type NativeEdgeControl } from "./native-sender-edge";
 import type { NativeVideoCodec } from "./wire";
@@ -100,8 +101,8 @@ export class NativeSenderPeer implements HostMediaPeer {
         onQuality: (quality) => {
           const known = quality.state !== "unknown";
           const format = this.source?.format?.();
-          const width = quality.width || format?.width || null;
-          const height = quality.height || format?.height || null;
+          const width = quality.width || null;
+          const height = quality.height || null;
           this.snapshot = {
             ...this.snapshot,
             metrics: {
@@ -112,10 +113,8 @@ export class NativeSenderPeer implements HostMediaPeer {
               trackIdentifier: quality.trackIdentifier,
               videoEncodingCount: 1,
               activeVideoEncodingCount: this.isConnected() ? 1 : 0,
-              captureWidth: width,
-              captureHeight: height,
-              captureFramesPerSecond: quality.framesPerSecond,
-              mediaSourceFramesPerSecond: quality.framesPerSecond,
+              captureWidth: format?.width || null,
+              captureHeight: format?.height || null,
               bitrateKbps: quality.bitrateKbps,
               availableOutgoingKbps: known
                 ? quality.availableOutgoingKbps
@@ -131,7 +130,8 @@ export class NativeSenderPeer implements HostMediaPeer {
               codecProfile: null,
               codecParameters: null,
               powerEfficientEncoder: this.source ? null : codec === "h264",
-              intervalFramesEncoded: quality.intervalFramesEncoded,
+              // The published wire name counts this output's forwarded RTP frames.
+              intervalFramesSent: quality.intervalFramesEncoded,
               qualityLimitationReason: quality.reason,
               nativeEdgeQualityState: quality.state,
             },
@@ -223,6 +223,7 @@ export class NativeSenderPeer implements HostMediaPeer {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    retireSenderQualityEvidence(this.connectionId);
     this.edge.dispose();
   }
 }

@@ -19,7 +19,7 @@ function stats(row: Record<string, unknown>, negotiated: RTCRtpCodec = codec): R
   ]) as unknown as RTCStatsReport;
 }
 
-function member(budget = 2_000_000) {
+function member(budget = 2_000_000, configureCarrier = async () => true) {
   const demand = { budget, codec: { ...codec } as RTCRtpCodec };
   let producerId: string | null = null;
   const select = vi.fn((id: string, _requestKey: () => Promise<void>, selected: () => void,
@@ -34,11 +34,11 @@ function member(budget = 2_000_000) {
     select, cancelSelection, push: vi.fn(), passthrough: vi.fn(() => { producerId = null; }), setPaused: vi.fn(),
     snapshot: () => ({ frames: producerId ? 30 : 0, width: 1920, height: 1080, timestamp: Date.now(), lastProducerId: producerId }),
   } as unknown as BrowserEncodingOutput;
-  const connection = { connectionState: "connected", getStats: async () => stats({ targetBitrate: demand.budget }, demand.codec) };
+  const connection = { connectionState: "connected", getStats: vi.fn(async () => stats({ targetBitrate: demand.budget }, demand.codec)) };
   const fatal = vi.fn();
-  const handle = pool.create(source, {} as RTCRtpSender, connection as RTCPeerConnection, profile,
-    encoded, async () => true, async () => undefined, fatal)!;
-  return { demand, select, cancelSelection, fatal, handle, encoded, producerId: () => producerId };
+  const handle = pool.create(source, {} as RTCRtpSender, connection as unknown as RTCPeerConnection, profile,
+    encoded, configureCarrier, async () => undefined, fatal)!;
+  return { demand, select, cancelSelection, fatal, handle, encoded, connection, producerId: () => producerId };
 }
 
 async function sample(count = 1) {
@@ -86,6 +86,42 @@ afterEach(() => {
 });
 
 describe("Browser encoding pool ownership", () => {
+  it("keeps sampling healthy members after retiring a pending connection stats wait", async () => {
+    const retired = member(), healthy = member();
+    retired.connection.getStats.mockReturnValueOnce(new Promise(() => {}));
+    await sample();
+    retired.handle.dispose();
+    await sample(4);
+    expect(healthy.producerId()).not.toBeNull();
+    expect(healthy.connection.getStats).toHaveBeenCalledTimes(5);
+    expect(healthy.fatal).not.toHaveBeenCalled();
+  });
+
+  it.each(["false", "rejected"])("isolates a connection's %s carrier attachment from its shared source", async (outcome) => {
+    const healthy = member();
+    let finish!: (applied: boolean) => void, reject!: (error: Error) => void;
+    const configure = vi.fn().mockImplementationOnce(() => new Promise<boolean>((yes, no) => { finish = yes; reject = no; }))
+      .mockResolvedValue(true);
+    const failed = member(2_000_000, configure);
+    await sample(4);
+    const producer = [...producers.keys()][0]!;
+    expect(failed.producerId()).toBe(producer.id);
+
+    if (outcome === "false") finish(false);
+    else reject(new Error("connection sender retired"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(failed.encoded.passthrough).toHaveBeenCalledOnce();
+    expect(configure).toHaveBeenCalledTimes(2);
+    expect(failed.fatal).not.toHaveBeenCalled();
+    expect(healthy.encoded.passthrough).not.toHaveBeenCalled();
+    expect(healthy.producerId()).toBe(producer.id);
+    expect(producer.dispose).not.toHaveBeenCalled();
+    const later = member();
+    expect(later.handle).not.toBeNull();
+    await sample(3);
+    expect(later.producerId()).toBe(producer.id);
+  });
+
   it.each(["joining", "active", "changed"])("isolates codec fallback for a %s member from healthy siblings", async (state) => {
     const healthy = member();
     let limited = state === "joining" ? null : member();
@@ -155,7 +191,7 @@ describe("Browser encoding pool ownership", () => {
     expect(producer.dispose).not.toHaveBeenCalled();
   });
 
-  it("updates shared demand in place when all children need a lower rate", async () => {
+  it("updates shared demand in place through a lower rate and recovery", async () => {
     const first = member(), second = member();
     await sample(4);
     const [producer, output] = [...producers][0];
@@ -165,6 +201,11 @@ describe("Browser encoding pool ownership", () => {
     expect(producers.size).toBe(1);
     expect(output.budget).toBe(500_000);
     expect(producer.update).toHaveBeenCalledWith(profile, 500_000);
+    first.demand.budget = second.demand.budget = 2_000_000;
+    await sample(2);
+    expect(output.budget).toBe(2_000_000);
+    expect(producers.size).toBe(1);
+    expect(producer.dispose).not.toHaveBeenCalled();
     expect(first.select).toHaveBeenCalledTimes(1);
     expect(second.select).toHaveBeenCalledTimes(1);
   });

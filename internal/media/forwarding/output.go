@@ -10,6 +10,7 @@ import (
 
 	"github.com/livekit/livekit-server/pkg/sfu"
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
+	"github.com/livekit/livekit-server/pkg/sfu/bwe"
 	"github.com/livekit/protocol/livekit"
 	"github.com/pion/webrtc/v4"
 )
@@ -27,6 +28,7 @@ type Output struct {
 	hasAllocation    bool
 	closed           bool
 	feedbackObserved func() bool
+	congestionState  func() bwe.CongestionState
 	onActivity       func()
 	onDemandChanged  func()
 }
@@ -51,17 +53,19 @@ func NewOutput(track *sfu.DownTrack, budget int64) *Output {
 func (output *Output) SetBudget(budget int64) {
 	output.mu.Lock()
 	defer output.mu.Unlock()
-	output.budget = max(budget, 0)
-	output.reconcileLocked()
+	budget = max(budget, 0)
+	reduced := budget < output.budget
+	output.budget = budget
+	output.reconcileLocked(reduced)
 }
 
 func (output *Output) Reconcile() {
 	output.mu.Lock()
 	defer output.mu.Unlock()
-	output.reconcileLocked()
+	output.reconcileLocked(false)
 }
 
-func (output *Output) reconcileLocked() {
+func (output *Output) reconcileLocked(budgetReduced bool) {
 	defer output.notifyDemand()
 	if output.closed {
 		return
@@ -84,25 +88,58 @@ func (output *Output) reconcileLocked() {
 			break
 		}
 	}
-	if !measured || (output.feedbackObserved != nil && !output.feedbackObserved()) {
+	congestion := bwe.CongestionStateNone
+	if output.congestionState != nil {
+		congestion = output.congestionState()
+	}
+	if (!output.hasAllocation && !measured) || (output.feedbackObserved != nil && !output.feedbackObserved()) {
 		if len(available) > 0 {
 			// Source history is not this new connection's capacity. Bootstrap
 			// through the library until video can establish real feedback;
 			// pausing against the initial estimate would prevent that feedback.
-			output.allocation = output.AllocateOptimal(false, false)
+			output.allocation = output.AllocateOptimal(false, congestion == bwe.CongestionStateEarlyWarning)
 			output.hasAllocation = true
 		}
 		return
 	}
+	maximum := output.MaxLayer()
+	target := output.allocation.TargetLayer
+	targetAllowed := target.IsValid() && target.Spatial <= maximum.Spatial && target.Temporal <= maximum.Temporal &&
+		slices.Contains(available, target.Spatial)
+	if !measured && targetAllowed {
+		return
+	}
+	if !budgetReduced && output.hasAllocation && congestion != bwe.CongestionStateCongested && targetAllowed &&
+		rates[target.Spatial][target.Temporal] == 0 {
+		// An active layer's missing rate window does not revoke its allocation.
+		// Retain that target rather than optimally allocating a different layer.
+		return
+	}
 	output.ProvisionalAllocatePrepare()
 	remaining := output.budget
-	maximum := output.MaxLayer()
+	retained := buffer.InvalidLayer
+	if !budgetReduced && output.hasAllocation && congestion != bwe.CongestionStateCongested {
+		// Match the library's cooperative allocation: changed source measurements
+		// alone retain a valid target. A lower budget or confirmed congestion
+		// constrains it again. Larger outputs still need available headroom.
+		transition := output.ProvisionalAllocateGetCooperativeTransition(false)
+		if transition.From.IsValid() && transition.From == transition.To {
+			retained = transition.To
+			remaining -= output.BandwidthRequested()
+		} else {
+			output.ProvisionalAllocateReset()
+		}
+	}
 	controlled, ok := output.Receiver().(interface{ RateControlled(int32) bool })
 	keepLowest := ok && controlled.RateControlled(0) && slices.Contains(available, int32(0))
 	for spatial := int32(0); spatial <= maximum.Spatial; spatial++ {
 		for temporal := int32(0); temporal <= maximum.Temporal; temporal++ {
+			layer := buffer.VideoLayer{Spatial: spatial, Temporal: temporal}
+			if retained.IsValid() && !layer.GreaterThan(retained) {
+				continue
+			}
 			_, used := output.ProvisionalAllocate(remaining,
-				buffer.VideoLayer{Spatial: spatial, Temporal: temporal}, !(keepLowest && spatial == 0), false)
+				layer, !(keepLowest && spatial == 0), false)
 			remaining -= used
 		}
 	}
@@ -156,19 +193,48 @@ func (output *Output) probeDemand() (int64, int64) {
 		return 0, 0
 	}
 	usage := output.BandwidthRequested()
+	// A live encoder can adapt below its current logical layer's ceiling. That
+	// unmet demand exists even without a higher layer; raw forwarding cannot
+	// consume it. Restore it before exploring a larger spatial output.
+	if ceiling := controlledLayerCeiling(output.Receiver(), output.allocation.TargetLayer.Spatial); ceiling > output.budget {
+		return max(ceiling-usage, 0), usage
+	}
 	if transition, available := output.GetNextHigherTransition(false); available {
 		return transition.BandwidthDelta, usage
 	}
 	// Dormant ceilings are desired demand only. They never enter the receiver's
 	// measured bitrate table or authorize forwarding an unavailable layer.
 	next, desired := int32(buffer.DefaultMaxLayerSpatial+1), int64(0)
-	for _, layer := range buffer.GetVideoLayersForMimeType(output.Receiver().Mime(), output.Receiver().TrackInfo()) {
+	layers := buffer.GetVideoLayersForMimeType(output.Receiver().Mime(), output.Receiver().TrackInfo())
+	for _, layer := range layers {
 		if layer.SpatialLayer > output.allocation.TargetLayer.Spatial && layer.SpatialLayer <= output.MaxLayer().Spatial &&
 			layer.SpatialLayer < next && int64(layer.Bitrate) > output.budget {
 			next, desired = layer.SpatialLayer, int64(layer.Bitrate)
 		}
 	}
 	return max(desired-usage, 0), usage
+}
+
+// BandwidthLimited includes a live encoder restricted inside its current layer.
+// Packet-rate variation alone is not an allocation or congestion decision.
+func (output *Output) BandwidthLimited() bool {
+	output.mu.Lock()
+	defer output.mu.Unlock()
+	return !output.closed && output.hasAllocation && (output.IsDeficient() ||
+		controlledLayerCeiling(output.Receiver(), output.allocation.TargetLayer.Spatial) > output.budget)
+}
+
+func controlledLayerCeiling(receiver sfu.TrackReceiver, spatial int32) int64 {
+	controlled, ok := receiver.(interface{ RateControlled(int32) bool })
+	if !ok || !controlled.RateControlled(spatial) {
+		return 0
+	}
+	for _, layer := range buffer.GetVideoLayersForMimeType(receiver.Mime(), receiver.TrackInfo()) {
+		if layer.SpatialLayer == spatial {
+			return int64(layer.Bitrate)
+		}
+	}
+	return 0
 }
 
 func (output *Output) WriteRTP(packet *buffer.ExtPacket, layer int32) int32 {
@@ -218,7 +284,9 @@ func (receiver *outputReceiver) AddDownTrack(sfu.TrackSender) error {
 	sender := &outputSourceSender{Output: receiver.output, receiver: receiver}
 	sender.registering.Store(true)
 	err := receiver.Source.AddDownTrack(sender)
+	sender.reportMu.Lock()
 	sender.registering.Store(false)
+	sender.reportMu.Unlock()
 	return err
 }
 
@@ -226,6 +294,7 @@ type outputSourceSender struct {
 	*Output
 	receiver    *outputReceiver
 	registering atomic.Bool
+	reportMu    sync.Mutex
 }
 
 func (sender *outputSourceSender) WriteRTP(packet *buffer.ExtPacket, layer int32) int32 {
@@ -272,13 +341,28 @@ func (sender *outputSourceSender) UpTrackBitrateReport(layers []int32, rates sfu
 	sender.withReceiver(func() { sender.Output.UpTrackBitrateReport(layers, rates) })
 }
 
-func (sender *outputSourceSender) HandleRTCPSenderReportData(payloadType webrtc.PayloadType, layer int32, report *livekit.RTCPSenderReportState) error {
+func (sender *outputSourceSender) HandleRTCPSenderReportData(payloadType webrtc.PayloadType, layer int32, _ *livekit.RTCPSenderReportState) error {
+	// Registration already owns writeMu. Serialize bootstrap callbacks and
+	// read accepted state so a queued older snapshot cannot replace a live SR.
+	apply := func() error {
+		if sender.Output.Receiver() != sender.receiver {
+			return nil
+		}
+		current := sender.receiver.currentSenderReport(layer)
+		if current == nil {
+			return nil
+		}
+		return sender.Output.HandleRTCPSenderReportData(payloadType, layer, current)
+	}
+	sender.reportMu.Lock()
+	if sender.registering.Load() {
+		defer sender.reportMu.Unlock()
+		return apply()
+	}
+	sender.reportMu.Unlock()
 	sender.Output.writeMu.Lock()
 	defer sender.Output.writeMu.Unlock()
-	if sender.Output.Receiver() != sender.receiver {
-		return nil
-	}
-	return sender.Output.HandleRTCPSenderReportData(payloadType, layer, report)
+	return apply()
 }
 
 func (output *Output) replaceReceiver(receiver *outputReceiver) error {
@@ -294,7 +378,7 @@ func (output *Output) replaceReceiver(receiver *outputReceiver) error {
 	output.mu.Lock()
 	output.current = -1
 	output.hasAllocation = false
-	output.reconcileLocked()
+	output.reconcileLocked(false)
 	output.mu.Unlock()
 	return nil
 }

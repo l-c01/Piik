@@ -2,9 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { QUALITY_PROFILES } from "../src/client/media/quality.ts";
 import { SfuPublisher } from "../src/client/sfu/publisher.ts";
 import { SfuSubscriber } from "../src/client/sfu/subscriber.ts";
+import { ViewerSfuRoute } from "../src/client/media/viewer-sfu-route.ts";
 import * as senderTracks from "../src/client/media/sender-video-track";
 import {
   clientMessageSchema,
+  type ClientMessage,
   type SfuSignalMessage,
 } from "../src/shared/protocol.ts";
 
@@ -95,7 +97,7 @@ class FakeSender {
   }
 }
 
-class FakePc {
+class FakePc extends EventTarget {
   static instances: FakePc[] = [];
   onicecandidate: ((event: { candidate: unknown }) => void) | null = null;
   onconnectionstatechange: (() => void) | null = null;
@@ -148,6 +150,7 @@ class FakePc {
     async (_candidate: RTCIceCandidateInit) => undefined,
   );
   constructor(readonly configuration: RTCConfiguration) {
+    super();
     FakePc.instances.push(this);
   }
   addTransceiver(track: FakeTrack | string, options: RTCRtpTransceiverInit) {
@@ -164,6 +167,7 @@ class FakePc {
   state(state: RTCPeerConnectionState): void {
     this.connectionState = state;
     this.onconnectionstatechange?.();
+    this.dispatchEvent(new Event("connectionstatechange"));
   }
 }
 
@@ -244,6 +248,17 @@ function feedVideoStats(
 }
 
 describe("embedded SFU browser transport", () => {
+  it("rejects publication without a real Browser source", async () => {
+    const send = vi.fn(() => true);
+    const host = new SfuPublisher({ send, onDisconnected: vi.fn() });
+    cleanups.push(() => host.disconnect());
+    await host.connect(config);
+    await expect(host.activate(null, QUALITY_PROFILES["720p30"], "h264")).rejects.toThrow("SFU source has no stream");
+    expect(host.getFailureStage()).toBe("source");
+    expect(FakePc.instances[0]!.transceivers).toHaveLength(0);
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it.each([100_000, 200_000, 50_000_000])("keeps every simulcast output within the %i bps source ceiling", async (maxBitrate) => {
     const send = vi.fn(() => true);
     const host = new SfuPublisher({ send, onDisconnected: vi.fn() });
@@ -648,6 +663,74 @@ describe("embedded SFU browser transport", () => {
     expect(onStream).toHaveBeenLastCalledWith(null);
   });
 
+  it("waits for the exact SFU transport when decoded proof or commit arrives during disconnection", async () => {
+    const messages: ClientMessage[] = [];
+    const onSfuStream = vi.fn(), activatePeer = vi.fn(() => true);
+    const route = new ViewerSfuRoute("viewer_12345678", {
+      activatePeer, onSfuStream,
+      send: message => { messages.push(message); return true; },
+    });
+    cleanups.push(() => route.disconnect());
+    route.accept({ revision: 3, phase: "active", assignment: {
+      upstream: { kind: "peer", peerId: "healthy_parent" }, childPeerIds: [], sfuPublicationGeneration: null,
+    } });
+    await vi.advanceTimersByTimeAsync(0);
+    const assignment = { upstream: { kind: "sfu" as const }, childPeerIds: [], sfuPublicationGeneration: config.publicationGeneration };
+    route.accept({ revision: config.revision, phase: "prepare", assignment, candidate: {
+      childPeerId: "viewer_12345678", connectionId: config.connectionId, transport: "sfu", qualityProbe: false,
+    } });
+    await route.acceptConfig({ type: "sfu-config", ...config });
+    const pc = FakePc.instances[0]!;
+    await route.acceptSignal(signal({ description: { type: "offer", sdp: "offer" } }));
+    let completeStats!: (report: Map<string, object>) => void;
+    const report = new Promise<Map<string, object>>(resolve => { completeStats = resolve; });
+    pc.ontrack?.({ track: new FakeTrack("video"), receiver: { getStats: () => report } });
+    pc.state("connected");
+    pc.state("disconnected");
+    completeStats(new Map([["video", { id: "video", type: "inbound-rtp", kind: "video", framesDecoded: 1 }]]));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(messages.filter(message => message.type === "route-ready")).toEqual([]);
+    expect(onSfuStream).not.toHaveBeenCalled();
+
+    pc.state("connected");
+    await vi.advanceTimersByTimeAsync(100);
+    expect(messages.filter(message => message.type === "route-ready")).toEqual([
+      { type: "route-ready", revision: config.revision, phase: "prepare" },
+    ]);
+    pc.state("disconnected");
+    route.accept({ revision: config.revision, phase: "active", assignment });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onSfuStream).not.toHaveBeenCalled();
+    pc.state("connected");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onSfuStream).toHaveBeenCalledOnce();
+    expect(FakePc.instances).toHaveLength(1);
+    expect(pc.close).not.toHaveBeenCalled();
+  });
+
+  it("keeps a healthy subscription when a manual restart cannot be sent", async () => {
+    const send = vi.fn(() => true);
+    const onState = vi.fn(), onDisconnected = vi.fn();
+    const subscriber = new SfuSubscriber({ send, onStream: vi.fn(), onState, onDisconnected });
+    cleanups.push(() => subscriber.disconnect());
+    await subscriber.connect(config);
+    subscriber.activate();
+    const pc = FakePc.instances[0]!;
+    pc.state("connected");
+    onState.mockClear();
+    send.mockReturnValue(false);
+
+    expect(subscriber.reconnect()).toBe(false);
+    subscriber.resync();
+    expect(pc.close).not.toHaveBeenCalled();
+    expect(onDisconnected).not.toHaveBeenCalled();
+    expect(onState).not.toHaveBeenCalled();
+
+    send.mockReturnValue(true);
+    expect(subscriber.reconnect()).toBe(true);
+    expect(onState).toHaveBeenCalledExactlyOnceWith("reconnecting");
+  });
+
   it("reports Browser video rejection through the existing SFU failure owner", async () => {
     const send = vi.fn(() => true), onDisconnected = vi.fn();
     const subscriber = new SfuSubscriber({ send, onStream: vi.fn(), onDisconnected });
@@ -688,7 +771,7 @@ describe("embedded SFU browser transport", () => {
     expect(onDisconnected).toHaveBeenCalledOnce();
   });
 
-  it("bounds pending ICE and reports one terminal failure", async () => {
+  it("bounds pending remote ICE without retiring the publication and flushes retained candidates", async () => {
     const { publisher: host, pc, onDisconnected } = await publisher();
     for (let index = 0; index < 65; index++) {
       await host.acceptSignal(
@@ -698,9 +781,33 @@ describe("embedded SFU browser transport", () => {
         }),
       );
     }
+    expect(pc.close).not.toHaveBeenCalled();
+    expect(onDisconnected).not.toHaveBeenCalled();
+    await host.acceptSignal(signal({ description: { type: "answer", sdp: "answer" } }));
+    expect(pc.addIceCandidate.mock.calls.map(([candidate]) => candidate.candidate))
+      .toEqual(Array.from({ length: 64 }, (_, index) => `candidate:${index}`));
+    pc.state("failed");
     expect(pc.close).toHaveBeenCalledOnce();
     expect(onDisconnected).toHaveBeenCalledOnce();
-    expect(host.getFailureStage()).toBe("transport");
+  });
+
+  it("bounds local ICE during signaling loss and flushes retained candidates on return", async () => {
+    const { publisher: host, pc, send, onDisconnected } = await publisher();
+    pc.state("connected");
+    send.mockReturnValue(false);
+    for (let index = 0; index < 65; index++) {
+      const value = { candidate: `candidate:${index}` };
+      pc.onicecandidate?.({ candidate: { ...value, protocol: "udp", toJSON: () => value } });
+    }
+    expect(pc.close).not.toHaveBeenCalled();
+    expect(onDisconnected).not.toHaveBeenCalled();
+    send.mockClear().mockReturnValue(true);
+    host.updateConfig({ ...config, revision: 5 });
+    expect(send.mock.calls.map(([message]) => message.candidate?.candidate))
+      .toEqual(Array.from({ length: 64 }, (_, index) => `candidate:${index}`));
+    pc.state("failed");
+    expect(pc.close).toHaveBeenCalledOnce();
+    expect(onDisconnected).toHaveBeenCalledOnce();
   });
 
   it("changes audio ceilings without touching video capture or sender parameters", async () => {

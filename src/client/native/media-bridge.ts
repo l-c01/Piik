@@ -3,8 +3,9 @@ import { createOpaqueId } from "../lib/opaque-id";
 import { browserDebugEnabled, debugError, debugEvent } from "../lib/debug";
 import { observeDebugConnection } from "../lib/debug-webrtc";
 import type { ConnectionMetrics } from "../types";
-import { preferScreenAudioStereo } from "../webrtc/screen-audio-sdp";
+import { preferScreenAudioStereo } from "../webrtc/opus-receive-sdp";
 import { requireReceivingVideo } from "../webrtc/video-codec";
+import { RemoteInputChannel } from "../webrtc/remote-input-channel";
 import {
   collectConnectionMetrics,
   decodedVideoFrames,
@@ -40,6 +41,7 @@ export class NativeMediaBridge {
   readonly connectionId = createOpaqueId();
 
   private readonly peer: RTCPeerConnection;
+  private readonly remoteInput: RemoteInputChannel;
   private readonly lifetime = new AbortController();
   private unsubscribe: (() => void) | null = null;
   private edgeRequested = false;
@@ -50,18 +52,21 @@ export class NativeMediaBridge {
   private disconnectTimer: number | null = null;
   private completeNegotiation: (() => void) | null = null;
   private rejectNegotiation: ((error: Error) => void) | null = null;
+  private releaseDebug: (() => void) | undefined;
 
   constructor(
     private readonly shareId: string,
     private readonly control: NativeMediaBridgeControl,
     private readonly onFailed: () => void,
     private readonly sourceConnectionId?: string,
+    onRemoteInput: () => void = () => {},
   ) {
+    this.remoteInput = new RemoteInputChannel(() => { if (!this.disposed) onRemoteInput(); });
     let peer: RTCPeerConnection | undefined;
     try {
       this.stream = new MediaStream();
       this.peer = peer = new RTCPeerConnection();
-      observeDebugConnection(this.peer, { connectionId: this.connectionId, sourceConnectionId, shareId, role: "native-preview" });
+      this.releaseDebug = observeDebugConnection(this.peer, { connectionId: this.connectionId, sourceConnectionId, shareId, role: "native-preview" });
     } catch (error) {
       peer?.close();
       debugError("native-bridge", "initialization-failed", error);
@@ -72,6 +77,8 @@ export class NativeMediaBridge {
   collectMetrics(accumulator: StatsAccumulator): Promise<ConnectionMetrics> {
     return collectConnectionMetrics(this.peer, "receive", accumulator);
   }
+
+  getRemoteInput(): RTCDataChannel | null { return this.remoteInput.current; }
 
   async decodedVideoFrames(): Promise<number | null> {
     const track = this.stream.getVideoTracks()[0];
@@ -86,9 +93,11 @@ export class NativeMediaBridge {
       throw new NativeMediaBridgeError("Native media bridge is unavailable");
     }
     this.expectedAudio = expectedAudio;
+    this.remoteInput.attach(this.peer);
     this.peer.addEventListener("track", (event) => {
       if (this.disposed) return;
       if (!this.stream.getTracks().includes(event.track)) this.stream.addTrack(event.track);
+      if (event.track.kind === "video") event.track.addEventListener("ended", () => this.fail("track-ended"), { once: true });
       this.completeNegotiation?.();
     });
     this.peer.addEventListener("connectionstatechange", () => {
@@ -122,6 +131,8 @@ export class NativeMediaBridge {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.releaseDebug?.();
+    this.remoteInput.dispose();
     this.lifetime.abort();
     this.rejectNegotiation?.(new NativeMediaBridgeError("Native media bridge failed"));
     this.rejectNegotiation = null;

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { AppHeader } from "../components/living/Header";
+import { AppHeader, LedStrip } from "../components/living/Header";
 import { Tooltip } from "../components/living/Tooltip";
 import { ControlsPreview } from "./ControlsPreview";
 import { WelcomeLine, WelcomeCipher } from "../components/living/WelcomeLine";
@@ -10,12 +10,14 @@ import { COMIC_KINDS, getComicPresentation, type ComicTone, type ComicMotion } f
 import { useCopy, type CopyKey } from "../ui/copy";
 import { replaySvgAnimations } from "../ui/animation";
 import { MetricCells } from "../components/living/Metrics";
-import { EMPTY_METRICS } from "../types";
+import { PREVIEW_METRICS } from "./preview-metrics";
+import { usePreviewAnchor } from "./use-preview-anchor";
+import { usePreviewReducedMotion } from "./use-preview-reduced-motion";
 
 const EXAMPLES: { label: string; kind: HintKind | ComicKind; tone: ComicTone; motion: ComicMotion; text: CopyKey }[] = [
   { label: "说明 / Neutral", kind: "hint-volume", tone: "off", motion: "demo", text: "playback.volume" },
   { label: "成功 / Success", kind: "hint-copy-code", tone: "live", motion: "still", text: "common.copied" },
-  { label: "受限 / Limited", kind: "hint-nat-unavailable", tone: "warn", motion: "still", text: "host.advanced.route.natPredictionUnavailable" },
+  { label: "受限 / Limited", kind: "hint-route-p2p-required", tone: "warn", motion: "still", text: "host.advanced.route.peerOnlyRequired" },
   { label: "App incompatible", kind: "warning", tone: "warn", motion: "still", text: "native.incompatible" },
   { label: "Fullscreen waiting", kind: "hint-fullscreen-unavailable", tone: "warn", motion: "still", text: "playback.fullscreenWaiting" },
   { label: "Fullscreen failed", kind: "hint-fullscreen-unavailable", tone: "bad", motion: "still", text: "playback.fullscreenFailed" },
@@ -56,12 +58,14 @@ function PreviewCard({ kind, tone, motion, label, text }: {
 }
 
 export function TooltipPreviewPage() {
+  usePreviewAnchor();
   const { t, lang } = useCopy();
   const en = lang === "en";
   const [reducedMotion, setReducedMotion] = useState(false);
+  usePreviewReducedMotion(reducedMotion);
   return (
     <div className="lr-app" data-comic-reduced-motion={reducedMotion || undefined}>
-      <AppHeader />
+      <AppHeader led={<LedStrip state="live" label={t("state.signal.connected")} comic="signal-connected" />} />
       <main className="lr-room lr-tooltip-preview">
         <header className="lr-tooltip-preview-head">
           <h1>{en ? "Piik · UI catalogue" : "Piik · UI 控件大全"}</h1>
@@ -71,17 +75,37 @@ export function TooltipPreviewPage() {
         </header>
         <nav className="cp-nav" aria-label={en ? "Preview sections" : "预览目录"}>
           <a href="#button-preview">{en ? "Buttons" : "按钮"}</a><a href="#option-preview">{en ? "Options" : "选择与开关"}</a>
+          <a href="#sharing-preview">{t("host.advanced")}</a>
           <a href="#input-preview">{en ? "Inputs" : "输入与房间号"}</a><a href="#feedback-preview">{en ? "Feedback" : "反馈"}</a>
           <a href="#people-preview">{en ? "People & connections" : "人物、沙发与连接图"}</a><a href="#source-preview">{en ? "Source picker" : "画面选择"}</a>
+          <a href="#pawn-appearance-preview">{en ? "Participant states" : "人物状态"}</a>
           <a href="#playback-preview">{en ? "Playback" : "播放栏"}</a><a href="#comic-preview">{en ? "Tooltips & comics" : "提示与漫画"}</a>
           <a href="#launcher-preview">{en ? "App launcher" : "模式选择"}</a>
           <a href="#interaction-preview">{en ? "Chat & reactions" : "聊天与互动"}</a>
+          <a href="#remote-control-preview">{t("remote.inputTools")}</a>
+          <a href="#remote-permission-preview">{en ? "Input access requests" : "权限申请"}</a>
+          <a href="#brand-preview">{en ? "Brand motion" : "Mascot 动画"}</a>
 
-          <a href="#hint-admission-code">{en ? "Room entry" : "房间准入"}</a>
+          <a href="#admission-preview">{en ? "Room entry" : "房间准入"}</a>
           <a href="#metrics-preview">{en ? "Metrics" : "连接数据"}</a>
           <a href="#welcome-preview">{en ? "Opening lines" : "开场白"}</a>
           <a href="/__status-preview">{en ? "Status gallery" : "完整状态预览"}</a>
         </nav>
+        <details className="cp-catalog-scope">
+          <summary>{en ? "Shared controls and surfaces" : "控件与容器的复用范围"}</summary>
+          <p>{en ? "These examples render production components with sample data. Page layouts combine them; a different caption or arrangement does not create a new control type."
+            : "这里用示例数据渲染正式组件。业务页面组合这些组件；文案或排列不同，不代表另造一种控件。"}</p>
+          <ul>
+            <li><a href="#button-preview">{en ? "Buttons" : "按钮"}</a> · <code>Btn / button.css</code></li>
+            <li><a href="#option-preview">{en ? "Choices and toggles" : "选择与开关"}</a> · <code>Chip / SwitchItem / segmented-control.css</code></li>
+            <li><a href="#sharing-preview">{en ? "Numeric settings and inline tabs" : "数值设置与页内选项卡"}</a> · <code>QualityPresets / SharingSettings</code></li>
+            <li><a href="#playback-preview">{en ? "Brief attached settings" : "短时附着设置"}</a> · <code>useAnchoredPopover</code></li>
+            <li><a href="#interaction-preview">{en ? "Persistent and detachable tools" : "常驻与可独立的工具窗"}</a> · <code>FloatingPanel / usePanelWindow</code></li>
+            <li><a href="/__status-preview#sharing-troubleshooting">{en ? "Modal troubleshooting" : "模态故障排查"}</a> · <code>ShareFailureHelp / dialog</code></li>
+          </ul>
+          <p>{en ? "Source selection stays inside the television. Browser capture permissions, native select menus and operating-system window frames are platform UI, verified in their actual environment. Website and documentation navigation retain their page-specific layouts."
+            : "选源界面留在电视内。浏览器采集授权、原生下拉菜单和操作系统窗框属于平台界面，在实际环境验收；官网与文档导航保留各自的页面布局。"}</p>
+        </details>
         <ControlsPreview />
         <MetricPreview />
         <WelcomeLine still={reducedMotion} />
@@ -114,21 +138,7 @@ function MetricPreview() {
   const [reason, setReason] = useState("other");
   const [sendExpanded, setSendExpanded] = useState(true);
   const [receiveExpanded, setReceiveExpanded] = useState(true);
-  const metrics = {
-    ...EMPTY_METRICS,
-    resolution: "1920x1080", framesPerSecond: 59.8, bitrateKbps: 7200,
-    packetLossPercent: .2, rttMs: 24, codec: "video/H264",
-    availableOutgoingKbps: 12000, qualityLimitationReason: reason,
-    captureWidth: 2560, captureHeight: 1440, captureFramesPerSecond: 60,
-    mediaSourceFramesPerSecond: 60, encoderImplementation: "Sample encoder",
-    powerEfficientEncoder: true, intervalEncodeMs: 2.4,
-    jitterMs: 1.2, intervalFramesDropped: 2, intervalDecodeMs: 1.4,
-    intervalFreezeCount: 1, intervalFreezeDurationMs: 120,
-    audioBitrateKbps: 96, audioPacketLossPercent: .1, audioJitterMs: .8,
-    audioVideoPlayoutDeltaMs: 3, videoJitterBufferDelayMs: 12,
-    audioJitterBufferDelayMs: 15, audioConcealedSamplesPercent: .2,
-    intervalAudioConcealmentEvents: 1,
-  };
+  const metrics = { ...PREVIEW_METRICS, qualityLimitationReason: reason };
   return <section id="metrics-preview" className="cp-section">
     <h2>{en ? "Connection metrics" : "连接数据"}</h2>
     <p>{en ? "Sample observations in the actual detail cells. Sender limits do not describe the receiver's playback."

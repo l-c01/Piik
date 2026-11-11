@@ -3,11 +3,11 @@ import { once } from "node:events";
 import { access, mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
-import { cleanupRun, withDeadline } from "./browser-gate-harness";
+import { cleanupRun, waitForSample, withDeadline } from "./browser-gate-harness";
 import { endpointWorker } from "./network-lab/endpoint";
+import { Endpoint } from "./network-lab/endpoint-client";
 import { command, LabNetwork, SITE_IP, SITE_IPV6, SITE_ORIGIN } from "./network-lab/network";
 import { checkAppPath, checkCalibration, checkContinuity, checkFaultHit, checkMapping, checkQualityRecovery, hasPicture, selectScenarios, summarizeTrials, type Scenario, type TrialSummary } from "./network-lab/scenarios";
 import { echoWorker, type ProbeResult } from "./network-lab/udp";
@@ -20,46 +20,6 @@ const { values } = parseArgs({ options: { worker: { type: "string" }, suite: { t
   cases: { type: "string" }, repeat: { type: "string", default: "1" }, seed: { type: "string", default: "1" },
   prediction: { type: "string", default: "on" },
   ipv6: { type: "boolean" }, list: { type: "boolean" }, verify: { type: "boolean" }, negative: { type: "string" } } });
-
-class Endpoint {
-  private id = 0;
-  private failure: Error | null = null;
-  private readonly pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
-  readonly process: ChildProcessWithoutNullStreams;
-  constructor(namespace: string, readonly profile: string, private readonly signal: AbortSignal) {
-    this.process = spawn("ip", ["netns", "exec", namespace, process.execPath, "--import", "tsx", ENTRY, "--worker", "endpoint"],
-      { cwd: ROOT, env: { ...labEnvironment(), PIIK_NETWORK_LAB_PROFILE: profile }, stdio: "pipe" });
-    this.process.stderr.on("data", data => process.stderr.write(data));
-    this.process.stdin.on("error", error => this.fail(error));
-    createInterface({ input: this.process.stdout }).on("line", line => {
-      try {
-        const reply = JSON.parse(line), pending = this.pending.get(reply.id);
-        if (!pending) return;
-        this.pending.delete(reply.id);
-        if (reply.error) pending.reject(new Error(reply.error)); else pending.resolve(reply.result);
-      } catch { this.fail(new Error("Invalid endpoint response")); }
-    });
-    this.process.on("error", error => this.fail(error));
-    this.process.on("exit", (code, signal) => this.fail(new Error(`Endpoint exited (${code ?? signal})`)));
-  }
-  private fail(error: Error): void { this.failure = error; for (const item of this.pending.values()) item.reject(error); this.pending.clear(); }
-  async call<T>(action: string, args: Record<string, unknown> = {}, timeout = 45_000): Promise<T> {
-    const id = ++this.id;
-    if (this.failure) throw this.failure;
-    const observeAbort = !["close", "logs", "screenshot"].includes(action);
-    if (observeAbort) this.signal.throwIfAborted();
-    const abort = () => this.pending.get(id)?.reject(new Error("Laboratory run cancelled"));
-    try {
-      return await withDeadline(() => new Promise<T>((resolveCall, reject) => {
-        this.pending.set(id, { resolve: value => resolveCall(value as T), reject });
-        if (observeAbort) this.signal.addEventListener("abort", abort, { once: true });
-        this.process.stdin.write(JSON.stringify({ id, action, ...args }) + "\n", error => {
-          if (error) { this.pending.delete(id); reject(error); }
-        });
-      }), Date.now() + timeout);
-    } finally { this.pending.delete(id); this.signal.removeEventListener("abort", abort); }
-  }
-}
 
 function labEnvironment(): NodeJS.ProcessEnv {
   return { PATH: process.env.PATH, CHROME_PATH: process.env.CHROME_PATH, LANG: "C.UTF-8", TMPDIR: process.env.TMPDIR };
@@ -85,6 +45,14 @@ async function runCase(scenario: Scenario, seed: number, prediction: boolean, ou
     const [host, viewer, sibling] = await Promise.all(endpoints.map(endpoint => endpoint.call<MediaSample>("sample")));
     const sample = { elapsedMs: performance.now() - started, host: host!, viewer: viewer!, sibling };
     samples.push(sample); return sample;
+  };
+  const proveVoice = async () => {
+    type VoiceSample = { energy: number; samples: number; playing: number; publications: number };
+    const baseline = await Promise.all(endpoints.slice(0, 2).map(endpoint => endpoint.call<VoiceSample>("voice-sample")));
+    let voice: VoiceSample[] = [];
+    await waitForSample(async () => voice = await Promise.all(endpoints.slice(0, 2).map(endpoint => endpoint.call<VoiceSample>("voice-sample"))),
+      states => states.every((state, index) => state.playing > 0 && state.energy > 0 && state.samples > baseline[index]!.samples && state.publications === 2), 40_000);
+    result.voice = { baseline, received: voice };
   };
   const addresses = () => endpoints.map((_, index) => scenario.ipv6 ? network.ipv6(index) : network.publicIP(index));
   const observeQuality = async (name: string, durationMs: number, baseline?: MediaSample) => {
@@ -117,15 +85,19 @@ async function runCase(scenario: Scenario, seed: number, prediction: boolean, ou
     echo.stderr.on("data", data => process.stderr.write(data));
     echo.stdin.on("error", () => {});
     await withDeadline(() => once(echo!.stdout, "data"), Date.now() + 10_000);
-    if (scenario.ipv6) {
-      stun = spawn("ip", ["netns", "exec", network.wan, resolve("build/network-lab/bin/stun"), `[${SITE_IPV6}]:3478`],
+    // Keep ordinary discovery identical in on/off trials. When the Site does
+    // not supply prediction, the lab STUN service supplies its two extra URLs.
+    const stunAddresses = [...(!prediction ? [`${SITE_IP}:3479`, `${SITE_IP}:3480`] : []),
+      ...(scenario.ipv6 ? [`[${SITE_IPV6}]:3478`] : [])];
+    if (stunAddresses.length) {
+      stun = spawn("ip", ["netns", "exec", network.wan, resolve("build/network-lab/bin/stun"), ...stunAddresses],
         { env: labEnvironment(), stdio: "pipe" });
       stun.stderr.on("data", data => { serverLog = (serverLog + data).slice(-32_000); });
       stun.stdin.on("error", () => {});
       await withDeadline(() => once(stun!.stdout, "data"), Date.now() + 5000);
     }
     for (let i = 0; i < (scenario.sibling ? 3 : 2); i++) endpoints.push(new Endpoint(network.endpoint(i),
-      await mkdtemp(join(tmpdir(), "piik-client-media-")), signal));
+      await mkdtemp(join(tmpdir(), "piik-client-media-")), signal, labEnvironment()));
     stage("calibration");
     const baselines = await Promise.all(endpoints.map(endpoint => endpoint.call<ProbeResult>("probe")));
     result.mappingCalibration = baselines;
@@ -155,7 +127,7 @@ async function runCase(scenario: Scenario, seed: number, prediction: boolean, ou
       cwd: output, stdio: "pipe", env: { ...labEnvironment(), PIIK_ENV: "development", ROOM_DATABASE_PATH: ":memory:",
         LISTEN_HOST: SITE_IP, PORT: "9000", PUBLIC_BASE_URL: SITE_ORIGIN, ALLOWED_ORIGINS: SITE_ORIGIN,
         STUN_URLS: `stun:${SITE_IP}:3478,stun:${SITE_IP}:3479,stun:${SITE_IP}:3480${scenario.ipv6 ? `,stun:[${SITE_IPV6}]:3478` : ""}`, STUN_LISTEN_HOST: SITE_IP,
-        NAT_PREDICTION_ENABLED: "true", ...(scenario.sfu ? { SFU_UDP_PORT: "7882", SFU_LISTEN_HOST: SITE_IP, SFU_PUBLIC_IP: SITE_IP, SFU_ONLY: String(!!scenario.sfuOnly) } : {}) },
+        NAT_PREDICTION_ENABLED: String(prediction), ...(scenario.sfu ? { SFU_UDP_PORT: "7882", SFU_LISTEN_HOST: SITE_IP, SFU_PUBLIC_IP: SITE_IP, SFU_ONLY: String(!!scenario.sfuOnly) } : {}) },
     });
     server.stdout.on("data", data => { serverLog = (serverLog + data).slice(-32_000); });
     server.stderr.on("data", data => { serverLog = (serverLog + data).slice(-32_000); });
@@ -198,6 +170,11 @@ async function runCase(scenario: Scenario, seed: number, prediction: boolean, ou
       const { viewer: next, sibling: healthy } = await sampleAll();
       checkContinuity(first, next);
       checkAppPaths();
+      if (scenario.voice) {
+        stage("room-voice");
+        await endpoints[0]!.call("voice-open"); await endpoints[1]!.call("voice-join");
+        await proveVoice();
+      }
       mediaWindows.push({ name: "baseline", startMs: steadyStart, endMs: Date.now(), addresses: addresses() });
       if (values.negative === "frozen-picture") {
         stage("negative-control");
@@ -283,10 +260,12 @@ async function runCase(scenario: Scenario, seed: number, prediction: boolean, ou
         if (qualityBaseline) await observeQuality("quality-restored", 90_000, qualityBaseline);
       }
     }
+    if (scenario.voice && connected) { stage("voice-continuity"); await proveVoice(); }
     await endpoints[1]!.call("screenshot", { output: join(output, "viewer.png") });
     result.finalCounters = counters();
     if (!scenario.duringShare) checkFaultHit(scenario.fault, counters().faultDrops);
     await endpoints[0]!.call("stop");
+    if (scenario.voice && connected) { stage("voice-without-picture"); await proveVoice(); }
     signal.throwIfAborted();
     result.passed = true; stage("done");
   } catch (error) { result.error = error instanceof Error ? error.message : String(error); }

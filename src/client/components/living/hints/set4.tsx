@@ -22,9 +22,29 @@ import {
 import type { ComicTheme } from "../Comic";
 import type { HintScene, Set4Kind } from "../../../ui/visual-kinds";
 import { BrandMark } from "../BrandMark";
+import { Glyph } from "../../../ui/icons";
 
 const INK = "var(--ink)";
 const WALL2 = "var(--wall-2)";
+
+/* A question leads to a guide; reading stays neutral, not a success verdict. */
+const HintHelp: HintScene = ({ theme }) => (
+  <>
+    <style>{`
+.vls-help-question{animation:vlsHelpQuestion var(--comic-duration,3.2s) ease-in-out var(--comic-repeat,1) both}
+.vls-help-reader{animation:vlsHelpRead var(--comic-duration,3.2s) ease-in-out var(--comic-repeat,1) both}
+@keyframes vlsHelpQuestion{0%,12%,32%,100%{transform:translateY(0)}22%{transform:translateY(-3px)}}
+@keyframes vlsHelpRead{0%,42%,62%,100%{transform:translateY(0)}52%{transform:translateY(-2px)}}
+${rmBlock(["vls-help-question", "vls-help-reader"], [[".vls-help-question,.vls-help-reader", "transform:none"]])}
+`}</style>
+    <Frame x={4} w={152} theme={theme} />
+    <Frame x={164} w={152} theme={theme} result />
+    <Pawn x={52} yb={78} s={12} eyes />
+    <g transform="translate(96 26)" color={INK}><g className="vls-help-question"><Glyph name="help" size={28} /></g></g>
+    <Pawn x={202} yb={78} s={12} eyes className="vls-help-reader" />
+    <g transform="translate(238 25)" color={INK}><Glyph name="book" size={50} /></g>
+  </>
+);
 
 /* hint-topology: [one pawn with a Host badge] → [host with two leaf
    pawns on neutral edges]. Demo: leaves hop in turn (8-20%, 26-38%),
@@ -274,6 +294,28 @@ const HintTheaterExit: HintScene = ({ theme }) => (
   <TheaterHint theme={theme} exit />
 );
 
+const HintRouteAuto: HintScene = ({ theme }) => <>
+  <style>{`
+.vls-auto-direct{animation:vlsAutoDirect var(--comic-duration,3.2s) ease-in-out var(--comic-repeat,1) both}
+.vls-auto-forward{animation:vlsAutoForward var(--comic-duration,3.2s) ease-in-out var(--comic-repeat,1) both}
+@keyframes vlsAutoDirect{0%,12%,62%,100%{opacity:0}26%,48%{opacity:1}}
+@keyframes vlsAutoForward{0%,56%{opacity:0}74%,100%{opacity:1}}
+${rmBlock(["vls-auto-direct", "vls-auto-forward"], [[".vls-auto-direct", "opacity:1"], [".vls-auto-forward", "opacity:0"]])}
+  `}</style>
+  {[0, 160].map((x, index) => <g key={x}>
+    <Frame x={x + 4} w={152} theme={theme} result={Boolean(index)} />
+    <path d={`M${x + 38} 59h84M${x + 38} 55l30-25m24 0 30 25`} fill="none"
+      stroke={FAINT} strokeWidth={2} strokeDasharray="3 4" />
+    <ServerBox x={x + 66} y={17} w={28} h={24} />
+    {index === 1 && <>
+      <path className="vls-auto-direct" d={`M${x + 38} 59h84`} fill="none" stroke={INK} strokeWidth={3} strokeLinecap="round" />
+      <path className="vls-auto-forward" d={`M${x + 38} 55l30-25m24 0 30 25`} fill="none" stroke={INK} strokeWidth={3} strokeLinecap="round" />
+    </>}
+    <Pawn x={x + 32} yb={80} s={10} eyes host gaze={1} />
+    <Pawn x={x + 128} yb={80} s={10} color={SKY} eyes gaze={-1} />
+  </g>)}
+</>;
+
 /* hint-route-p2p: [two pawns apart] → [direct neutral arc pawn→pawn,
    route dot on the apex]. Demo: arc draws 6-28%, both pawns hop 30-42%,
    panel-1 pair blinks at 64%; rest ~58%. */
@@ -391,6 +433,13 @@ ${rmBlock(
   </>
 );
 
+// A site requiring server forwarding excludes the direct peer path.
+const HintRouteSfuRequired: HintScene = ({ theme }) => <>
+  <HintRouteSfu theme={theme} />
+  <path d="M58 58h44" fill="none" stroke={FAINT} strokeWidth={2} strokeDasharray="3 3" />
+  <RedX cx={80} cy={58} arm={7} />
+</>;
+
 // The home mark distinguishes local sharing from a public direct route.
 const HintClientLocal: HintScene = ({ theme }) => (
   <>
@@ -428,58 +477,8 @@ ${rmBlock(
   </>
 );
 
-/* hint-nat-prediction: [one direct path] -> [a small bounded fan of
-   alternate direct paths]. The scene describes extra direct chances without
-   suggesting a media relay. When unavailable, cross only the extra paths;
-   the ordinary path stays neutral rather than promising a connection. */
-const HintNatPrediction = ({ theme, available = true }: { theme: ComicTheme; available?: boolean }) => (
-  <>
-    <style>{`
-.vls-nat-path{stroke-dasharray:1;animation:vlsNatPath var(--comic-duration,3.2s) ease-in-out var(--comic-repeat,1) both}
-.vls-nat-dots{animation:vlsNatDots var(--comic-duration,3.2s) ease-in-out var(--comic-repeat,1) both}
-.vls-nat-unavailable{transform-box:fill-box;transform-origin:center;animation:vlsNatUnavailable var(--comic-duration,3.2s) ease-in-out var(--comic-repeat,1) both}
-@keyframes vlsNatPath{0%,8%{stroke-dashoffset:1}30%,100%{stroke-dashoffset:0}}
-@keyframes vlsNatDots{0%,32%,100%{opacity:.35}44%{opacity:1}}
-@keyframes vlsNatUnavailable{0%,36%,100%{transform:none}12%{transform:scale(1.15) rotate(-8deg)}}
-${rmBlock(
-  ["vls-nat-path", "vls-nat-dots"],
-  [[".vls-nat-path", "stroke-dashoffset:0"], [".vls-nat-dots", "opacity:1"]],
-)}
-${rmBlock(["vls-nat-unavailable"], [[".vls-nat-unavailable", "transform:none"]], false)}
-`}</style>
-    <Frame x={4} w={152} theme={theme} />
-    <Frame x={164} w={152} theme={theme} result />
-    <Pawn x={42} yb={76} s={9} />
-    <Pawn x={118} yb={76} s={9} color={SKY} />
-    <path
-      d="M51 60 Q80 42 109 60"
-      stroke={FAINT}
-      strokeWidth={2.5}
-      strokeLinecap="round"
-      fill="none"
-    />
-    <g className="vls-nat-dots" fill={FAINT}>
-      <circle cx={71} cy={52} r={2} />
-      <circle cx={82} cy={48} r={2} />
-      <circle cx={93} cy={52} r={2} />
-    </g>
-    <Pawn x={202} yb={76} s={9} eyes />
-    <Pawn x={278} yb={76} s={9} color={SKY} eyes />
-    <path d="M211 68 Q240 56 269 68" fill="none" stroke={FAINT} strokeWidth={2.5} strokeLinecap="round" />
-    <g className={available ? "vls-nat-path" : undefined} fill="none"
-      stroke={available ? INK : FAINT} strokeWidth={2.5} strokeLinecap="round"
-      strokeDasharray={available ? undefined : "4 4"}>
-      <path d="M211 58 Q240 10 269 58" pathLength={available ? 1 : undefined} />
-      <path d="M211 58 Q240 30 269 58" pathLength={available ? 1 : undefined} />
-    </g>
-    {available ? <Spark x={240} y={24} /> : <>
-      <circle cx={240} cy={39} r={11} fill={theme === "paper" ? "var(--paper)" : "#0d1526"} />
-      <RedX cx={240} cy={39} arm={7} className="vls-nat-unavailable" />
-    </>}
-  </>
-);
-
 export const SET4_SCENES: Record<Set4Kind, HintScene> = {
+  "hint-help": HintHelp,
   "hint-topology": HintTopology,
   "hint-close": HintClose,
   "hint-rename": HintRename,
@@ -488,11 +487,11 @@ export const SET4_SCENES: Record<Set4Kind, HintScene> = {
   "hint-join-go": HintJoinGo,
   "hint-theater": HintTheater,
   "hint-theater-exit": HintTheaterExit,
+  "hint-route-auto": HintRouteAuto,
   "hint-route-p2p": HintRouteP2p,
   "hint-route-p2p-required": HintRouteP2pRequired,
   "hint-route-sfu": HintRouteSfu,
-  "hint-nat-prediction": (props) => <HintNatPrediction {...props} />,
-  "hint-nat-unavailable": (props) => <HintNatPrediction {...props} available={false} />,
+  "hint-route-sfu-required": HintRouteSfuRequired,
   "hint-client-local": HintClientLocal,
   "hint-app-ready": () => <g transform="translate(112 0)" color={INK}><BrandMark size={96} motion="loop" /></g>,
   "hint-client-site": HintClientSite,

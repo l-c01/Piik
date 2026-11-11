@@ -63,6 +63,63 @@ describe("Viewer local audio", () => {
   });
   afterEach(() => vi.unstubAllGlobals());
 
+  it("retains gain on its mute echo when the system ignores volume writes", () => {
+    const video = new PlaybackVideo();
+    Object.defineProperty(video, "volume", { get: () => 1, set: () => {} });
+    const audio = new ViewerAudio(video as unknown as HTMLVideoElement, vi.fn());
+    audio.bind(new AudioStream([audioTrack()]) as unknown as MediaStream);
+    audio.setLevel(0.5);
+    const context = PlaybackContext.instances[0];
+    context.start();
+    expect(video.volume).toBe(1);
+    expect(video.muted).toBe(true);
+    video.dispatchEvent(new Event("volumechange"));
+    expect(context.close).not.toHaveBeenCalled();
+    expect(context.gain.gain.value).toBe(0.5);
+    expect(audio.snapshot).toEqual({ level: 0.5, muted: false, boostAvailable: true });
+
+    video.muted = false;
+    video.dispatchEvent(new Event("volumechange"));
+    expect(context.sources[0].disconnect).toHaveBeenCalledOnce();
+    expect(context.close).toHaveBeenCalledOnce();
+    expect(audio.snapshot).toEqual({ level: 1, muted: false, boostAvailable: true });
+    expect(video.muted).toBe(false);
+    audio.dispose();
+  });
+
+  it("hands boosted playback to native volume controls without leaving two audio outputs", () => {
+    const video = new PlaybackVideo();
+    const audio = new ViewerAudio(video as unknown as HTMLVideoElement, vi.fn());
+    audio.bind(new AudioStream([audioTrack()]) as unknown as MediaStream);
+    audio.setLevel(1.5);
+    const context = PlaybackContext.instances[0];
+    context.start();
+    video.dispatchEvent(new Event("volumechange")); // The owner's queued native mute write.
+    expect(context.close).not.toHaveBeenCalled();
+    expect(context.gain.gain.value).toBe(1.5);
+
+    // Chromium's PiP mute control writes the media element's muted property.
+    video.muted = false;
+    video.dispatchEvent(new Event("volumechange"));
+    expect(context.sources[0].disconnect).toHaveBeenCalledOnce();
+    expect(context.gain.disconnect).toHaveBeenCalledOnce();
+    expect(context.close).toHaveBeenCalledOnce();
+    expect(video.muted).toBe(false);
+    expect(audio.snapshot).toEqual({ level: 1, muted: false, boostAvailable: true });
+    video.muted = true;
+    video.dispatchEvent(new Event("volumechange"));
+    expect(audio.snapshot.muted).toBe(true);
+    video.muted = false;
+    video.dispatchEvent(new Event("volumechange"));
+    expect(audio.snapshot.muted).toBe(false);
+
+    audio.setLevel(1.5);
+    PlaybackContext.instances[1].start();
+    expect(video.muted).toBe(true);
+    expect(PlaybackContext.instances[1].gain.gain.value).toBe(1.5);
+    audio.dispose();
+  });
+
   it("lazily adjusts current audio while pause, mute and track changes remain local", () => {
     const video = new PlaybackVideo();
     const srcObject = video.srcObject;
@@ -152,6 +209,37 @@ describe("Viewer local audio", () => {
     audio.dispose();
   });
 
+  it("shares a lent context while muting and retiring each voice sink independently", () => {
+    const context = new PlaybackContext();
+    const gains: PlaybackContext["gain"][] = [];
+    vi.spyOn(context, "createGain").mockImplementation(() => {
+      const gain = { gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() };
+      gains.push(gain); return gain;
+    });
+    const elements = [new PlaybackVideo(), new PlaybackVideo()];
+    const outputs = elements.map(element => new ViewerAudio(element as unknown as HTMLAudioElement,
+      vi.fn(), () => context as unknown as AudioContext, 4));
+    outputs.forEach(output => { output.bind(new AudioStream([audioTrack()]) as unknown as MediaStream); output.setLevel(2); });
+    context.start();
+    expect(PlaybackContext.instances).toHaveLength(1);
+    expect(gains.map(gain => gain.gain.value)).toEqual([2, 2]);
+    expect(elements.every(element => element.muted)).toBe(true);
+    outputs[0].setLevel(4);
+    expect(gains.map(gain => gain.gain.value)).toEqual([4, 2]);
+    outputs[0].setMuted(true);
+    expect(gains.map(gain => gain.gain.value)).toEqual([0, 2]);
+    outputs[0].dispose();
+    expect(gains[0].disconnect).toHaveBeenCalledOnce();
+    expect(context.close).not.toHaveBeenCalled();
+    outputs[1].setLevel(0);
+    expect(gains[1].gain.value).toBe(0);
+    outputs[1].setLevel(1.5);
+    expect(gains[1].gain.value).toBe(1.5);
+    outputs[1].dispose();
+    expect(context.close).not.toHaveBeenCalled();
+    void context.close();
+  });
+
   it("uses current preferences after resume and ignores completions after disposal", async () => {
     const video = new PlaybackVideo();
     const onChange = vi.fn();
@@ -182,5 +270,28 @@ describe("Viewer local audio", () => {
     expect(video.volume).toBe(0.75);
     expect(video.muted).toBe(false);
     expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it.each(["absent", "failed"])("restores zero volume when the audio context is %s", (state) => {
+    vi.stubGlobal("AudioContext", state === "absent" ? undefined : class {
+      constructor() { throw new DOMException("Audio unavailable", "NotSupportedError"); }
+    });
+    const video = new PlaybackVideo();
+    const audio = new ViewerAudio(video as unknown as HTMLVideoElement, vi.fn());
+    audio.setLevel(0);
+    // HTMLMediaElement queues this for both volume and muted writes.
+    video.dispatchEvent(new Event("volumechange"));
+    audio.setLevel(0.5);
+    video.dispatchEvent(new Event("volumechange"));
+    expect(audio.snapshot).toEqual({ level: 0.5, muted: false, boostAvailable: false });
+    expect(video.muted).toBe(false);
+    audio.setMuted(true);
+    audio.setLevel(0);
+    video.dispatchEvent(new Event("volumechange"));
+    audio.setLevel(0.5);
+    video.dispatchEvent(new Event("volumechange"));
+    expect(audio.snapshot.muted).toBe(true);
+    expect(video.muted).toBe(true);
+    audio.dispose();
   });
 });

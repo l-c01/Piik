@@ -1,256 +1,131 @@
 # Current TODO Ledger
 
-Last reviewed: 2026-10-14
+Last reviewed: 2026-11-09
 
-Explicit owner holds remain in force; an investigation does not itself
-accept a new feature or architecture. A missing device or reporter trace blocks
-only that evidence claim, not unrelated work. Product modules own behavior;
-Git/PRs own completed history.
+This ledger contains unfinished work and explicit owner holds. Product modules
+own behavior; research and Git/PRs own evidence and completed history.
 
 ## Now
 
-The 2.0 implementation scope is complete. Final package checks and delivery follow
-[the release workflow](../CONTRIBUTING.md#full-integration-and-release-workflow)
-and [GitHub operations](./operations/github.md); their exact results and PR
-disposition belong to the release/PR records. The owner authorized publication
-after bounded local acceptance, without a separate field beta. Broader device
-coverage below does not override the owner's platform deferrals or require a
-statistical NAT campaign. Do not describe those unmatched reports as fixed.
+- [ ] **Windows sound only works with exclusion (#534).** Compare the affected
+  application's playback endpoint with Piik's default-endpoint capture. The
+  [audio scope control](./research/native-client-media.md#windows-audio-exclusion)
+  reproduces the contrast with another output device; locate the reporter's
+  first failing transition before changing the capture owner.
+- [ ] **Blue-tinted sharing (#529).** Identify the source and affected receive
+  path from [#529](https://github.com/TNTcraftHIM/Piik/issues/529): Piik version,
+  platform, capture choice and matching source/Viewer screenshots. Compare
+  those pixels with the existing colour controls; increased bitrate did not
+  resolve the reported tint.
+- [ ] **Browser sharing falls to low source FPS during motion.** Capture original
+  track, isolated capture-input and sender counters during the same low-FPS
+  episode on Windows Chrome with mixed direct/SFU delivery. The observed sender
+  input fell to roughly 2 fps during video or game playback. Keep source cadence
+  and the separate SFU packet-loss stage distinct.
+- [ ] **Unclassified capture termination in older Windows feedback.** Identify
+  the Native failure stage and HRESULT in the original v2.4.1/v2.5.1 attempts.
+  Their Browser reports show Native failure before page cleanup but do not
+  identify its trigger.
+- [ ] **Room voice in Native display sound.** Resolve the remaining case where
+  system loopback recaptures Browser voice, while excluding the Browser process
+  also removes its other audio. Browser own-document exclusion and Native
+  process-tree exclusion are already implemented; acoustic echo and duplicate
+  commentary retain their separate microphone owners.
+- [ ] **Virtual-LAN page loading.** Investigate the UU report where only the tab
+  title appears and the page never loads. Static compression reduces transfer
+  size; capture the stalled document/script response to locate this failure.
+- [ ] **Native H264 scene-change latency.** Reduce large-AU send-queue delay
+  while preserving bitrate restoration. The
+  [end-to-end control](./research/webrtc-encoder-pool.md#h264-burst-and-recovery)
+  locates the delay and rejects the one-frame HRD override that prevents recovery.
+- [ ] **Linux capture ends after selection (#499).** Follow
+  [#499](https://github.com/TNTcraftHIM/Piik/issues/499) on niri/Wayland with
+  GStreamer NVENC. The Browser report records capture ending before connection
+  cleanup; obtain the native capture failure to distinguish the encoder and Portal.
+- [ ] **Mouse input stops when Host Chrome is minimized (#502).** Follow
+  [#502](https://github.com/TNTcraftHIM/Piik/issues/502) on the original Windows
+  host. The supplied v2.5.2 reports retain the grant and receive authorized mouse
+  events, but Windows `SendInput` rejects a button event and subsequent release
+  attempts. Capture whether local physical input also stops during the refusal
+  to identify its OS trigger. Later same-process reports clear the release
+  backlog; the local controlled Chrome trial did not reproduce the failure.
+- [ ] **Return LiveKit to an upstream pin.** Follow
+  [upstream #5016](https://github.com/livekit/livekit/pull/5016). Once upstream
+  supplies the allocator input Piik needs, verify recovery and remove the
+  temporary replacement. [Dependency provenance](../internal/thirdparty/README.md#local-encoder-probe-demand)
+  owns the patch and removal boundary.
+- [ ] **Return Pion to an upstream pin.** Follow
+  [upstream #3668](https://github.com/pion/webrtc/pull/3668). Once upstream
+  includes equivalent H.264 profile matching, verify the receiver and forwarding
+  controls and remove the temporary replacement. [Dependency provenance](../internal/thirdparty/README.md#pion-h264-profile-matching)
+  owns the patch and removal boundary.
+
+## Next
+
+- [ ] **Stronger microphone noise suppression (#518).** Assess the
+  [requested speech-processing option](https://github.com/TNTcraftHIM/Piik/issues/518)
+  through the shared microphone input. Browser voice processing is already the
+  default; keep screen and system audio unprocessed.
+- [ ] **3.0 semantic reconstruction.** Continue the isolated `feat/channel-prototype`
+  from the accepted domain/room/participant model. Map existing behavior and
+  ownership, remove accidental constraints, then implement cohesive Rust runtimes
+  with mature components. Preserve the reviewed recovery semantics, not Go
+  function or module parity. The prototype's design owners and ledger govern
+  its implementation; keep it outside the maintenance candidate.
+- [ ] **Release headlines in App and Server update checks.** Keep the prepared
+  implementation on `archive/deferred-prototypes` for a later feature release. It consumes
+  the existing [headline contract](./standards/versioning.md#release-notes).
 
 ## Held By Owner
 
-- [ ] **Browser-internal encoder work.** Paused by the owner on 2026-10-01.
-  [Comparisons and Chromium traces](./research/browser-local-encoding-pool.md#sustained-h264-recovery)
-  own the evidence for synchronous H264 initialization, native adaptation and
-  the unbuilt upstream repair candidate. Keep the verified Piik budget and
-  handoff repairs; do not add periodic resets, a quality floor or a Browser fork.
-  The field room's cause and all brief blur are not established as resolved.
-- [ ] **32-bit Windows/Linux Apps.** Deferred by the owner on 2026-10-02;
-  no package or website option is planned. Browser use remains available where
-  the OS/browser supports the required media APIs. Retain the isolated
-  Git evidence for the Windows x86 capture experiment; revisit its native dependencies,
-  atomic alignment and real 32-bit device coverage only if this work is reopened.
-- [ ] **Windows ARM64 App.** Deferred by the owner on 2026-10-03. Keep Windows
-  App packages and website downloads x64-only until this work is reopened.
-
-## Awaiting Device Or Reporter Evidence
-
-These physical checks or reporter diagnoses remain unverified. A local repair or
-successful test is not proof of a reporter's cause; research owns the completed
-experiments and their limits.
-
-- [ ] **Self-hosted sustained quality loss (v1.9.2).** The report describes
-  resolution loss and stutter that clear after Viewer refresh, without paired
-  diagnostics, a confirmed route or codec. Six candidate
-  [sustained recovery trials](./research/network-lab.md#sustained-quality-recovery)
-  restore 720p on retained Browser P2P/SFU connections; recovery still takes
-  tens of seconds. Retest the affected setup with matched Host/Viewer/Server
-  reports before assigning its cause. Existing queue/probe repairs do not
-  establish a diagnosis, server CPU requirements or long-duration stability.
-
-- [ ] **Linux Portal target identity acceptance (#470).** The
-  [contributor fix](https://github.com/TNTcraftHIM/Piik/pull/470) is integrated
-  with authorship retained. Compilation and headless serial/node-ID targeting
-  checks pass. Verify an actual Portal that omits `pipewire-serial` when physical
-  Linux capture acceptance resumes; headless checks do not exercise desktop capture.
-- [ ] **Windows 11 capture border remains visible.** The new report does not
-  identify the affected version, capture path or Windows build. The reviewed
-  picker/start/source-change paths preserve the border preference; no additional
-  confirmed defect was found. [Capture evidence](./research/native-client-lifecycle.md#windows-capture-borders)
-  owns the permission correction, retirement checks and preview-cancellation
-  boundary. Visible permission changes, display-mode changes and the reporter's
-  setup still need matched physical evidence; API success does not prove that
-  Windows hid the border.
-- [ ] **Physical device and network acceptance.** Complete the remaining
-  [device checks](./verification-status.md#device-evidence-boundary) and
-  [network/endurance matrix](./verification-status.md#remaining-device-and-network-acceptance),
-  preserving platform deferrals and serial physical checks. The implemented
-  [numeric-media candidate](./research/native-client-media.md#media-capability-extension-assessment)
-  still needs physical limited-decoder, camera-orientation, macOS geometry and
-  sustained 4K/game evidence. Check live changes and source replacement through
-  relay/SFU, and listen across the
-  [audio control range](./research/browser-screen-audio-quality.md#numeric-bitrate-assessment).
-  Include existing mono/stereo and Windows HDR-to-SDR under the
-  [fidelity boundary](./research/media-fidelity.md), audio exclusion across real
-  process trees/playback devices, and mobile keyboard/theater/participant controls.
-  Passive App attachment still needs cross-device Browser-permission checks;
-  retain first/saved approval, replacement/revocation and Local coexistence.
-  These are evidence limits for implemented features, not new feature proposals.
-  Additional codecs, surround delivery and end-to-end HDR remain outside the candidate. The
-  [camera and microphone assessment](./research/camera-and-microphone.md)
-  additionally owns levels, echo, device replacement/native mixing, OBS input
-  A/V synchronization and phone camera permission/orientation/background limits.
-- [ ] **Virtual-microphone echo (#473).** The screenshot has Piik's microphone
-  off while screen audio excludes a different voice app. Process exclusion captures
-  other renderers across output devices, so a virtual mixer can still enter source
-  audio. Obtain the reporter's system-sound-off comparison and routing before
-  attributing the duplicate voice to Piik's mixer. The [audio guide](./guide/getting-started.md#exclude-a-voice-app-from-screen-audio)
-  explains this boundary; no automatic extra exclusion is planned.
-- [ ] **Native H.264 motion quality (#432).** Obtain matched source/decoded
-  pictures and bitstream for the original 720p30 game comparison. Retain current
-  codec parameters. The [evidence review](./research/native-client-media.md#native-h264-motion-quality)
-  owns the withdrawn CBR claim, Baseline admission repair and Main/High comparison;
-  none establishes this report's cause.
-- [ ] **Self-hosted room creation HTTP 403.** Retest affected deployments using
-  the [address checks](./guide/troubleshooting.md#room-creation-returns-403).
-  Obtain the configured public address/origin and response details; distinguish
-  Piik's rejection from a proxy/WAF 403 before assigning their cause.
-- [ ] **No available media route.** Compare the same endpoints/networks before
-  assigning a regression since v1.4. Obtain paired Host/Viewer/App reports and
-  distinguish route allocation, ICE, first-frame admission and route rejection.
-  Retest the public-invitation STUN report with ordinary discovery redundancy;
-  its endpoint timeout results lack paired ICE traces and the prediction setting.
-  [#443](https://github.com/TNTcraftHIM/Piik/issues/443) lacks a connected Native
-  edge and its paired Viewer/App transport report;
-  [#448](https://github.com/TNTcraftHIM/Piik/issues/448) only reaches route allocation.
-  [#453](https://github.com/TNTcraftHIM/Piik/issues/453) has no matched endpoint
-  reports to distinguish network reachability from a product failure.
-  The v1.6.3 candidate-timeout report lacks share-start and SDP/ICE evidence.
-  [#468](https://github.com/TNTcraftHIM/Piik/issues/468) needs the complete join
-  trace to distinguish a new Viewer from reauthentication with lost local media;
-  its excerpt starts with an already committed SFU edge. Retest the affected
-  deployment with the repaired retained-connection opportunity accounting.
-  [#467](https://github.com/TNTcraftHIM/Piik/issues/467)'s Viewer report reaches
-  four preparations and exhaustion in about 170 ms, without local peer creation
-  or a Viewer failure report. Obtain the paired Host/App rejection before
-  attributing this attempt to NAT or extending its network timeout.
-  [#465](https://github.com/TNTcraftHIM/Piik/issues/465) reports Chrome/Firefox
-  LAN asymmetry, local-pool timeout and separate public-path quality loss.
-  Its successful repeat changed both local-network permission and IP masking.
-  [Local controls](./research/browser-local-encoding-pool.md#local-connection-failure-control)
-  retain P2P through producer timeout; isolate the settings and compare paired
-  reports before changing routing or advising users to disable IP masking.
-  [#463](https://github.com/TNTcraftHIM/Piik/issues/463) lacks the Browser-only
-  Mac/phone attempt details needed to distinguish capture, entry and media failure.
-- [ ] **Public-invitation startup and HTTP 1033.** Obtain version and matched
-  diagnostics for creation failures, Demo access and a stream stalling before
-  reload returns 1033. Distinguish connector recovery/exit, DNS/provider failure
-  and an obsolete link from media routing. Compare
-  [#396](https://github.com/TNTcraftHIM/Piik/issues/396#issuecomment-5691465700) with
-  the [runtime evidence](./research/cross-platform-client-runtime.md#public-invitation-startup).
-  [#434](https://github.com/TNTcraftHIM/Piik/issues/434) establishes DNS refusal
-  during edge discovery, not a cause shared by all startup reports.
-  [#452](https://github.com/TNTcraftHIM/Piik/issues/452) records both QUIC and TCP
-  connection timeouts; compare the same endpoint with/without its accelerator.
-  That startup log contains no evidence for its separate H.264 report.
-  [#466](https://github.com/TNTcraftHIM/Piik/issues/466) supplies only an early-exit
-  screenshot. Retaining dependency failure details improves the next report;
-  it does not establish or resolve this attempt's cause.
-- [ ] **Viewer interruptions.** Obtain paired endpoint/upstream-relay diagnostics
-  for established viewing returning to P2P connecting.
-  Separately retest the v1.5.0 App public-link report where one Viewer drops
-  immediately after connection details appear while others work. Distinguish
-  first-frame admission, signaling grace and current-edge recovery.
-- [ ] **App discovery and share-start failures.** Retest missing sources and
-  unreachable App reports across authorization, browser permissions, control
-  capacity, enumeration and startup. For the v1.6.5 Auto-to-VP8 report, obtain
-  the Browser exception/assets and actual VP8 output: Browser `stop-share`
-  precedes any local-edge request and does not prove a no-frame timeout.
-  [#419](https://github.com/TNTcraftHIM/Piik/issues/419)'s AMD manual-H264 failure
-  and [#437](https://github.com/TNTcraftHIM/Piik/issues/437)'s Auto-only failure
-  need the same attempt's App diagnostics. For `input-texture-create / 0x887a0005`,
-  obtain the next candidate/fallback result and final state; a rejected candidate
-  alone is not the share outcome. [Native media research](./research/native-client-media.md#current-boundary)
-  owns the hardware checks and limits.
-- [ ] **Share ends after entering a game.** Obtain version, capture path, codec
-  and paired diagnostics. Locate the first capture/output, preview-bridge,
-  control or authority failure; distinguish source silence from target replacement,
-  display-mode change and device loss. [Capture research](./research/native-client-lifecycle.md#quiet-sources-and-viewer-recovery)
-  owns the quiet-source behavior; an encoder output deadline remains a candidate
-  mechanism, not a diagnosis of this report.
-- [ ] **Windows launcher exit after opening the page.** A user reports that the
-  mode-selection page opens, then the App console reports
-  `Piik App could not open its launcher: exit status 0xc0000005`.
-  Retest the browser handoff and obtain the affected build and URL-handler
-  process/dump evidence if it still fails.
-- [ ] **System becomes very laggy after starting a share.** Obtain mode, actual
-  codec, profile, display refresh rate and CPU/GPU use, distinguishing startup
-  from sustained lag. Compare saturated GPU/game-FPS impact and multi-output
-  recovery with the [helper-cost checks](./research/native-client-media.md#windows-helper-cost-2026-09-29)
-  before changing allocation or cadence. For Native/SFU stalls, correlate the
-  relevant Go runtime using the [GC attribution boundary](./research/realtime-quality-adaptation.md#go-gc-attribution);
-  no field report currently establishes GC as its cause.
-
-## Next: P2P Connection And Feedback Evidence
-
-- [ ] **Coordinated Native retry acceptance.**
-  The optional two-App preparation is integrated into the existing retry owner.
-  The [process laboratory](./research/network-lab.md) covers successful adoption
-  through sequential kernel NAT; ordinary continuation when preparation is
-  ineligible also passes. Verify successful preparation through physical difficult
-  networks and decoded-picture continuity on that path, following the
-  [assessment](./research/nat-traversal.md#coordinated-native-punching-assessment).
-  Preserve the first ordinary attempt, immediate Browser decline and fixed
-  operation deadlines. Future field comparisons should use the same peers with
-  the share's enhancement switch
-  enabled/disabled, including mixed stable/sequential observations in both
-  directions. Local coverage does not establish their field benefit. Random-port
-  overlap remains separate and unproven.
-
-For the transport assessment, measure connection success, time to first picture and
-failure causes on representative networks, especially App and P2P-only sites.
-Use existing Debug provenance and selected-path events under the
-[NAT evidence boundaries](./research/nat-traversal.md#gateway-and-survey-limits).
-Separate candidates, attempts, successful paths and timeouts; scope observations
-to connection generations without raw endpoints. Verify survey responses and
-P2P/SFU handoffs, including background direct attempts behind working SFU media.
-The [iroh/Tailscale comparison](./research/nat-traversal.md#iroh-and-tailscale-comparison)
-records the isolated Go media/migration experiment and Browser/relay limits.
-The reopened optional background-App assessment includes current stable
-Magicsock/Pion controls; no additional direct reachability was established.
-Keep Magicsock outside the candidate. A future matched difficult-network
-comparison may reopen adoption, subject to the recorded discovery, datagram,
-authorization and relay-policy boundaries. Saved Site approval alone is not
-evidence for a transport benefit.
-Prioritize one-App-to-Browser and Browser-to-Browser controls using existing
-ICE, IPv6 and gateway mapping, with changing interfaces, lost mappings and
-asymmetric network restrictions. The
-[Browser-compatible assessment](./research/nat-traversal.md#browser-compatible-follow-up)
-owns current literature and applicability. Do not infer a benefit from another
-stack's success percentage or add a new retry/transport owner without evidence.
-The candidate's stable Pion upgrade has local Browser resolution and
-interoperability/recovery evidence in that assessment. Include the upgraded
-Native/SFU composition in physical-network acceptance; local success is not a
-measured increase in field hole-punching success.
-The [renomination preflight](./research/nat-traversal.md#pion-renomination-preflight)
-rejects enabling the current automatic option: Firefox's recovered video did not
-restore reverse feedback. Keep standard ICE recovery while that boundary remains.
+- [ ] **iOS native App.** Paused in favor of Browser use. Preserve the isolated
+  implementation on `feat/ios-client`; native development and publication stay
+  outside the current phase.
+- [ ] **QR invitations.** Deferred from the maintenance release on 2026-10-24.
+  Keep the local QR implementation on `archive/deferred-prototypes` for later acceptance.
+- [ ] **Additional collaboration cursors.** Deferred by the owner. Keep the
+  shared system mouse; do not add multi-cursor or pointer-ownership visualization.
+- [ ] **Persistent-loss estimator replacement.** Deferred on 2026-10-18.
+  Keep mature congestion control and accept quality reduction under sustained
+  high loss; concrete accounting/recovery defects remain ordinary bug fixes.
+  [Evidence](./research/node-local-media-design.md#persistent-loss-with-low-source-utilization).
+- [ ] **Multiple remote-control screens.** Deferred on 2026-10-17. Keep one
+  shared source; Viewer screen switching and simultaneous screens are later work.
+- [ ] **32-bit Windows/Linux Apps.** Deferred on 2026-10-02. No package or
+  website option is planned.
+- [ ] **Windows ARM64 App.** Deferred on 2026-10-03. Keep Windows downloads x64-only.
+- [ ] **Alternative public-invitation providers.** Deferred on 2026-10-16.
+  Keep Cloudflare Quick Tunnel. The [provider assessment](./research/cross-platform-client-runtime.md#alternative-invitation-providers)
+  owns alternatives and tradeoffs.
 
 ## Parked Product Work
 
-1. **Broader quality work.** Reopen from measured interruptions, failed recovery
-   or healthy-sibling degradation at acceptable complexity. The
-   [Browser pool comparison](./research/browser-local-encoding-pool.md#balanced-startup-and-recovery)
-   owns cold-encoder tradeoffs; low resolution alone is not a defect. Check
-   whether a proposed move merely shifts pressure to another parent's siblings.
-2. **Platform output.** Reopen for a registered receiver acting as an ordinary
-   Viewer only after the [platform-output gate](./research/platform-output.md)
-   passes.
-3. **Additional languages.** Review community catalogs and their rendered UI
-   following the [translation guide](./guide/translating.md), including names,
-   menu navigation, text direction and layout.
-4. **Windows code signing.** Revisit after enrollment in a trusted signing
-    service. Sign executables before archive checksums; publisher identity does
-    not guarantee that antivirus cloud scanning stops.
-5. **Gitee download-source warning.** Paused by the owner. Keep GitHub primary
-    and retain Gitee; do not add a self-hosted mirror. Chrome still blocks the
-    Gitee attachment when Referer is removed. Reopen for new evidence or a
-    provider review; the warning remains unresolved.
-6. **Release-operation policy.** Protected release environments and immutable
-    draft assets remain unaccepted proposals; evaluate their benefit before
-    adding release machinery.
-7. **Automatic local chat history.** Explicit TXT export covers manual retention.
-    Reconsider automatic storage only with a stable room-incarnation identity,
-    bounded retention and a clear delete control; reusable room codes must not
-    combine conversations. No new history service or wire field is authorized.
-8. **Direct OBS input (#436).** Reopen for a measured virtual-camera limitation.
-    The [capture assessment](./research/camera-and-microphone.md) records raw-frame
-    output and the WHIP boundary; virtual camera alone is not a second encode.
-    Do not add an RTMP/WHIP listener without an accepted publication owner.
-9. **Managed Demo hosting.** The [provider assessment](./operations/website.md#managed-hosting-assessment)
-    identifies UDP/storage requirements but establishes no cost saving. Keep the
-    existing P2P-only Demo; reopen for an accepted provider and operating boundary.
-10. **Phone as a Host microphone.** The [input assessment](./research/camera-and-microphone.md#phone-microphone-assessment)
-    identifies pairing/revocation and native decoded-input ownership beyond the
-    device selector. Reopen for a concrete use case that justifies this boundary
-    and physical latency/echo/background checks. This does not reopen room voice.
+- **Virtual gamepads beyond Windows.** Linux uinput passed its isolated kernel
+  gate; desktop permissions and game recognition need physical checks. macOS
+  virtual HID needs an entitled App and macOS SDK/runtime checks. The
+  [co-play assessment](./research/room-interactions.md#remote-co-play) owns
+  platform evidence; Piik does not bundle or install optional input drivers.
+- **Platform output.** A registered receiver may act as an ordinary Viewer after
+  the [platform-output gate](./research/platform-output.md) passes.
+- **Additional languages.** Review community catalogs and rendered UI through
+  the [translation guide](./guide/translating.md).
+- **Windows code signing.** Revisit when a trusted signing service is available;
+  sign executables before archive checksums. Signing does not guarantee the end
+  of antivirus cloud scanning.
+- **macOS distribution signing.** Developer ID signing and Apple notarization
+  need an Apple Developer identity. [#489](https://github.com/TNTcraftHIM/Piik/issues/489)
+  reports first-launch blocking; the troubleshooting guide provides a scoped
+  opening procedure, not a signing fix. Verify downloaded bundles on a Mac when
+  signing becomes available.
+- **Automatic local chat history.** Manual TXT export already exists. Automatic
+  storage needs a stable room-incarnation identity, bounded retention and deletion;
+  reusable room codes must not combine conversations.
+- **Managed Demo hosting.** The [provider assessment](./operations/website.md#managed-hosting-assessment)
+  establishes no cost saving; keep the existing P2P-only Demo pending a concrete option.
+- **Phone as a Host microphone.** Revisit only for a concrete use case that
+  justifies the [pairing and input boundary](./research/camera-and-microphone.md#phone-microphone-assessment).
+- **Mobile controlled endpoints.** Separate scope from desktop keyboard/mouse
+  control and desktop co-play.
+- **Multiple simultaneous sharers.** Define publication/subscription ownership
+  before prototyping. The [party-mode assessment](./research/room-interactions.md#multiple-sharers-assessment-not-implemented)
+  owns the proposal; the current one-Host contract remains.

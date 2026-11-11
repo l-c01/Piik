@@ -130,6 +130,8 @@ type roomShare struct {
 	routePolicy     *protocol.RoutePolicy
 	// pausedGeneration is the share generation the Host paused, "" if none.
 	pausedGeneration string
+	audioAvailable   *bool
+	coPlayGrants     []protocol.CoPlayGrant
 }
 
 type senderQualityRateWindow struct {
@@ -183,6 +185,7 @@ type Server struct {
 	senderQualityRateBySession    map[string]*senderQualityRateWindow
 	// shares keeps generation, settings, route policy and pause intent together.
 	shares                      map[string]roomShare
+	voices                      map[string]*roomVoice
 	deferredViewerPresenceRooms map[string]struct{}
 
 	heartbeatStop func() bool
@@ -264,7 +267,15 @@ func New(options Options) (*Server, error) {
 		hooks: routerHooks{
 			sendToSession:   s.sendToSession,
 			shareGeneration: func(roomID string) string { return s.shares[roomID].generation },
-			routesChanged:   s.sendViewerPresence,
+			routesChanged: func(roomID string) {
+				s.sendViewerPresence(roomID)
+				s.syncRoomVoice(roomID)
+			},
+			voiceAllowed:        s.voiceAllowed,
+			voiceDemandChanged:  s.syncVoiceDemand,
+			voiceCandidateReady: s.voiceCandidateReady,
+			voiceRouteFailed:    s.voiceRouteFailed,
+			videoGeneration:     s.activeHostShareGeneration,
 		},
 		now:       s.now,
 		afterFunc: s.afterFunc,
@@ -416,6 +427,9 @@ func (s *Server) hasConnectionCapacity() bool {
 func (s *Server) Close(ctx context.Context) error {
 	s.mu.Lock()
 	s.closing = true
+	for roomID := range s.voices {
+		s.closeRoomVoice(roomID)
+	}
 	if s.heartbeatStop != nil {
 		s.heartbeatStop()
 	}
@@ -656,7 +670,7 @@ func (s *Server) armHeartbeat() {
 
 // handleMessage requires mu to be held.
 func (s *Server) handleMessage(sess *session, encoded []byte) {
-	if !s.sessions.Has(sess) || s.closing {
+	if !s.sessions.Has(sess) || s.closing || !sess.open() {
 		return
 	}
 	if sess.revoked {
@@ -713,6 +727,7 @@ type authRequest struct {
 	token           string
 	viewerGrant     string
 	viewerPassword  string
+	routePreference *protocol.ViewerRoutePreference
 	shareGeneration string
 	sharingPaused   bool
 	qualitySettings *protocol.QualitySettings
@@ -742,13 +757,14 @@ func authRequestOf(message protocol.ClientMessage) (authRequest, bool) {
 		}, true
 	case protocol.AuthenticateViewerMessage:
 		return authRequest{
-			role:           protocol.RoleViewer,
-			roomID:         m.RoomID,
-			clientID:       m.ClientID,
-			viewerGrant:    m.ViewerGrant,
-			viewerPassword: m.ViewerPassword,
-			viewerPresence: m.ViewerPresence,
-			displayName:    displayNameString(m.DisplayName),
+			role:            protocol.RoleViewer,
+			roomID:          m.RoomID,
+			clientID:        m.ClientID,
+			viewerGrant:     m.ViewerGrant,
+			viewerPassword:  m.ViewerPassword,
+			routePreference: m.RoutePreference,
+			viewerPresence:  m.ViewerPresence,
+			displayName:     displayNameString(m.DisplayName),
 		}, true
 	}
 	return authRequest{}, false
@@ -916,6 +932,7 @@ func (s *Server) completeAuthentication(sess *session, request authRequest, part
 		mediaActive = s.activeHostShareGeneration(roomID) != ""
 	}
 	routeParticipant := routeParticipant(sess, authenticated)
+	routeParticipant.routePreference = request.routePreference
 	if participant.Role == protocol.RoleHost && mediaActive {
 		policy := s.routePolicyOf(roomID)
 		routeParticipant.routePolicy = &policy
@@ -1005,13 +1022,23 @@ func (s *Server) completeAuthentication(sess *session, request authRequest, part
 			Role:                          protocol.RoleViewer,
 		})
 	}
+	if participant.Role == protocol.RoleViewer && request.routePreference != nil {
+		s.router.sendViewerRoutePreference(roomID, participant.PeerID, true)
+	}
 	if participant.ReplacedSessionID != "" {
 		if replaced := s.sessionsByID[participant.ReplacedSessionID]; replaced != nil && replaced != sess {
 			replaced.close(websocket.StatusCode(protocol.SignalCloseSessionReplaced), "Session replaced")
 		}
+		if participant.Role == protocol.RoleViewer {
+			s.refreshRemoteInputMembers(roomID)
+		}
 	}
 
 	if participant.Role == protocol.RoleHost && mediaActive {
+		if rm, _ := s.router.rooms.Get(roomID); rm != nil && rm.roomMedia && rm.controller != nil &&
+			rm.controller.Snapshot().VideoGeneration != shareGeneration {
+			s.router.setVideoPublication(roomID, shareGeneration, s.shares[roomID].pausedGeneration == shareGeneration)
+		}
 		s.router.setPaused(roomID, s.shares[roomID].pausedGeneration == shareGeneration)
 	}
 	if participant.Role == protocol.RoleViewer || mediaActive {
@@ -1060,6 +1087,14 @@ func (s *Server) settleHostShare(roomID, sessionID string, request authRequest) 
 	if shareGeneration == "" {
 		shareGeneration = currentGeneration
 	}
+	// Persistent room sessions may reconnect after a stop overtook their
+	// authentication request. The retained generation fences that publication;
+	// only a fresh generation may start another one. Legacy sessions keep their
+	// established authenticate-to-publish lifecycle.
+	if request.roomSession && currentGeneration != "" &&
+		shareGeneration == currentGeneration && current.routePolicy == nil {
+		return ""
+	}
 	if shareGeneration == "" {
 		shareGeneration = sessionID
 	}
@@ -1104,6 +1139,12 @@ func (s *Server) settleHostShare(roomID, sessionID string, request authRequest) 
 		share.pausedGeneration = shareGeneration
 	}
 	s.shares[roomID] = share
+	if currentGeneration != shareGeneration {
+		share.coPlayGrants = nil
+		s.shares[roomID] = share
+		s.broadcastAudioPresence(roomID)
+		s.broadcastCoPlayPresence(roomID)
+	}
 	return shareGeneration
 }
 
@@ -1132,6 +1173,18 @@ func (s *Server) connectRouteParticipant(participant authenticatedRouteParticipa
 			assigned = false
 		}
 	}()
+	if participant.role == protocol.RoleHost && participant.routePolicy != nil {
+		if rm, _ := s.router.rooms.Get(participant.roomID); rm != nil && rm.roomMedia && rm.controller != nil {
+			s.router.releaseResources(rm.controller.SetRoutePolicy(*participant.routePolicy, s.now()))
+			for peerID, settings := range rm.endpointSettings.All() {
+				if settings.preference != "" && !rm.controller.AllowsViewerRoutePreference(settings.preference) {
+					settings.preference = protocol.ViewerRouteAuto
+					rm.endpointSettings.Set(peerID, settings)
+					s.router.sendViewerRoutePreference(participant.roomID, peerID, true)
+				}
+			}
+		}
+	}
 	return s.router.connectParticipant(participant), true
 }
 
@@ -1185,6 +1238,19 @@ func routeParticipant(sess *session, authenticated *authenticatedSession) authen
 
 func (s *Server) handleAuthenticatedMessage(sess *session, authenticated *authenticatedSession, message protocol.ClientMessage) {
 	switch m := message.(type) {
+	case protocol.SetRelayVolunteerMessage:
+		s.setRelayVolunteer(sess, authenticated, m)
+	case protocol.SubscribeRoomVoiceMessage:
+		sess.roomVoiceBitrate = m.Bitrate
+		s.subscribeRoomVoice(sess, authenticated, m.Deafened)
+	case protocol.RoomVoiceCommandMessage:
+		s.handleRoomVoiceCommand(sess, authenticated, m.Command)
+	case protocol.RoomVoiceSignalMessage:
+		s.handleRoomVoiceSignal(sess, authenticated, m)
+	case protocol.RoomVoiceTransportMessage:
+		s.handleRoomVoiceTransport(sess, authenticated, m)
+	case protocol.SubscribeRemoteInputMessage:
+		s.subscribeRemoteInput(sess, authenticated, m)
 	case protocol.SubscribeRoomInteractionsMessage:
 		// Explicit opt-in protects older v23 readers from unknown events.
 		sess.roomInteractions = true
@@ -1239,6 +1305,12 @@ func (s *Server) handleAuthenticatedMessage(sess *session, authenticated *authen
 				QualitySettings: m.QualitySettings,
 			})
 		}
+	case protocol.SetViewerRoutePreferenceMessage:
+		if authenticated.role != protocol.RoleViewer {
+			s.sendError(sess, "FORBIDDEN", "Only a viewer may select an incoming route")
+			return
+		}
+		s.router.setViewerRoutePreference(routeParticipant(sess, authenticated), m.Preference)
 	case protocol.RelayCapacityMessage:
 		if authenticated.role != protocol.RoleViewer {
 			s.sendError(sess, "FORBIDDEN", "Only a viewer may advertise relay capacity")
@@ -1288,6 +1360,20 @@ func (s *Server) handleAuthenticatedMessage(sess *session, authenticated *authen
 		name := string(m.DisplayName)
 		authenticated.displayName = &name
 		s.sendViewerPresence(authenticated.roomID)
+	case protocol.SubscribeAudioPresenceMessage:
+		if authenticated.role == protocol.RoleViewer {
+			sess.audioPresence = true
+			s.sendAudioPresence(sess, authenticated.roomID)
+		}
+	case protocol.SetAudioPresenceMessage:
+		s.setAudioPresence(sess, authenticated, m)
+	case protocol.SubscribeCoPlayPresenceMessage:
+		if authenticated.role == protocol.RoleViewer {
+			sess.coPlayPresence = true
+			s.sendCoPlayPresence(sess, authenticated.roomID)
+		}
+	case protocol.SetCoPlayPresenceMessage:
+		s.setCoPlayPresence(sess, authenticated, m)
 	case protocol.SetSharingPausedMessage:
 		if authenticated.role != protocol.RoleHost {
 			s.sendError(sess, "FORBIDDEN", "只有当前房主可以暂停分享")
@@ -1339,9 +1425,6 @@ func (s *Server) handleAuthenticatedMessage(sess *session, authenticated *authen
 			return
 		}
 		s.stopSharing(authenticated.roomID)
-		// Room membership and its interaction stream outlive the media
-		// publication. The next start-sharing message claims a fresh generation.
-		authenticated.shareGeneration = ""
 		s.sendViewerPresence(authenticated.roomID)
 	case protocol.AbandonRoomMessage:
 		if authenticated.role != protocol.RoleHost {
@@ -1381,6 +1464,8 @@ func (s *Server) startSharing(sess *session, authenticated *authenticatedSession
 	share := s.shares[authenticated.roomID]
 	share.generation = ""
 	share.pausedGeneration = ""
+	share.audioAvailable = nil
+	share.coPlayGrants = nil
 	s.shares[authenticated.roomID] = share
 	request := authRequest{
 		role:            protocol.RoleHost,
@@ -1418,6 +1503,7 @@ func (s *Server) startSharing(sess *session, authenticated *authenticatedSession
 		QualitySettings: qualitySettings,
 		Paused:          share.pausedGeneration == shareGeneration,
 	})
+	s.router.setVideoPublication(authenticated.roomID, shareGeneration, share.pausedGeneration == shareGeneration)
 	// Acknowledge publication authority before any media effects use it.
 	s.router.setPaused(authenticated.roomID, share.pausedGeneration == shareGeneration)
 	s.router.completeAuthentication(routeParticipant, routeState)
@@ -1587,7 +1673,9 @@ func (s *Server) handleSfuPublisherQualityEvidence(sess *session, source *authen
 }
 
 func (s *Server) consumeSenderQualityBudget(sessionID string, nowMs int64) bool {
-	maximumReports := min(s.endpointMediaCopyCapacity+1, 3) * 2
+	// Volunteers may send to the whole room. Preserve one serial preparation
+	// and the existing double allowance without mirroring route ownership here.
+	maximumReports := (protocol.MaxViewersPerRoomLimit + 1) * 2
 	current := s.senderQualityRateBySession[sessionID]
 	if current == nil || nowMs-current.startedAtMs >= protocol.ViewerQualityEvidenceIntervalMs {
 		s.senderQualityRateBySession[sessionID] = &senderQualityRateWindow{startedAtMs: nowMs, count: 1}
@@ -1691,13 +1779,16 @@ func (s *Server) routePeerAssistedSignal(sess *session, source *authenticatedSes
 
 func (s *Server) routePeerAssistedRestart(sess *session, source *authenticatedSession, message protocol.ClientRestartRequestMessage) {
 	targetPeerID := message.TargetPeerID
-	if targetPeerID == "" || !s.router.isActivePeerParentOf(source.roomID, targetPeerID, source.peerID) {
-		s.sendError(sess, "FORBIDDEN", "Restart target is not the assigned media parent")
-		return
-	}
 	parent, hasParent := s.connectedPeer(source.roomID, targetPeerID)
 	if !hasParent {
 		s.sendError(sess, "PEER_NOT_FOUND", "Media parent is not connected")
+		return
+	}
+	if !s.router.peerRestartAuthorized(peerSignalInput{
+		roomID: source.roomID, sourcePeerID: source.peerID, sourceSessionID: sess.sessionID,
+		targetPeerID: targetPeerID, targetSessionID: parent.SessionID, connectionID: message.ConnectionID,
+	}) {
+		s.sendError(sess, "FORBIDDEN", "Restart target is not the assigned media parent")
 		return
 	}
 	s.sendToSession(parent.SessionID, protocol.ServerRestartRequestMessage{

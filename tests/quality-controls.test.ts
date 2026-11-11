@@ -8,15 +8,15 @@ import { describe, expect, it, vi } from "vitest";
 import { VideoRateControls } from "../src/client/components/living/QualityPresets";
 import { QUALITY_PROFILES, VIDEO_CAPTURE_LIMITS } from "../src/client/media/quality";
 
-// Exercise the private draft owner without adding a DOM runtime to unit tests.
+// Exercise the shared draft owner without adding a DOM runtime to unit tests.
 // Real pointer/focus ordering is also checked in the existing Browser preview.
-const source = ts.createSourceFile("QualityPresets.tsx", readFileSync(
-  new URL("../src/client/components/living/QualityPresets.tsx", import.meta.url), "utf8",
+const source = ts.createSourceFile("NumberControl.tsx", readFileSync(
+  new URL("../src/client/components/living/NumberControl.tsx", import.meta.url), "utf8",
 ), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const owner = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "QualityNumberControl");
+const owner = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "NumberControl");
 if (!owner) throw new Error("Missing numeric quality draft owner");
-const executable = ts.transpileModule(`${owner.getText(source)}\nQualityNumberControl;`, {
-  fileName: "QualityPresets.tsx",
+const executable = ts.transpileModule(`${owner.getText(source)}\nNumberControl;`, {
+  fileName: "NumberControl.tsx",
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
 }).outputText;
 
@@ -29,7 +29,7 @@ function editor() {
   const setInvalid = vi.fn();
   const render = runInNewContext(executable, {
     exports: {}, require: () => jsxRuntime, useRef: () => ({ current: input }), Number,
-    useState: () => [false, setInvalid], useId: () => "validation", useCopy: () => ({ t: vi.fn() }),
+    useState: () => [false, setInvalid], useId: () => "validation", useCopy: () => ({ t: vi.fn() }), Glyph: () => null,
     useEffect: (effect: () => void) => effect(),
   });
   let choose!: (next: number) => void;
@@ -43,7 +43,7 @@ function editor() {
     },
   });
   const blur = (relatedTarget: unknown = null) => result.props.onBlur({ currentTarget: container, relatedTarget });
-  const press = (value: string) => key({ key: value, currentTarget: { blur: () => blur() },
+  const press = (value: string) => key({ key: value, nativeEvent: { isComposing: false }, currentTarget: { blur: () => blur() },
     preventDefault() {}, stopPropagation() {} });
   return { input, inside, onChange, choose, blur, press, setInvalid };
 }
@@ -95,7 +95,7 @@ describe("Numeric quality editing group", () => {
       expect(fields[index]).toContain(`value="${value}"`);
       expect(fields[index]).not.toContain('type="range"');
       expect(fields[index]).toContain('class="lr-quality-custom"');
-      if (nearest === null) expect(fields[index]).not.toContain('<button');
+      if (nearest === null) expect(fields[index]).not.toContain('class="lr-btn is-dense"');
       else expect(fields[index]).toMatch(new RegExp(`<button[^>]*aria-label="[^"]*${nearest} ${unit}`));
     }
     expect(onChange).not.toHaveBeenCalled();

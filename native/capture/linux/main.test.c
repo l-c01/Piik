@@ -4,26 +4,44 @@
 #undef main
 #include <gst/video/video.h>
 
-typedef struct { GstElement parent; guint bitrate; } FixtureEncoder;
+typedef struct {
+  GstElement parent;
+  guint bitrate;
+  gint gop_size;
+  guint bframes;
+  gint rc_mode;
+} FixtureEncoder;
 typedef struct { GstElementClass parent; } FixtureEncoderClass;
 G_DEFINE_TYPE(FixtureEncoder, fixture_encoder, GST_TYPE_ELEMENT)
 
 static void fixture_set_property(GObject *object, guint id,
                                  const GValue *value, GParamSpec *property) {
-  (void)id;
   (void)property;
-  ((FixtureEncoder *)object)->bitrate = g_value_get_uint(value);
+  FixtureEncoder *encoder = (FixtureEncoder *)object;
+  switch (id) {
+    case 1: encoder->bitrate = g_value_get_uint(value); break;
+    case 2: encoder->gop_size = g_value_get_int(value); break;
+    case 3: encoder->bframes = g_value_get_uint(value); break;
+    case 4: encoder->rc_mode = g_value_get_enum(value); break;
+  }
 }
 
 static void fixture_get_property(GObject *object, guint id,
                                  GValue *value, GParamSpec *property) {
-  (void)id;
   (void)property;
-  g_value_set_uint(value, ((FixtureEncoder *)object)->bitrate);
+  FixtureEncoder *encoder = (FixtureEncoder *)object;
+  switch (id) {
+    case 1: g_value_set_uint(value, encoder->bitrate); break;
+    case 2: g_value_set_int(value, encoder->gop_size); break;
+    case 3: g_value_set_uint(value, encoder->bframes); break;
+    case 4: g_value_set_enum(value, encoder->rc_mode); break;
+  }
 }
 
 static void fixture_encoder_init(FixtureEncoder *encoder) {
   encoder->bitrate = 3000000;
+  encoder->gop_size = 75;
+  encoder->bframes = 2;
 }
 
 static void fixture_encoder_class_init(FixtureEncoderClass *klass) {
@@ -33,6 +51,16 @@ static void fixture_encoder_class_init(FixtureEncoderClass *klass) {
   g_object_class_install_property(object_class, 1,
       g_param_spec_uint("bitrate", "Bitrate", "Bitrate in bps", 1000, 50000000,
                         3000000, G_PARAM_READWRITE | GST_PARAM_MUTABLE_PLAYING));
+  g_object_class_install_property(object_class, 2,
+      g_param_spec_int("gop-size", "GOP size", "Number of frames between intra frames",
+                      -1, G_MAXINT, 75, G_PARAM_READWRITE));
+  g_object_class_install_property(object_class, 3,
+      g_param_spec_uint("bframes", "B frames", "Number of B frames", 0, 4, 2,
+                       G_PARAM_READWRITE));
+  static const GEnumValue modes[] = {{0, "Default", "default"}, {1, "CBR", "cbr"}, {0, NULL, NULL}};
+  g_object_class_install_property(object_class, 4,
+      g_param_spec_enum("rc-mode", "RC mode", "Rate control mode",
+          g_enum_register_static("PiikFixtureRateControl", modes), 0, G_PARAM_READWRITE));
 }
 
 static void check_encoder_admission_and_control(void) {
@@ -53,12 +81,28 @@ static void check_encoder_admission_and_control(void) {
   run.outputs[0] = (VideoOutput){.run = &run, .encoder = encoder,
       .profile = {.bit_rate = 3000000, .frame_rate = 30}};
   g_assert_true(configure_encoder(&run.outputs[0]));
+  gint gop_size = 0, rc_mode = 0;
+  guint bframes = 0;
+  g_object_get(encoder, "gop-size", &gop_size, "bframes", &bframes, "rc-mode", &rc_mode, NULL);
+  g_assert_cmpint(gop_size, ==, 60);
+  g_assert_cmpuint(bframes, ==, 0);
+  g_assert_cmpint(rc_mode, ==, 1);
   g_assert_true(apply_control(&run, "B 0 3000000"));
   g_assert_true(apply_control(&run, "B 0 1000000"));
   guint applied = 0;
   g_object_get(encoder, "bitrate", &applied, NULL);
   g_assert_cmpuint(applied, ==, 1000000);
   g_assert_null(run.failure);
+  // The same rejected codec setting retires an optional slot independently,
+  // but cannot admit a run whose required original encoder failed.
+  run.original_output = 1;
+  run.outputs[0].profile.bit_rate = 50000001;
+  run.outputs[0].enabled = TRUE;
+  g_assert_true(prepare_encoder(&run.outputs[0]));
+  g_assert_true(run.outputs[0].failed);
+  g_assert_false(run.outputs[0].enabled);
+  run.original_output = 0;
+  g_assert_false(prepare_encoder(&run.outputs[0]));
   g_mutex_clear(&run.lock);
   gst_object_unref(encoder);
 }
@@ -107,6 +151,31 @@ static void check_bus_error_retains_primary_cause(void) {
   gst_object_unref(run.outputs[0].encoder);
   gst_object_unref(run.pipeline);
   g_free(run.failure);
+  g_main_loop_unref(run.loop);
+  g_mutex_clear(&run.lock);
+}
+
+static void check_startup_error_retains_primary_cause(void) {
+  char *missing = NULL;
+  int file = g_file_open_tmp("piik-missing-source-XXXXXX", &missing, NULL);
+  g_assert_cmpint(file, >=, 0);
+  close(file);
+  g_assert_cmpint(unlink(missing), ==, 0);
+  CaptureRun run = {.loop = g_main_loop_new(NULL, FALSE),
+      .pipeline = gst_parse_launch("filesrc name=source ! fakesink", NULL)};
+  g_assert_nonnull(run.pipeline);
+  g_mutex_init(&run.lock);
+  GstElement *source = gst_bin_get_by_name(GST_BIN(run.pipeline), "source");
+  g_assert_nonnull(source);
+  g_object_set(source, "location", missing, NULL);
+  gst_object_unref(source);
+  g_assert_cmpint(run_pipeline(&run, NULL), ==, 2);
+  char *expected = gst_error_get_message(GST_RESOURCE_ERROR, GST_RESOURCE_ERROR_NOT_FOUND);
+  g_assert_cmpstr(run.failure, ==, expected);
+  g_free(expected);
+  g_free(missing);
+  g_free(run.failure);
+  gst_object_unref(run.pipeline);
   g_main_loop_unref(run.loop);
   g_mutex_clear(&run.lock);
 }
@@ -226,8 +295,8 @@ static void check_encoder_timestamp_segment(GstClockTime offset) {
   g_assert_no_error(error);
   GstElement *source = gst_bin_get_by_name(GST_BIN(pipeline), "source");
   GstElement *sink = gst_bin_get_by_name(GST_BIN(pipeline), "output");
-  CaptureRun run = {.active = TRUE, .last_input_timestamp = GST_CLOCK_TIME_NONE,
-                    .profile = {.frame_rate = 30}};
+  CaptureRun run = {.last_input_timestamp = GST_CLOCK_TIME_NONE,
+                    .profile = {.width = 1280, .height = 720, .frame_rate = 30}};
   g_mutex_init(&run.lock);
   VideoOutput output = {.run = &run, .enabled = TRUE,
       .activation_timestamp = GST_CLOCK_TIME_NONE, .key_timestamp = GST_CLOCK_TIME_NONE,
@@ -269,7 +338,7 @@ static void check_encoder_timestamp_segment(GstClockTime offset) {
   char *bytes = NULL;
   gsize size = 0;
   g_assert_true(g_file_get_contents(frame_path, &bytes, &size, NULL));
-  g_assert_cmpuint(size, ==, 64 + sizeof(h264));
+  g_assert_cmpuint(size, >, 96 + sizeof(h264));
   g_assert_cmpint(bytes[5], ==, 5);
   g_assert_cmpuint(read_be((guint8 *)bytes + 8, 8), ==, 3 * GST_SECOND / 100);
   g_assert_cmpint(bytes[37], ==, 2);
@@ -278,6 +347,8 @@ static void check_encoder_timestamp_segment(GstClockTime offset) {
   g_assert_cmpuint(read_be((guint8 *)bytes + 56, 2), ==, 640);
   g_assert_cmpuint(read_be((guint8 *)bytes + 58, 2), ==, 480);
   g_assert_cmpmem(bytes + 64, sizeof(h264), h264, sizeof(h264));
+  g_assert_cmpint(bytes[64 + sizeof(h264) + 5], ==, 3);
+  g_assert_nonnull(strstr(bytes + 96 + sizeof(h264), "\"width\":640,\"height\":480"));
   g_assert_cmpuint(output.activation_timestamp, ==, 3 * GST_SECOND);
   g_assert_nonnull(request);
   GstClockTime pts, running_time;
@@ -305,6 +376,56 @@ static GstState branch_state(VideoOutput *output) {
   g_assert_cmpint(gst_element_get_state(output->branch, &state, NULL, GST_SECOND),
                  !=, GST_STATE_CHANGE_FAILURE);
   return state;
+}
+
+static void check_desktop_source_pixel_aspect(void) {
+  const VideoProfile profile = {.width = 1920, .height = 1080};
+  GString *description = g_string_new("appsrc name=source format=time ! ");
+  g_string_append_printf(description, "%s ! ", desktop_source_caps);
+  append_video_scale(description, &profile);
+  g_string_append(description, "appsink name=output sync=false async=false");
+  GError *error = NULL;
+  GstElement *pipeline = gst_parse_launch(description->str, &error);
+  g_string_free(description, TRUE);
+  g_assert_no_error(error);
+  GstElement *source = gst_bin_get_by_name(GST_BIN(pipeline), "source");
+  GstElement *sink = gst_bin_get_by_name(GST_BIN(pipeline), "output");
+  GstPad *pad = gst_element_get_static_pad(source, "src");
+  GstCaps *peer = gst_pad_peer_query_caps(pad, NULL);
+  // Reproduce PipeWire choosing from a downstream scaler's broad PAR range.
+  GstCaps *offer = gst_caps_from_string(
+      "video/x-raw,format=BGRA,width=3840,height=2160,framerate=30/1,"
+      "pixel-aspect-ratio=(fraction)[1/2147483647,2147483647/1]");
+  GstCaps *caps = gst_caps_fixate(gst_caps_intersect_full(
+      offer, peer, GST_CAPS_INTERSECT_FIRST));
+  GstVideoInfo input;
+  g_assert_true(gst_video_info_from_caps(&input, caps));
+  g_assert_cmpint(input.par_n, ==, 1);
+  g_assert_cmpint(input.par_d, ==, 1);
+  gst_app_src_set_caps(GST_APP_SRC(source), caps);
+  g_assert_cmpint(gst_element_set_state(pipeline, GST_STATE_PLAYING), !=,
+                 GST_STATE_CHANGE_FAILURE);
+  GstBuffer *buffer = gst_buffer_new_allocate(NULL, input.size, NULL);
+  GST_BUFFER_PTS(buffer) = 0;
+  GST_BUFFER_DURATION(buffer) = GST_SECOND / 30;
+  g_assert_cmpint(gst_app_src_push_buffer(GST_APP_SRC(source), buffer), ==, GST_FLOW_OK);
+  GstSample *sample = gst_app_sink_try_pull_sample(GST_APP_SINK(sink), GST_SECOND);
+  g_assert_nonnull(sample);
+  GstVideoInfo output;
+  g_assert_true(gst_video_info_from_caps(&output, gst_sample_get_caps(sample)));
+  g_assert_cmpint(output.width, ==, 1920);
+  g_assert_cmpint(output.height, ==, 1080);
+  g_assert_cmpint(output.par_n, ==, 1);
+  g_assert_cmpint(output.par_d, ==, 1);
+  gst_sample_unref(sample);
+  gst_element_set_state(pipeline, GST_STATE_NULL);
+  gst_caps_unref(caps);
+  gst_caps_unref(offer);
+  gst_caps_unref(peer);
+  gst_object_unref(pad);
+  gst_object_unref(source);
+  gst_object_unref(sink);
+  gst_object_unref(pipeline);
 }
 
 static void check_source_geometry(guint max_width, guint max_height) {
@@ -470,7 +591,7 @@ static gboolean verify_sibling_survives(gpointer data) {
   return G_SOURCE_REMOVE;
 }
 
-static void check_output_failure_isolation(gboolean post_error) {
+static void check_output_failure_isolation(gboolean post_error, const char *error_detail) {
   FailureFixture fixture = {.run = {.output_count = 2}, .frames_at_failure = -1};
   CaptureRun *run = &fixture.run;
   g_mutex_init(&run->lock);
@@ -484,7 +605,7 @@ static void check_output_failure_isolation(gboolean post_error) {
       "frames. ! valve name=gate1 drop=true ! ( queue max-size-buffers=1 "
       "max-size-bytes=0 max-size-time=0 leaky=downstream ! "
       "identity name=encoder1 ! fakesink name=good signal-handoffs=true sync=false async=false )",
-      post_error ? 3 : -1);
+      post_error && error_detail == NULL ? 3 : -1);
   GError *error = NULL;
   run->pipeline = gst_parse_launch(description, &error);
   g_free(description);
@@ -525,6 +646,7 @@ static void check_output_failure_isolation(gboolean post_error) {
   g_assert_cmpint(gst_element_set_state(run->pipeline, GST_STATE_PLAYING), !=, GST_STATE_CHANGE_FAILURE);
   g_assert_true(set_output_active(&run->outputs[0], TRUE));
   g_assert_true(set_output_active(&run->outputs[1], TRUE));
+  if (error_detail != NULL) fail_output(&run->outputs[0], error_detail);
   g_timeout_add(10, verify_sibling_survives, &fixture);
   g_main_loop_run(run->loop);
   g_assert_cmpstr(run->failure, ==, "shared source fixture failure");
@@ -543,7 +665,10 @@ static void check_output_failure_isolation(gboolean post_error) {
   g_assert_cmpint(bytes[5], ==, 6);
   g_assert_cmpint(bytes[7], ==, 0);
   g_assert_cmpuint(size, ==, 32 + read_be((guint8 *)bytes + 28, 4));
-  if (post_error) g_assert_nonnull(strstr(bytes + 32, "Failed after iterations as requested"));
+  g_assert_true(g_utf8_validate(bytes + 32, size - 32, NULL));
+  if (error_detail != NULL) {
+    g_assert_cmpuint(size, <=, 32 + 512 + 2); // A partial final byte becomes U+FFFD.
+  } else if (post_error) g_assert_nonnull(strstr(bytes + 32, "Failed after iterations as requested"));
   g_free(bytes);
   unlink(frame_path);
   g_free(frame_path);
@@ -593,13 +718,20 @@ int main(int argc, char **argv) {
   check_pipewire_target_identity();
   check_encoder_admission_and_control();
   check_bus_error_retains_primary_cause();
+  check_startup_error_retains_primary_cause();
   check_slot_profiles();
+  check_desktop_source_pixel_aspect();
   check_source_geometry(1920, 1080);
   check_source_geometry(2, 2);
   check_encoder_timestamp_segment(1000ULL * 60 * 60 * GST_SECOND);
   check_encoder_timestamp_segment(0);
   check_slot_retirement();
-  check_output_failure_isolation(TRUE);
-  check_output_failure_isolation(FALSE);
+  check_output_failure_isolation(TRUE, NULL);
+  check_output_failure_isolation(FALSE, NULL);
+  char *prefix = g_strnfill(511, 'x');
+  char *localized_error = g_strconcat(prefix, "\xe4\xb8\xad\xe6\x96\x87", NULL);
+  check_output_failure_isolation(TRUE, localized_error);
+  g_free(localized_error);
+  g_free(prefix);
   return 0;
 }

@@ -20,6 +20,142 @@ afterEach(() => {
 });
 
 describe("opt-in Browser diagnostics", () => {
+  it("records native video frame counters while retaining track facts when statistics are unavailable", async () => {
+    browser();
+    const debug = await import("../src/client/lib/debug");
+    const { debugTrack } = await import("../src/client/lib/debug-webrtc");
+    const nativeStats = Object.create({
+      get deliveredFrames() { return 40; },
+      get discardedFrames() { return 2; },
+      get totalFrames() { return 42; },
+    });
+    for (const [id, stats] of [["source", nativeStats], ["unsupported", undefined], ["unavailable", null]] as const) {
+      const track = { id, kind: "video", readyState: "live", enabled: true, muted: false, contentHint: "motion",
+        getSettings: () => ({ width: 1920, height: 1080, frameRate: 30 }), getConstraints: () => ({}) };
+      if (stats !== undefined) Object.defineProperty(track, "stats", { get: () => stats });
+      debugTrack(track as unknown as MediaStreamTrack, { senderTrackId: "generated-track" });
+    }
+    const exported = await debug.exportBrowserDebug();
+    const tracks = JSON.parse(exported).events.map((event: { details: object }) => event.details);
+    expect(tracks).toEqual([
+      expect.objectContaining({ trackId: "source", senderTrackId: "generated-track",
+        videoFrameStats: { deliveredFrames: 40, discardedFrames: 2, totalFrames: 42 } }),
+      expect.objectContaining({ trackId: "unsupported", senderTrackId: "generated-track", enabled: true,
+        settings: { width: 1920, height: 1080, frameRate: 30 } }),
+      expect.objectContaining({ trackId: "unavailable", senderTrackId: "generated-track", enabled: true,
+        settings: { width: 1920, height: 1080, frameRate: 30 } }),
+    ]);
+    expect(tracks[1]).not.toHaveProperty("videoFrameStats");
+    expect(tracks[2]).not.toHaveProperty("videoFrameStats");
+  });
+
+  it("exports validated Native capture failure codes through the existing event recorder", async () => {
+    browser();
+    const debug = await import("../src/client/lib/debug");
+    const { nativeEventSchema } = await import("../src/client/native/wire");
+    const ended = { version: 10, type: "share-ended", shareId: "share_123456", failed: true,
+      failure: { stage: "windows-runtime", hresult: "0x887a0005", exitCode: 2 } };
+    debug.debugEvent("native", "event", nativeEventSchema.parse(ended));
+    const report = JSON.parse(await debug.exportBrowserDebug());
+    expect(report.events).toContainEqual(expect.objectContaining({ scope: "native", event: "event", details: ended }));
+    for (const failure of [{ ...ended.failure, detail: "private" }, { ...ended.failure, stage: "private/path" },
+      { ...ended.failure, hresult: "private" }, { ...ended.failure, exitCode: 2.5 }]) {
+      expect(nativeEventSchema.safeParse({ ...ended, failure }).success).toBe(false);
+    }
+    expect(nativeEventSchema.safeParse({ ...ended, failed: false }).success).toBe(false);
+    expect(nativeEventSchema.safeParse({ ...ended, failed: false, failure: undefined }).success).toBe(true);
+  });
+
+  it("distinguishes Host input failure from a local stalled queue without exporting input authority or text", async () => {
+    browser();
+    const debug = await import("../src/client/lib/debug");
+    const { RemoteInputSession } = await import("../src/client/remote-control/input-session");
+    class Channel extends EventTarget {
+      readyState = "open";
+      bufferedAmount = 0;
+      sent: Record<string, unknown>[] = [];
+      send(data: string) { this.sent.push(JSON.parse(data)); }
+      close() { this.readyState = "closed"; }
+      receive(data: object) { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(data) })); }
+    }
+    const channel = new Channel();
+    const session = new RemoteInputSession(channel as unknown as RTCDataChannel, () => {});
+    const grant = "b".repeat(64);
+    const activate = () => {
+      channel.receive({ platform: "windows", mode: "room", state: "ready" });
+      session.request();
+      const intent = channel.sent.at(-1)!.intent;
+      channel.receive({ platform: "windows", mode: "room", state: "active", grant, intent });
+      return intent;
+    };
+    const first = activate();
+    channel.receive({ platform: "windows", mode: "room", state: "failed", intent: first });
+    expect(session.state?.state).toBe("failed");
+    const second = activate();
+    channel.bufferedAmount = 8193;
+    session.input({ type: "text", text: "private input content" });
+    expect(session.state?.state).toBe("failed");
+    expect(channel.readyState).toBe("closed");
+    const exported = await debug.exportBrowserDebug();
+    const report = JSON.parse(exported);
+    expect(report.events).toEqual([
+      expect.objectContaining({ scope: "remote-input", event: "host-failed", details: { previousState: "active", mode: "room" } }),
+      expect.objectContaining({ scope: "remote-input", event: "send-failed", details: expect.objectContaining({ state: "active", readyState: "open", bufferedAmount: 8193 }) }),
+    ]);
+    for (const value of [grant, first, second, "private input content"]) expect(exported).not.toContain(value);
+    session.dispose();
+  });
+
+  it("collects current preview receive and playback evidence only at export, until owner retirement", async () => {
+    browser();
+    const debug = await import("../src/client/lib/debug");
+    const rtc = await import("../src/client/lib/debug-webrtc");
+    let decoded = 0;
+    const connection = Object.assign(new EventTarget(), {
+      connectionState: "connected", getSenders: () => [], getReceivers: () => [],
+      getStats: vi.fn(async () => new Map([["video", {
+        id: "video", type: "inbound-rtp", bytesReceived: 1234, framesDecoded: decoded,
+      }]])),
+    });
+    const releaseConnection = rtc.observeDebugConnection(connection as unknown as RTCPeerConnection,
+      { role: "native-preview", generation: 3 });
+    const releasePlayback = rtc.observeDebugPlayback({
+      videoWidth: 854, videoHeight: 480, readyState: 4, paused: false, ended: false,
+      getVideoPlaybackQuality: () => ({ totalVideoFrames: 7, droppedVideoFrames: 1 }),
+    } as unknown as HTMLVideoElement, { role: "host-preview", generation: 3 });
+    expect(connection.getStats).not.toHaveBeenCalled();
+    decoded = 8;
+    const report = JSON.parse(await debug.exportBrowserDebug());
+    expect(report.partial).toBe(false);
+    expect(report.events).toContainEqual(expect.objectContaining({ event: "stats", details: expect.objectContaining({
+      role: "native-preview", generation: 3,
+      stats: [expect.objectContaining({ framesDecoded: 8, bytesReceived: 1234 })],
+    }) }));
+    expect(report.events).toContainEqual(expect.objectContaining({ event: "snapshot", details: expect.objectContaining({
+      role: "host-preview", generation: 3, width: 854, height: 480, totalVideoFrames: 7, droppedVideoFrames: 1,
+    }) }));
+    connection.connectionState = "closed";
+    releaseConnection(); // Browser close() need not dispatch a state-change event.
+    releasePlayback();
+    const retired = JSON.parse(await debug.exportBrowserDebug());
+    expect(retired.events.filter((event: { event: string }) => event.event === "stats" || event.event === "snapshot")).toHaveLength(2);
+    expect(connection.getStats).toHaveBeenCalledOnce();
+  });
+
+  it("bounds a stalled export snapshot without changing its media owner", async () => {
+    browser();
+    vi.useFakeTimers();
+    const debug = await import("../src/client/lib/debug");
+    const release = debug.registerDebugCollector("preview", () => new Promise(() => {}));
+    const exporting = debug.exportBrowserDebug();
+    await vi.advanceTimersByTimeAsync(1_000);
+    const report = JSON.parse(await exporting);
+    expect(report.partial).toBe(true);
+    expect(report.collectorErrors).toContainEqual(expect.objectContaining({ collector: "preview" }));
+    release();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("keeps explicit diagnostics through room and App entry without copying source credentials", async () => {
     const page = browser("?debug=1&token=source-secret");
     const { withBrowserDebug } = await import("../src/client/lib/debug");

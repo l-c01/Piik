@@ -3,6 +3,7 @@ package signal
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/TNTcraftHIM/Piik/internal/diagnostics"
@@ -11,6 +12,7 @@ import (
 	"github.com/TNTcraftHIM/Piik/internal/server/route"
 	"github.com/TNTcraftHIM/Piik/internal/server/sfu"
 	"github.com/pion/webrtc/v4"
+	"github.com/pion/webrtc/v4/pkg/rtcerr"
 )
 
 func (r *router) sfuSignalAuthorized(participant authenticatedRouteParticipant, message protocol.SfuSignalMessage) (sfu.SubscriptionFence, bool) {
@@ -24,11 +26,26 @@ func (r *router) sfuSignalAuthorized(participant authenticatedRouteParticipant, 
 		return fence, false
 	}
 	snapshot := rm.controller.Snapshot()
+	if rm.roomMedia {
+		if snapshot.VideoGeneration == "" {
+			return fence, false
+		}
+		fence.ShareGeneration = rm.mediaGeneration
+		// Opting into voice during an existing share preserves its admitted
+		// resource fence, even though subsequent publications are room-scoped.
+		if publication := snapshot.HostPublication; publication != nil &&
+			publication.Generation == message.PublicationGeneration && publication.Resource != nil {
+			fence.ResourceFence = resourceFence(publication.Resource)
+		}
+	}
 	latestRevision := snapshot.Revision
 	if snapshot.Operation != nil && snapshot.Operation.Current != nil {
 		latestRevision = max(latestRevision, snapshot.Operation.Current.Revision)
 	}
 	if int64(message.Revision) > latestRevision {
+		return fence, false
+	}
+	if r.sfuVideoRetiring(fence.ResourceFence) {
 		return fence, false
 	}
 	if participant.role == protocol.RoleHost {
@@ -44,10 +61,32 @@ func (r *router) sfuSignalAuthorized(participant authenticatedRouteParticipant, 
 			r.sfu.admission.HasPublication(fence.ResourceFence)
 	}
 	fence.ViewerPeerID = participant.peerID
+	if rm.roomMedia {
+		operation := snapshot.Operation
+		edge, hasEdge := snapshot.UpstreamByViewer.Get(participant.peerID)
+		if hasEdge && edge.Kind == route.UpstreamSfu && edge.PhysicalActive &&
+			edge.ChildSessionID == participant.sessionID && edge.PublicationGeneration == message.PublicationGeneration {
+			active := edge.VideoReady && edge.VideoConnectionID == message.ConnectionID
+			attaching := operation != nil && operation.Current != nil &&
+				operation.Reason == route.DemandPublicationAttach &&
+				operation.Current.Tuple.Kind == route.UpstreamSfu &&
+				operation.ChildPeerID == participant.peerID && operation.ChildSessionID == participant.sessionID &&
+				operation.AttachConnectionID == edge.ConnectionID &&
+				operation.Current.Revision == int64(message.Revision) &&
+				operation.Current.ConnectionID == message.ConnectionID
+			if active || attaching {
+				if edge.Resource == nil {
+					return fence, false
+				}
+				fence = subscriptionFence(edge.Resource)
+				return fence, r.sfu.admission.HasSubscription(fence)
+			}
+		}
+	}
 	if !r.sfu.admission.HasSubscription(fence) {
 		return fence, false
 	}
-	if edge, ok := snapshot.UpstreamByViewer.Get(participant.peerID); ok && edge.PhysicalActive && edge.Kind == route.UpstreamSfu &&
+	if edge, ok := snapshot.UpstreamByViewer.Get(participant.peerID); !rm.roomMedia && ok && edge.PhysicalActive && edge.Kind == route.UpstreamSfu &&
 		edge.PublicationGeneration == message.PublicationGeneration && edge.ConnectionID == message.ConnectionID && edge.ChildSessionID == participant.sessionID {
 		return fence, true
 	}
@@ -63,12 +102,25 @@ func (r *router) handleSfuSignal(participant authenticatedRouteParticipant, mess
 		return
 	}
 	media := r.sfu.media
-	// Each session's input loop serializes SDP/ICE. Preparation itself is bounded
+	// Each session's input loop serializes SDP/ICE. SDP negotiation is bounded
 	// by the route operation and runs outside the authority mutex.
 	var description webrtc.SessionDescription
 	var err error
 	newPublication := false
+	// Register the physical owner before releasing authority. Retirement must
+	// see this handle even when the SDP effect has not started yet.
+	if message.Kind == "description" && participant.role == protocol.RoleHost &&
+		message.Description.Type == "offer" && !media.HasPublication(fence.ResourceFence, message.ConnectionID) {
+		if message.Media == nil {
+			return
+		}
+		err = media.PreparePublication(fence.ResourceFence, message.ConnectionID, sfuPublicationMedia(message.Media))
+		newPublication = err == nil
+	}
 	r.io(func() {
+		if err != nil {
+			return
+		}
 		switch message.Kind {
 		case "media":
 			if participant.role == protocol.RoleHost {
@@ -80,17 +132,7 @@ func (r *router) handleSfuSignal(participant authenticatedRouteParticipant, mess
 				if incoming.Type != webrtc.SDPTypeOffer {
 					return
 				}
-				if !media.HasPublication(fence.ResourceFence, message.ConnectionID) {
-					if message.Media == nil {
-						return
-					}
-					metadata := sfuPublicationMedia(message.Media)
-					err = media.PreparePublication(fence.ResourceFence, message.ConnectionID, metadata)
-					newPublication = err == nil
-				}
-				if err == nil {
-					description, err = media.AcceptPublisherOffer(fence.ResourceFence, message.ConnectionID, incoming)
-				}
+				description, err = media.AcceptPublisherOffer(fence.ResourceFence, message.ConnectionID, incoming)
 			} else if incoming.Type == webrtc.SDPTypeAnswer {
 				err = media.ApplySubscriberAnswer(fence, message.ConnectionID, incoming)
 			}
@@ -113,7 +155,7 @@ func (r *router) handleSfuSignal(participant authenticatedRouteParticipant, mess
 	})
 	if _, allowed := r.sfuSignalAuthorized(participant, message); !allowed {
 		if newPublication {
-			go media.ClosePublication(fence.ResourceFence)
+			r.retireSfuVideoPublication(fence.ResourceFence, message.ConnectionID)
 		}
 		return
 	}
@@ -121,6 +163,10 @@ func (r *router) handleSfuSignal(participant authenticatedRouteParticipant, mess
 		r.debug(participant.roomID, "sfu-signal-failed",
 			"participant", r.debugPeer(participant.roomID, participant.peerID),
 			"role", participant.role, "kind", message.Kind, diagnostics.Error(err))
+		var candidateError *rtcerr.OperationError
+		if message.Kind == "candidate" && errors.As(err, &candidateError) {
+			return
+		}
 		r.failSfuConnection(participant, message)
 		return
 	}
@@ -200,7 +246,10 @@ func sfuConnectionPhase(snapshot route.RouteSnapshot, role protocol.Role, peerID
 	operation := snapshot.Operation
 	if operation != nil && operation.Current != nil && operation.Current.Tuple.Kind == route.UpstreamSfu &&
 		(role == protocol.RoleViewer && operation.ChildPeerID == peerID && operation.Current.ConnectionID == connectionID ||
-			role == protocol.RoleHost && connectionID == generation && (snapshot.HostPublication == nil || snapshot.HostPublication.Generation != generation)) {
+			role == protocol.RoleHost && (connectionID == generation && (snapshot.HostPublication == nil || snapshot.HostPublication.Generation != generation) ||
+				snapshot.RoomMedia && operation.Reason == route.DemandPublicationAttach &&
+					snapshot.HostPublication != nil && snapshot.HostPublication.Generation == generation &&
+					snapshot.HostPublication.ConnectionID == connectionID)) {
 		return "prepare", operation.Current.Revision
 	}
 	return "active", snapshot.Revision
@@ -215,7 +264,8 @@ func (s *Server) HandleSfuMediaEvent(event sfu.MediaEvent) {
 
 func (r *router) handleSfuMediaEvent(event sfu.MediaEvent) {
 	rm, _ := r.rooms.Get(event.Fence.RoomID)
-	if r.closing || rm == nil || rm.controller == nil || r.hooks.shareGeneration(event.Fence.RoomID) != event.Fence.ShareGeneration {
+	if r.closing || rm == nil || rm.controller == nil ||
+		(!rm.roomMedia && r.hooks.shareGeneration(event.Fence.RoomID) != event.Fence.ShareGeneration) {
 		return
 	}
 	peerID, role := event.ViewerPeerID, protocol.RoleViewer
@@ -224,6 +274,16 @@ func (r *router) handleSfuMediaEvent(event sfu.MediaEvent) {
 	}
 	peer, connected := r.connectedPeer(event.Fence.RoomID, peerID)
 	snapshot := rm.controller.Snapshot()
+	if rm.roomMedia {
+		publication := snapshot.HostPublication
+		expectedGeneration := rm.mediaGeneration
+		if publication != nil && publication.Generation == event.Fence.PublicationGeneration && publication.Resource != nil {
+			expectedGeneration = publication.Resource.ShareGeneration
+		}
+		if snapshot.VideoGeneration == "" || expectedGeneration != event.Fence.ShareGeneration {
+			return
+		}
+	}
 	participant := authenticatedRouteParticipant{roomID: event.Fence.RoomID, role: role, peerID: peerID, sessionID: peer.SessionID}
 	phase, revision := sfuConnectionPhase(snapshot, role, peerID, event.Fence.PublicationGeneration, event.ConnectionID)
 	message := protocol.SfuSignalMessage{Type: "sfu-signal", Kind: "candidate", Revision: protocol.Int(revision), PublicationGeneration: event.Fence.PublicationGeneration, ConnectionID: event.ConnectionID}
@@ -248,6 +308,8 @@ func (r *router) handleSfuMediaEvent(event sfu.MediaEvent) {
 	if event.State != webrtc.PeerConnectionStateUnknown {
 		r.debug(participant.roomID, "sfu-transport-state",
 			"participant", r.debugPeer(participant.roomID, participant.peerID),
+			"connectionId", diagnostics.ID(event.ConnectionID),
+			"publicationGeneration", diagnostics.ID(event.Fence.PublicationGeneration),
 			"role", role, "phase", phase, "revision", revision, "state", event.State.String())
 		if event.State == webrtc.PeerConnectionStateFailed {
 			r.failSfuConnection(participant, message)

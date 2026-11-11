@@ -18,23 +18,17 @@
 These are architecture references only. No implementation or copyleft source is
 copied.
 
-A read-only inventory of locally installed streaming clients adds one practical
-constraint. GameViewer separates its UI, supervised media service, codec
-capability detector, streamer, health process, and updater. Discord keeps its
-Chromium UI separate from a native voice/media module and updater. Oopz ships
-Flutter, a second WebView, FFmpeg, Agora RTC, and Tencent LiteAV together; that
-stack is substantially larger and duplicates media ownership. Piik follows
-the first two products' process separation but not their UI runtimes, and avoids
-Oopz's parallel RTC stacks: one Go process, one Pion media core, and one thin
-system capture sidecar per platform remain sufficient. No binary code or private
-application data was copied or inspected.
+Piik separates the Browser UI from native capture and media ownership. One Go
+process, one Pion media core, and one thin system capture sidecar per platform
+remain sufficient; additional UI runtimes or parallel RTC stacks need an actual
+consumer and a distinct responsibility.
 
 ## Current Control Boundary
 
 The App binds IPv4 loopback on a bounded range (`39721`-`39730`). `/health`
 returns the protocol version, service identity, selected port, and an
-`instanceToken`. `/control` admits one WebSocket session whose subprotocol
-contains that same value. The first frame must be `hello`; subsequent requests
+`instanceToken`. `/control` admits up to two WebSocket sessions whose subprotocols
+contain that same value. The first frame must be `hello`; subsequent requests
 are limited to capability discovery, source preview, and one generation-fenced
 share's media controls.
 
@@ -43,9 +37,10 @@ unrelated listener. It is visible through health and stdout and is not an
 authentication secret. Host and Origin checks plus Chromium's Local Network
 Access permission form the Browser boundary.
 
-The current protocol advertises only the native capabilities and
-generation-fenced media commands that have consumers. It carries no room
-credentials or route policy; those stay in the Browser/server protocol.
+The current protocol advertises native capabilities and generation-fenced media
+commands that have consumers. The Browser also delivers authenticated remote-input
+peer identities and their scoped secrets to the native input owner. Room access
+credentials and route policy stay in the Browser/server protocol.
 
 ## App Composition
 
@@ -113,13 +108,12 @@ compare actual capture, audio, H.264/VP8 sender implementation, 1080p cadence,
 relay, background behavior, and resource use on every target platform. The
 result selects one UI runtime; it does not create parallel products.
 
-## Current Evidence
+## Historical Package Evidence
 
-The runs below are pre-port evidence: they exercised the package that bundled a
-Node runtime and an extracted application tree. Their capture, discovery, media,
-and network results still apply; every package composition, startup, and
-shutdown claim must be re-verified on the single-binary App before that build
-is accepted.
+The runs below exercised the earlier package that bundled Node and an extracted
+application tree. They retain their measured revision's results. The current
+single-binary composition is described above; [verification status](../verification-status.md)
+owns current acceptance and platform coverage.
 
 On Windows with Chrome for Testing 151.0.7922.138:
 
@@ -220,6 +214,87 @@ for recoverable edge disconnects. Piik's four-start acquisition limit is not a
 four-reconnect limit after readiness. Restarting the Quick Tunnel process would
 allocate a new public address rather than repair the old invitation.
 
+### Alternative Invitation Providers
+
+Reviewed 2026-10-16 against provider documentation and upstream discussions.
+No matched evidence establishes a universally more reachable replacement for
+Quick Tunnel, especially across mainland networks. These are candidates, not
+accepted Piik integrations. Viewers must only open the invitation in a Browser;
+requiring their own account, extra software or proxy/network configuration is
+outside this path. Operator-managed tunnels belong with self-hosted Sites.
+
+| Candidate | Relevant capability | Cost to Piik's account-free invitation |
+| --- | --- | --- |
+| [localhost.run](https://localhost.run/docs/forever-free/) | Account-free HTTPS/SSH; the bounded probe below passes Piik HTTP and signaling, including an in-process Go client. | Free domains rotate and are speed-limited. Anonymous reconnection changed the URL; the cold page load was slow. |
+| [Pinggy](https://pinggy.io/) | Account-free temporary tunnels and several global regions. | Free tunnels expire after 60 minutes and show a [browser screening page](https://pinggy.io/docs/http_tunnels/screening/). Paid service changes that boundary. |
+| [ngrok](https://ngrok.com/docs/pricing-limits/free-plan-limits) | Account-bound domains; free endpoints have no session timeout. | Account/token setup, usage quotas and a browser interstitial prevent a transparent free replacement. |
+| [cpolar](https://www.cpolar.com/docs) | HTTP(S), WebSocket and selectable mainland/Hong Kong regions. | Requires account/token setup; free addresses may change within 24 hours. Region choice is not proof of access from every ISP. |
+| [frp](https://gofrp.org/en/docs/overview/) | Open-source HTTP(S) forwarding with operator-selected hosting. | Someone must run the public endpoint, domain/TLS and admission. It is not a hosted, account-free service by itself. |
+
+The pinned cloudflared has two separate proxy gaps: [Quick Tunnel allocation](https://github.com/cloudflare/cloudflared/blob/2026.8.3/cmd/cloudflared/tunnel/quick_tunnel.go)
+constructs an HTTP transport without `ProxyFromEnvironment`, and [edge dialing](https://github.com/cloudflare/cloudflared/blob/2026.8.3/edgediscovery/dial.go)
+uses a direct TCP dialer. Browser proxy settings or `HTTP_PROXY`/`HTTPS_PROXY`
+alone therefore do not route these connections. [Community #1076](https://github.com/cloudflare/cloudflared/issues/1076)
+reports the same distinction; the still-open [proxy PR #1514](https://github.com/cloudflare/cloudflared/pull/1514)
+does not establish a working Quick Tunnel fix. For users with an existing proxy,
+process/transparent routing must actually cover cloudflared; avoid routing Piik's
+unrelated media traffic through it. DNS overrides and another retry cannot repair
+an unreachable edge. Cloudflare's [China Network](https://developers.cloudflare.com/china-network/)
+is a separate Enterprise subscription, not a Quick Tunnel region switch.
+
+An alternative must preserve HTTPS, the advertised origin and signaling WebSocket.
+Do not substitute its executable for cloudflared: the current process boundary
+expects Cloudflare's readiness and origin events. A provider switch changes the
+invitation address; it cannot silently repair an active room's old link.
+
+The existing Site path already separates public web hosting from App capture.
+Use a reachable Site when Quick Tunnel is unavailable, adding its SFU only when
+media fallback is needed. This reuses current room authority and App authorization
+instead of adding a public tunnel service to operate. If an account-free fallback
+is reconsidered, localhost.run has the bounded evidence below; account-bound cpolar/frp
+setup is an operator choice, not a new task for Viewers. None is accepted as a
+built-in provider; the [owner hold](../todo.md#held-by-owner) excludes integration
+from the current phase.
+Ordinary STUN redundancy and its independent failure controls remain
+owned by [NAT research](./nat-traversal.md); changing the invitation provider
+does not repair blocked STUN or UDP.
+
+#### localhost.run Probe
+
+On 2026-10-16, an isolated Windows probe established anonymous `nokey` tunnels
+in about 2.5 seconds with OpenSSH and 3 seconds with the existing
+`golang.org/x/crypto/ssh` dependency. The Go probe forwarded only a new in-memory
+Piik core: its public page, invitation origin, Host/Viewer authentication,
+chat delivery and Viewer WebSocket reconnection passed. A fresh Browser reached
+the HTTPS page without an interstitial; a separate fixture passed Browser WSS
+echo and WebSocket ping/pong. All temporary tunnels and listeners were closed.
+No production provider or room/media model changed.
+
+The service can therefore work without a separate executable or user account.
+System SSH is another option, but [Windows treats it as an optional feature](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh-overview).
+The Go probe verified the server key against its isolated OpenSSH known-hosts
+file. The service emitted the registration event without acknowledging an SSH
+`exec` request; requesting no acknowledgement, as OpenSSH does, avoided waiting
+for an absent reply. A TCP bridge to the existing core preserved its HTTP and
+WebSocket ownership. Probe sources and results stay in ignored
+`build/invitation-provider-probe/`.
+
+The remaining tradeoff is service behavior. Reconnecting `nokey` allocated a
+different origin; the retired URL no longer served the fixture. A fresh,
+unregistered Ed25519 key was refused, so this check did not establish account-free
+address retention. The [provider FAQ](https://localhost.run/docs/faq/) documents
+free-name rotation after a few hours and SSH keepalives/restarts, not seamless
+anonymous URL recovery. TCP port 22 being reachable here does not establish
+mainland ISP coverage or an advantage over Cloudflare's transports.
+
+One cold Piik load reached DOMContentLoaded at 18.4 seconds and load at 20.3
+seconds; its 592 kB main script took 17.1 seconds. This is an observed run, not a
+regional benchmark or proof that the documented free-tier speed limit was the
+only cause. The tunnel carries the page and signaling, not Piik's P2P video.
+Together, address turnover and page-load cost favor evaluating it as an initial
+invitation fallback rather than replacing Cloudflare by default or switching an
+active room's address silently.
+
 ## Major-Upgrade Delivery Assessment
 
 Reviewed 2026-10-06 against released update checkers and simulated v2.0.0
@@ -243,31 +318,176 @@ Its [feature-upgrade guidance](https://sparkle-project.org/documentation/publish
 also requires capable readers or a separate feed; metadata alone cannot teach
 older readers a new rule.
 
-[CC Switch's About panel](https://github.com/farion1231/cc-switch/blob/243cd9a93b67f56efac173f32505b4085fb40cae/src/components/settings/AboutSection.tsx)
-separates its update action from opening the target version's release notes.
-The installed edition downloads, installs and restarts. Reading release notes
-is optional. This supports Piik's action hierarchy, not adoption of CC Switch's
-installer or update infrastructure; no implementation code was copied.
+Piik's primary action opens the download for the target version; release notes
+are optional context. This action hierarchy does not require another installer
+or update infrastructure.
 
 The evidence supports direct manual downloads with an optional release-note
 link and inline major-upgrade guidance. The accepted behavior belongs to
 [versioning](../standards/versioning.md#major-upgrade-guidance). Historical
 clients still follow their released behavior; a notice cannot substitute for
-actual App/Site compatibility checks. The scope of a future 2.0 break remains
-undecided.
+actual App/Site compatibility checks.
 
-## Remaining Gates
+## Android Capture Bridge Assessment
 
-- Run the exact clean-revision package on macOS; Linux amd64 is proved.
-- Prove a physical second-device LAN Viewer on desktop, Android, and iOS.
-- Prove first-run Browser local-network permission outside CDP automation.
-- Record no-STUN mDNS behavior on ordinary and AP-isolated LANs.
-- Exercise the native Host on a configured Site and representative Browsers;
-  the local SFU bridge is proved in isolation, while full Site recovery,
-  representative audio, and non-Windows capture remain undefined.
-- Exercise one-link Browser media on a physical second device; the current gate
-  proves the complete public control path and independent Pion media, not
-  decoded Browser frames.
+The [Android App](../../mobile/README.md) builds an APK for arm64 and
+x86-64 from the repository's single Go dependency graph. The system browser
+presents the shared Web UI at its loopback origin or an explicitly approved
+site. `AppRuntimeService` owns the one Go runtime and pending OS requests;
+the Activity owns visible permission dialogs. A user-started `specialUse`
+foreground service keeps local rooms and the native companion available while
+the system browser is in front, with ordinary open/stop notification actions.
+The shared launcher's add-site action displays the exact origin for explicit
+approval before opening it. Its management popup preserves the opener, so the
+existing approval notification and close return to the original live Host.
+The App management page owns approval, revocation and the starred startup site.
+Local mode starts the Go room and LAN HTTPS invitation only when
+selected; Hosted mode uses that site's room service. Room signaling stays with
+the same Web UI. Public-link mode reuses the desktop supervised cloudflared
+process and the same room server. Its Android PIE executable is installed in
+the APK native-library directory; temporary configuration uses the Android
+cache directory rather than a process-wide temporary-path override. Runtime
+shutdown joins startup work, ends the room server, then joins the sidecar.
+A room-server or sidecar failure retires that local room and returns its launcher
+to retry. The resident capability service and approved external Site sessions
+continue independently; failure of the launcher or capability service ends the runtime.
+
+A `mediaProjection` foreground service owns the approved Projection, VirtualDisplay,
+MediaCodec and AudioRecord. A narrow
+[gomobile AAR](https://pkg.go.dev/golang.org/x/mobile/cmd/gomobile) bridge supplies
+frames and controls through `nativehost.CaptureProvider`; desktop capture keeps
+its supervised process adapter. Both use the same Host, packetization and route
+owners. Android admits one native control session because one Projection owns
+the shared display; desktop admission remains two.
+
+Capture prefers hardware AVC and otherwise uses an available Surface-capable
+MediaCodec VP8 encoder. Device capabilities bound the existing quality controls.
+The APK uses the ordinary responsive UI for phones and tablets; TV availability
+depends on an installed browser, Projection and encoder support.
+
+[MediaProjection](https://developer.android.com/media/grow/media-projection)
+requires consent for each capture session; Android 14 permits one VirtualDisplay
+per consent token. System `onStop` retires the capture resources. Source audio
+uses [playback capture](https://developer.android.com/media/platform/av-capture)
+from Android 10, subject to `RECORD_AUDIO` permission, the same user profile and the
+source application's capture policy.
+
+Native commentary uses AudioRecord VOICE_COMMUNICATION with the same per-share stream/ready
+handshake and existing Go audio mixer. Its input and replacement stay independent
+of playback capture; the Projection service holds microphone eligibility until
+the last commentary reader joins. Mono PCM is adapted to the existing PCM48
+stereo contract. Device preferences use AudioManager input identities and verify
+the actual recording route; the empty choice follows Android's default. This is
+separate from room voice's Browser microphone and does not add a mixer or route.
+Android's [audio-input sharing policy](https://developer.android.com/media/platform/sharing-audio-input)
+limits concurrent microphone input across separate apps. System echo processing
+does not make the two microphone paths share one capture or eliminate that limit.
+
+The earlier prototype API 35 emulator run delivered a live 480-by-800 VP8 picture
+to an independent Windows Browser Viewer. Sharing continued after switching to another
+App. A separate allowed-capture AudioTrack source reached that Viewer as Opus
+with measurable tone energy. The lab Browser used explicit local candidates
+because mDNS does not cross the emulator's isolated network. Physical-device
+acceptance and distribution remain in [TODO](../todo.md#next).
+
+The system browser owns camera, room voice, page permissions and fullscreen.
+Native playback audio requests recording permission separately; pure-video
+Projection does not. The Activity and service retain native capture ownership
+across rotation; runtime detachment precedes asynchronous shutdown so an old
+close cannot retire a newly opened runtime.
+
+Emulator checks cover Local/public startup, screen and browser-camera
+replacement, concurrent room voice, portrait-to-landscape resizing,
+cancellation/retry, background return and new-Viewer admission. The packaged
+public-link helper established its tunnel without extra DNS configuration.
+[Verification status](../verification-status.md#device-evidence-boundary) owns
+the current rate-control and physical-device acceptance boundaries.
+
+### Android Encoder Budget
+
+A 2026-10-26 standalone API 35 emulator probe isolated the software
+`OMX.google.vp8.encoder` from Piik's room and transport. A changing 1080p30
+Surface produced about 2.65 Mbps at either a 1 Mbps or 100 kbps CBR request.
+Extending the keyframe interval reduced keyframes, but not that output rate.
+The [AOSP software VPX implementation](https://android.googlesource.com/platform/frameworks/av/+/ffede69924118c5454484164fd590b3474cc716a/media/libstagefright/codecs/on2/enc/SoftVPXEncoder.cpp)
+disables frame dropping and CBR resizing; reaching its compression limit can
+therefore exceed the budget even when bitrate updates succeed.
+
+The same probe reused the unmodified
+[WebRTC FrameDropper](https://webrtc.googlesource.com/src/+/6f37672d358475cd17544121a12494da454d85fb/modules/video_coding/utility/frame_dropper.cc)
+from the existing native SDK pin, with the
+[VideoStreamEncoder call sequence](https://webrtc.googlesource.com/src/+/6f37672d358475cd17544121a12494da454d85fb/video/video_stream_encoder.cc).
+The 960x540 lower output at 100 kbps averaged 99.1 kbps over the final 20 seconds;
+1080p at 1 Mbps reached about 1.03 Mbps over the final three seconds. Restoring
+3 Mbps restored full frame submission. At 1080p and 100 kbps, output remained
+about 175 kbps: the stock component bounds frame suppression rather than
+promising an arbitrary hard byte ceiling. These are synthetic platform/component
+comparisons, not a full-App capture or network result. Android reuses that same
+component at each encoder's Surface input, with one capture clock and existing
+demand-driven lower outputs.
+
+A full-App API 35 emulator trial of candidate `e933633f` on the same date
+exercised Projection, the shared Go media route and Browser decoding together.
+Android reported concurrent 1920x1080 and 960x540 software encoders. A changing
+source delivered about 4.8–5.6 Mbps at a 5 Mbps live profile; lowering that
+profile to 100 kbps retained the same Viewer connection and produced about
+140–244 kbps in sampled two-second windows, at 1–2 fps. Restoring 5 Mbps
+restored about 5.0–5.6 Mbps. These RTP payload observations retain the stock
+FrameDropper saturation boundary; they are not a strict byte-ceiling guarantee
+or an independent network-shaping measurement.
+
+With a stationary captured source, a fresh Browser subscription decoded the
+960x540 rendition and new keyframes. Viewer departure retired the lower
+encoder while the original preview continued decoding. Pause/resume, stopping
+and consenting to a fresh capture also passed: each final stop removed the
+Projection, capture service and active codec resources, while the independent
+launcher runtime remained available. These are bounded emulator observations;
+physical-device codec capacity and audio remain separate acceptance targets.
+
+### Android Browser Handoff
+
+The Android App uses the system browser with the same Go room, authorization and media code.
+[Chrome Intents](https://developer.chrome.com/docs/android/intents) allow an
+explicit gesture to wake App, then return to the current browser tab. Waking is
+not authorization: the exact site still needs approval and an authorized-health
+recheck. The browser's existing approval popup retains its real opener.
+[Verified App Links](https://developer.android.com/training/app-links/verify-applinks)
+require domain association, so they cannot be the universal entry for arbitrary
+self-hosted sites.
+
+Each new recording uses a user-visible return to App for system consent;
+[background activity restrictions](https://developer.android.com/guide/components/activities/secure-bal)
+prevent the Go callback from simply opening that UI behind the browser.
+Outside recording, the runtime service keeps Local/public rooms alive rather
+than relying on a background Activity's static runtime. Android can suspend or
+kill [cached processes](https://developer.android.com/guide/components/activities/process-lifecycle).
+The external browser owns camera, voice and local-network permission. The
+optional native activation description adds a foreground action without changing native
+commands or the published control version. A normal App open also processes a
+current pending request, independently of whether its site has the shortcut.
+
+### iOS External-Browser Assessment
+
+An explicit native session can use iOS 26's `BGContinuedProcessingTask` before
+opening the local Web UI in Safari. [Apple DTS](https://developer.apple.com/forums/thread/840384)
+describes user-controlled sessions without a fixed duration ceiling; admission,
+progress, cancellation and retirement remain part of that session's lifecycle.
+[Synctrain](https://github.com/pixelspark/sushitrain/blob/main/Sushitrain/BackgroundManager.swift)
+provides an existing Go/gomobile implementation to reference.
+
+The next implementation gate is one background-task owner bound to Piik's Go
+runtime, with explicit Start/Stop and shutdown on expiration. Exercise local
+HTTP/WebSocket, idle room, voice, native capture and return to Safari on a device.
+Hosted HTTPS access to insecure loopback remains a separate
+[WebKit boundary](https://bugs.webkit.org/show_bug.cgi?id=171934).
+`SFSafariViewController` is a system-managed in-App browser alternative; it is
+distinct from the requested standalone-browser workflow.
+
+## Current Follow-up
+
+[TODO](../todo.md) owns remaining work; [verification status](../verification-status.md)
+owns current device and network coverage. The historical runs above do not form
+a second acceptance ledger.
 
 ## Sources
 
@@ -289,8 +509,6 @@ undecided.
 - [LocalSend protocol](https://github.com/localsend/protocol/blob/main/README.md)
 - [Sunshine](https://docs.lizardbyte.dev/projects/sunshine/latest/)
 - [Syncthing GUI configuration](https://docs.syncthing.net/users/config.html)
-- [GameViewer product](https://uuyc.163.com/)
-- [Discord desktop architecture](https://discord.com/blog/how-discord-maintains-performance-while-adding-features)
 - [WebView2 Evergreen runtime](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/evergreen-vs-fixed-version)
 - [WebView2 screen capture](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2screencapturestartingeventargs)
 - [WebKitGTK multimedia](https://docs.webkit.org/Ports/WebKitGTK%20and%20WPE%20WebKit/Multimedia.html)

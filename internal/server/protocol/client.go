@@ -31,15 +31,16 @@ type AuthenticateHostMessage struct {
 
 // AuthenticateViewerMessage is the viewer member of authenticateMessageSchema.
 type AuthenticateViewerMessage struct {
-	Type           string       `json:"type"`
-	Protocol       string       `json:"protocol"`
-	RoomID         string       `json:"roomId"`
-	Role           Role         `json:"role"`
-	ClientID       string       `json:"clientId"`
-	ViewerGrant    string       `json:"viewerGrant,omitempty"`
-	ViewerPassword string       `json:"viewerPassword,omitempty"`
-	DisplayName    *DisplayName `json:"displayName,omitempty"`
-	ViewerPresence bool         `json:"viewerPresence,omitempty"`
+	Type            string                 `json:"type"`
+	Protocol        string                 `json:"protocol"`
+	RoomID          string                 `json:"roomId"`
+	Role            Role                   `json:"role"`
+	ClientID        string                 `json:"clientId"`
+	ViewerGrant     string                 `json:"viewerGrant,omitempty"`
+	ViewerPassword  string                 `json:"viewerPassword,omitempty"`
+	DisplayName     *DisplayName           `json:"displayName,omitempty"`
+	ViewerPresence  bool                   `json:"viewerPresence,omitempty"`
+	RoutePreference *ViewerRoutePreference `json:"routePreference,omitempty"`
 }
 
 // SignalingChallengeMessage is { type: "signaling-challenge", sequence }.
@@ -217,6 +218,42 @@ func DecodeClientMessage(data []byte) (ClientMessage, error) {
 		return nil, err
 	}
 	switch messageType {
+	case "set-relay-volunteer":
+		return decodeSetRelayVolunteer(data)
+	case "subscribe-room-voice":
+		var v SubscribeRoomVoiceMessage
+		f, err := decodeObject(data, &v)
+		if err != nil {
+			return nil, err
+		}
+		if err = f.require("type"); err != nil {
+			return nil, err
+		}
+		if err = f.optional("deafened", "bitrate"); err != nil {
+			return nil, err
+		}
+		if f.has("bitrate") && !v.Bitrate {
+			return nil, errors.New("invalid voice subscription")
+		}
+		return v, nil
+	case "room-voice-command":
+		return decodeRoomVoiceCommand(data)
+	case "room-voice-signal":
+		return decodeRoomVoiceSignal(data)
+	case "room-voice-transport":
+		return decodeRoomVoiceTransport(data)
+	case "set-viewer-route-preference":
+		return decodeSetViewerRoutePreference(data)
+	case "subscribe-audio-presence":
+		return decodeEmptyClientMessage(data, SubscribeAudioPresenceMessage{Type: messageType})
+	case "subscribe-co-play-presence":
+		return decodeEmptyClientMessage(data, SubscribeCoPlayPresenceMessage{Type: messageType})
+	case "set-co-play-presence":
+		return decodeSetCoPlayPresence(data)
+	case "set-audio-presence":
+		return decodeSetAudioPresence(data)
+	case "subscribe-remote-input":
+		return decodeSubscribeRemoteInput(data)
 	case "subscribe-room-interactions":
 		return decodeEmptyClientMessage(data, SubscribeRoomInteractionsMessage{Type: messageType})
 	case "send-room-interaction":
@@ -344,7 +381,7 @@ func decodeAuthenticate(data []byte) (ClientMessage, error) {
 			return nil, err
 		}
 		if err := present.optional(
-			"viewerGrant", "viewerPassword", "displayName", "viewerPresence"); err != nil {
+			"viewerGrant", "viewerPassword", "displayName", "viewerPresence", "routePreference"); err != nil {
 			return nil, err
 		}
 		if message.Protocol != SignalingProtocol {

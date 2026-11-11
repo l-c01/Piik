@@ -23,6 +23,11 @@ The browser picker names a capture method, not a browser-tab-only source. Its
 short explanation includes screens, application windows and tabs; available
 choices remain owned by the browser and operating system.
 
+Public architecture labels use `x64` and `ARM64`. Keep package and ABI identifiers
+such as `amd64`, `x86_64` and `arm64-v8a` unchanged in filenames and technical
+instructions. Present package format (APK/ZIP) and system requirements separately
+from architecture; a universal APK contains multiple supported architectures.
+
 Write each language for its own audience. Chinese headings and welcomes may
 sound like friends inviting each other: “叫朋友来一起看。” or “沙发给你留着呢。”
 Do not translate English sentence structure or possessive screen metaphors
@@ -36,8 +41,10 @@ Keep metadata and ordinary prose as the continuous sentence.
 Keep the public brand line consistent in the homepage, film ending and README
 opening, beside a plain screen-sharing description. Scene titles should name
 the action or benefit; do not turn every section into another slogan. Games, drawings, photos and
-movie nights show the range of screen sharing without implying voice chat,
-shared input or synchronized playback controls. Each locale must read naturally
+movie nights show the range of screen sharing. Scenes may demonstrate room
+voice and attended remote control when they show the required participation and
+permission; sharing alone does not enable either. Do not imply synchronized
+playback controls. Each locale must read naturally
 as a complete sequence, without depending on a pun from the other language.
 
 Set the register by the reader's task:

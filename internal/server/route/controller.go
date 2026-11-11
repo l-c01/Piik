@@ -20,10 +20,10 @@ const (
 	persistentDegradedWindows       = int64(protocol.PersistentNativeEdgeDegradedWindows)
 )
 
-// candidateOpportunity records the attempts consumed at one candidate rank.
+// candidateOpportunity records charged attempts at one candidate rank.
 type candidateOpportunity struct {
 	rank            int
-	startedAttempts int
+	chargedAttempts int
 	exhausted       bool
 }
 
@@ -36,10 +36,13 @@ type participant struct {
 	departureConfirmed             bool
 	joinOrder                      int64
 	effectiveDownstreamCapacity    int
+	reportedDownstreamCapacity     int
+	relayVolunteer                 bool
 	availabilityExhausted          bool
 	consumedCandidateOpportunities ordered.Map[string, candidateOpportunity]
 	bootstrapFailureReported       bool
 	sfuFirstAtNextRoute            bool
+	routePreference                protocol.ViewerRoutePreference
 }
 
 // sessionIs never matches a disconnected participant, including an empty id.
@@ -83,6 +86,8 @@ type attempt struct {
 
 // operation is the single in-flight route operation.
 type operation struct {
+	videoGeneration       string
+	attachConnectionID    string
 	childPeerID           string
 	childSessionID        string
 	demandPeerID          string
@@ -265,6 +270,9 @@ func New(options Options) *Controller {
 	if options.SfuOnly && !options.SfuEnabled {
 		panic(errors.New("SFU-only routing requires SFU availability"))
 	}
+	if options.Revisions == nil {
+		options.Revisions = &RevisionSequence{}
+	}
 	c := &Controller{
 		hostPeerID:                      options.HostPeerID,
 		debugRoomID:                     options.DebugRoomID,
@@ -275,6 +283,7 @@ func New(options Options) *Controller {
 		sfuOnly:                         options.SfuOnly,
 		qualityConvergenceEnabled:       options.QualityConvergenceEnabled && !options.SfuOnly,
 		natPredictionEnabled:            options.NatPredictionEnabled && !options.SfuOnly,
+		revisions:                       options.Revisions,
 		routeTimings:                    make(map[string]*routeTimingRecord),
 		qualityObservations:             make(map[string]*routeQualityObservation),
 		senderQualityObservations:       make(map[string]*senderQualityObservation),
@@ -329,6 +338,9 @@ func (c *Controller) Snapshot() RouteSnapshot {
 		publication = &copied
 	}
 	return RouteSnapshot{
+		RoomMedia:        c.roomMedia,
+		VideoGeneration:  c.videoGeneration,
+		VideoPaused:      c.videoPaused,
 		Revision:         c.revision,
 		Paused:           c.paused,
 		FactVersion:      c.factVersion,
@@ -426,8 +438,9 @@ func (c *Controller) UpsertParticipant(input ParticipantInput, nowMs *int64) []*
 	if (input.PeerID == c.hostPeerID) != (input.Role == protocol.RoleHost) {
 		panic(errors.New("Route Host identity is inconsistent"))
 	}
-	capacity := c.effectiveCapacity(input.EffectiveDownstreamCapacity)
 	current, _ := c.participants.Get(input.PeerID)
+	capacity := c.effectiveCapacity(input.EffectiveDownstreamCapacity,
+		current != nil && current.sessionID == input.SessionID && current.relayVolunteer)
 	released := []*Resource{}
 	if current != nil && current.role != input.Role {
 		panic(errors.New("Route role cannot change"))
@@ -436,6 +449,7 @@ func (c *Controller) UpsertParticipant(input ParticipantInput, nowMs *int64) []*
 		changed := false
 		previousSessionID := current.sessionID
 		if previousSessionID != input.SessionID {
+			current.relayVolunteer = false
 			c.clearOpportunitiesForSessionChange(input.PeerID, input.Role)
 			c.clearQualityForParticipant(input.PeerID)
 			if c.operationUsesParticipantSession(input.PeerID) {
@@ -451,8 +465,10 @@ func (c *Controller) UpsertParticipant(input ParticipantInput, nowMs *int64) []*
 			current.departureConfirmed = false
 			changed = true
 		}
+		current.reportedDownstreamCapacity = input.EffectiveDownstreamCapacity
 		if current.effectiveDownstreamCapacity != capacity {
 			current.effectiveDownstreamCapacity = capacity
+			c.recordCapacityReduction(input.PeerID, nowMs)
 			changed = true
 		}
 		if changed {
@@ -465,6 +481,9 @@ func (c *Controller) UpsertParticipant(input ParticipantInput, nowMs *int64) []*
 		if input.Role == protocol.RoleViewer && nowMs != nil && !c.usableRoute(input.PeerID) {
 			c.recordDemand(input.PeerID, *nowMs, DemandJoin)
 		}
+		if input.Role == protocol.RoleViewer {
+			released = append(released, c.SetViewerRoutePreference(input.PeerID, input.SessionID, input.RoutePreference, nowMs)...)
+		}
 		return released
 	}
 	// New participants append to the scheduling order.
@@ -473,6 +492,8 @@ func (c *Controller) UpsertParticipant(input ParticipantInput, nowMs *int64) []*
 		role:                        input.Role,
 		sessionID:                   input.SessionID,
 		effectiveDownstreamCapacity: capacity,
+		reportedDownstreamCapacity:  input.EffectiveDownstreamCapacity,
+		routePreference:             input.RoutePreference,
 		joinOrder:                   c.nextJoinOrder,
 	})
 	c.nextJoinOrder++
@@ -484,6 +505,32 @@ func (c *Controller) UpsertParticipant(input ParticipantInput, nowMs *int64) []*
 		c.recordDemand(input.PeerID, *nowMs, DemandJoin)
 	}
 	c.touchFacts()
+	return released
+}
+
+// SetViewerRoutePreference changes eligibility, not physical edge health. The
+// ordinary serial handoff keeps current media until commit or strict-policy
+// exhaustion; selecting Auto again reopens only this Viewer's opportunities.
+func (c *Controller) SetViewerRoutePreference(peerID, sessionID string, preference protocol.ViewerRoutePreference, nowMs *int64) []*Resource {
+	current, _ := c.participants.Get(peerID)
+	if current == nil || current.role != protocol.RoleViewer || !current.sessionIs(sessionID) || current.routePreference == preference {
+		return nil
+	}
+	var released []*Resource
+	if op := c.operation; op != nil && (op.childPeerID == peerID || op.demandPeerID == peerID) {
+		released = c.abortOperation(nowMs, RejectionAborted)
+	}
+	current.routePreference = preference
+	current.consumedCandidateOpportunities.Clear()
+	current.availabilityExhausted = false
+	current.bootstrapFailureReported = false
+	c.directContinuations.Delete(peerID)
+	c.clearSfuBootstrapForDemand(peerID)
+	c.touchFacts()
+	c.debug("viewer-route-preference", "participant", c.debugPeer(peerID), "preference", preference)
+	if nowMs != nil {
+		c.recordDemand(peerID, *nowMs, c.routeDemandReason(peerID))
+	}
 	return released
 }
 
@@ -552,6 +599,8 @@ func (c *Controller) RebindHostIdentity(peerID, sessionID string, nowMs *int64) 
 	c.participants.Delete(previousPeerID)
 	host.peerID = peerID
 	host.sessionID = sessionID
+	host.relayVolunteer = false
+	host.effectiveDownstreamCapacity = c.effectiveCapacity(host.reportedDownstreamCapacity, false)
 	host.departureConfirmed = false
 	c.participants.Set(peerID, host)
 	c.hostPeerID = peerID
@@ -615,16 +664,13 @@ func (c *Controller) SetEffectiveCapacity(peerID, sessionID string, value int, n
 	if current == nil || !current.sessionIs(sessionID) {
 		return false
 	}
-	capacity := c.effectiveCapacity(value)
+	capacity := c.effectiveCapacity(value, current.relayVolunteer)
+	current.reportedDownstreamCapacity = value
 	if current.effectiveDownstreamCapacity == capacity {
 		return true
 	}
 	current.effectiveDownstreamCapacity = capacity
-	if nowMs != nil {
-		for _, childPeerID := range c.overflowPeerChildren(peerID) {
-			c.recordDemand(childPeerID, *nowMs, DemandCapacityReduction)
-		}
-	}
+	c.recordCapacityReduction(peerID, nowMs)
 	c.touchFacts()
 	c.debug("capacity-updated", "participant", c.debugPeer(peerID), "capacity", capacity)
 	return true
@@ -730,7 +776,14 @@ func (c *Controller) AdoptDirectConnection(input AdoptDirectConnectionInput, now
 		input.NewConnectionID == "" {
 		return result
 	}
-	if input.NewConnectionID == edge.ConnectionID {
+	activeConnectionID := edge.ConnectionID
+	if c.roomMedia {
+		if edge.VideoConnectionID == "" || edge.VideoGeneration != c.videoGeneration || c.videoGeneration == "" {
+			return result
+		}
+		activeConnectionID = edge.VideoConnectionID
+	}
+	if input.NewConnectionID == activeConnectionID {
 		result.Accepted = true
 		return result
 	}
@@ -741,10 +794,15 @@ func (c *Controller) AdoptDirectConnection(input AdoptDirectConnectionInput, now
 		result.Released = c.abortOperation(&nowMs, RejectionAborted)
 	}
 	c.clearQualityForParticipant(input.ChildPeerID)
-	edge.ConnectionID = input.NewConnectionID
-	edge.opportunityKey = c.candidateOpportunityBase(input.ChildPeerID, CandidatePlan{
-		Tuple: CandidateTuple{Kind: edge.Kind, ParentPeerID: edge.ParentPeerID},
-	})
+	if c.roomMedia {
+		edge.VideoConnectionID = input.NewConnectionID
+	} else {
+		edge.ConnectionID = input.NewConnectionID
+		edge.opportunityKey = c.candidateOpportunityBase(input.ChildPeerID, CandidatePlan{
+			Tuple: CandidateTuple{Kind: edge.Kind, ParentPeerID: edge.ParentPeerID},
+		})
+	}
+	edge.VideoReady = false
 	if child, ok := c.participants.Get(input.ChildPeerID); ok {
 		child.availabilityExhausted = false
 	}
@@ -790,6 +848,13 @@ func (c *Controller) RetireHostPublication(guard PublicationGuard) []*Resource {
 // SetPaused pauses (aborting the operation and clearing quality state) or
 // resumes; returns the aborted reservation's resources.
 func (c *Controller) SetPaused(paused bool, nowMs *int64) []*Resource {
+	if c.roomMedia {
+		now := int64(0)
+		if nowMs != nil {
+			now = *nowMs
+		}
+		return c.SetVideoPublication(c.videoGeneration, paused, now)
+	}
 	if c.paused == paused {
 		return []*Resource{}
 	}
@@ -814,6 +879,9 @@ func (c *Controller) SetPaused(paused bool, nowMs *int64) []*Resource {
 func (c *Controller) Dispose() []*Resource {
 	// Reservation first, then committed resources.
 	resources := &resourceSet{}
+	if c.operation != nil {
+		c.debugOperation("operation-disposed", c.operation, nil)
+	}
 	if c.operation != nil && c.operation.current != nil {
 		resources.add(reservationResources(c.operation.current.reservation)...)
 	}
@@ -834,7 +902,7 @@ func (c *Controller) Dispose() []*Resource {
 	c.sfuBootstrapIntent = nil
 	c.consumedSfuBootstrapOpportunities.Clear()
 	c.rootConvergenceRootPeerID = ""
-	// nextJoinOrder, revision, latestRevision and factVersion survive.
+	// nextJoinOrder, revision, the room's revision sequence and factVersion survive.
 	c.paused = true
 	return resources.resources()
 }
@@ -849,6 +917,7 @@ func (c *Controller) abortOperation(nowMs *int64, bucket RejectionBucket) []*Res
 		c.finishTiming(c.operation.demandPeerID, *nowMs, c.currentFinalRoute(c.operation.demandPeerID), bucket, false)
 	}
 	op := c.operation
+	c.debugOperation("operation-aborted", op, nowMs, "reason", bucket)
 	released := []*Resource{}
 	if op.current != nil {
 		released = reservationResources(op.current.reservation)
@@ -875,22 +944,26 @@ func (c *Controller) operationUsesParticipantSession(peerID string) bool {
 
 // effectiveCapacity panics "Effective capacity is invalid" for
 // a negative or unsafe value and clamps to the endpoint capacity.
-func (c *Controller) effectiveCapacity(value int) int {
+func (c *Controller) effectiveCapacity(value int, volunteer bool) int {
 	if !isSafeInteger(int64(value)) || value < 0 {
 		panic(errors.New("Effective capacity is invalid"))
 	}
-	return min(value, c.endpointMediaCopyCapacity)
+	limit := c.endpointMediaCopyCapacity
+	if volunteer {
+		limit = MaxRelayVolunteerChildren
+	}
+	return min(value, limit)
 }
 
 func (c *Controller) touchFacts() { c.factVersion++ }
 
 // allocateRevision bounds revisions by MAX_SAFE_INTEGER.
 func (c *Controller) allocateRevision() int64 {
-	if c.latestRevision >= protocol.MaxMediaRouteRevision {
+	if c.revisions.latest >= protocol.MaxMediaRouteRevision {
 		panic(errors.New("Media route revision space exhausted"))
 	}
-	c.latestRevision++
-	return c.latestRevision
+	c.revisions.latest++
+	return c.revisions.latest
 }
 
 // isSafeInteger keeps values exactly representable by the Browser's number type.

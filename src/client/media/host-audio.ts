@@ -1,143 +1,131 @@
 import type { BrowserCaptureSource } from "./quality";
 import { audioInputConstraints } from "./audio-capture";
+import { MicrophoneInput } from "./microphone-input";
+import { acquireMediaStream } from "./capture-stream";
 
-// The Host session owns capture and lifetime. This helper owns only the raw
-// audio inputs and mixer; transports borrow its single output track.
+export interface CommentaryInput { deviceId: string; volume: number; voiceProcessing: boolean }
+
+// The Host owns video. This owner mixes source sound and optional commentary
+// into one stable output, independently of playback and room voice.
 export class HostAudio {
-  private source: MediaStream;
-  private microphone: MediaStreamTrack | null = null;
   private context: AudioContext | null = null;
   private destination: MediaStreamAudioDestinationNode | null = null;
-  private inputs: MediaStreamAudioSourceNode[] = [];
-  private microphoneGain: GainNode | null = null;
-  private microphoneVolume = 1;
-  private microphoneDevice = "";
-  private voiceProcessing = true;
+  private gain: GainNode | null = null;
+  private volume = 1;
+  private sourceNode: MediaStreamAudioSourceNode | null = null;
+  private microphone: MicrophoneInput | null = null;
+  private microphoneNode: MediaStreamAudioSourceNode | null = null;
+  private microphoneRequest: AbortController | null = null;
   private closed = false;
-
-  constructor(source: MediaStream, private changed: (enabled: boolean) => void,
-    private kind: BrowserCaptureSource = "browser") {
-    this.source = source;
+  constructor(private source: MediaStream, private kind: BrowserCaptureSource = "browser",
+    private availabilityChanged: (available: boolean) => void = () => {},
+    private microphoneChanged: (enabled: boolean) => void = () => {}) {
+    this.watchSource();
   }
-
-  /** Capture facts come from the input, never the mixer destination track. */
   get sourceStream(): MediaStream { return this.source; }
   get sourceKind(): BrowserCaptureSource { return this.kind; }
-
+  get sourceAudioAvailable(): boolean { return this.source.getAudioTracks().some(track => track.readyState === "live"); }
+  get audioAvailable(): boolean { return this.sourceAudioAvailable || this.microphone !== null; }
+  get commentaryAvailable(): boolean { return this.context !== null && this.destination !== null; }
+  private output(): MediaStream {
+    return this.destination ? new MediaStream([...this.source.getVideoTracks(), ...this.destination.stream.getAudioTracks()]) : this.source;
+  }
+  // Install one audio track before publishing, even when the selected picture
+  // has no sound. Input changes never replace the transport's output track.
+  async start(): Promise<MediaStream> {
+    try {
+      const context = this.context = new AudioContext();
+      this.destination = context.createMediaStreamDestination();
+      this.destination.stream.getAudioTracks()[0]!.contentHint = "music";
+      this.gain = context.createGain();
+      this.gain.gain.value = this.volume;
+      this.gain.connect(this.destination);
+      this.connectSource();
+      await context.resume();
+    } catch {
+      // Commentary is optional. A failed graph must not retire a valid picture
+      // or source sound; this share continues with its original audio track.
+      this.closeGraph();
+    }
+    if (this.closed) throw new Error("Shared audio has stopped");
+    return this.output();
+  }
+  private closeGraph(): void {
+    this.sourceNode?.disconnect(); this.sourceNode = null;
+    this.gain?.disconnect(); this.gain = null;
+    this.destination?.stream.getTracks().forEach(track => track.stop()); this.destination = null;
+    void this.context?.close().catch(() => {}); this.context = null;
+  }
+  private connectSource(): void {
+    this.sourceNode?.disconnect(); this.sourceNode = null;
+    if (this.context && this.destination && this.sourceAudioAvailable) {
+      this.sourceNode = this.context.createMediaStreamSource(this.source);
+      this.sourceNode.connect(this.gain!);
+    }
+  }
+  async setMicrophone(enabled: boolean, settings: CommentaryInput): Promise<void> {
+    this.microphoneRequest?.abort();
+    this.microphoneRequest = null;
+    if (!enabled) { this.clearMicrophone(); return; }
+    if (!this.context || !this.destination || this.closed) throw new Error("Shared audio is unavailable");
+    const request = this.microphoneRequest = new AbortController();
+    const context = new AudioContext();
+    let stream: MediaStream | undefined, input: MicrophoneInput | undefined;
+    try {
+      const resumed = Promise.all([context.resume(), this.context.resume()]).then(() => true, () => false);
+      stream = await acquireMediaStream(() => navigator.mediaDevices.getUserMedia({ audio: { ...audioInputConstraints(settings.voiceProcessing),
+        ...(settings.deviceId ? { deviceId: { exact: settings.deviceId } } : {}) }, video: false }), request.signal);
+      if (!await resumed) throw new Error("Microphone audio could not start");
+      request.signal.throwIfAborted();
+      if (!stream.getAudioTracks().some(track => track.readyState === "live")) throw new Error("No live microphone");
+      input = new MicrophoneInput(stream, context, settings.volume, () => {
+        if (this.microphone === input) { this.microphoneRequest?.abort(); this.clearMicrophone(); }
+      });
+      const node = this.context.createMediaStreamSource(input.stream);
+      node.connect(this.gain!);
+      const previousInput = this.microphone, previousNode = this.microphoneNode;
+      this.microphone = input;
+      this.microphoneNode = node;
+      previousNode?.disconnect(); previousInput?.close();
+      this.microphoneChanged(true); this.reportAvailability();
+    } catch (error) {
+      input?.close();
+      if (!request.signal.aborted) throw error;
+    } finally {
+      if (this.microphoneRequest === request) this.microphoneRequest = null;
+      if (!input) { stream?.getTracks().forEach(track => track.stop()); void context.close().catch(() => {}); }
+    }
+  }
+  microphoneVolume(value: number): void { this.microphone?.volume(value); }
+  setVolume(volume: number): void {
+    this.volume = volume;
+    this.gain?.gain.setTargetAtTime(volume, this.context!.currentTime, .01);
+  }
+  private clearMicrophone(): void {
+    this.microphoneNode?.disconnect(); this.microphoneNode = null;
+    this.microphone?.close(); this.microphone = null;
+    this.microphoneChanged(false); this.reportAvailability();
+  }
+  private reportAvailability = () => this.availabilityChanged(this.audioAvailable);
+  private watchSource(): void {
+    this.source.getAudioTracks().forEach(track => track.addEventListener("ended", this.reportAvailability));
+  }
+  private unwatchSource(): void {
+    this.source.getAudioTracks().forEach(track => track.removeEventListener("ended", this.reportAvailability));
+  }
   attach(source: MediaStream, kind = this.kind): MediaStream {
     const previous = this.source;
-    this.source = source;
-    this.kind = kind;
-    const output = this.compose();
-    if (previous !== source) previous.getAudioTracks().forEach((track) => track.stop());
-    return output;
+    this.unwatchSource(); this.source = source; this.kind = kind; this.watchSource();
+    this.connectSource();
+    this.reportAvailability();
+    if (previous !== source) previous.getAudioTracks().forEach(track => track.stop());
+    return this.output();
   }
-
-  setMicrophoneVolume(volume: number) {
-    if (this.closed || !Number.isFinite(volume)) return;
-    this.microphoneVolume = Math.max(0, Math.min(2, volume));
-    if (this.microphoneGain && this.context) {
-      this.microphoneGain.gain.setTargetAtTime(this.microphoneVolume, this.context.currentTime, 0.01);
-    }
-  }
-
-  toggleMicrophone(deviceId = this.microphoneDevice): Promise<MediaStream | null> {
-    return this.setMicrophone(!this.microphone?.enabled, deviceId);
-  }
-
-  async setMicrophone(enabled: boolean, deviceId: string, voiceProcessing = this.voiceProcessing): Promise<MediaStream | null> {
-    if (this.closed) return null;
-    const sameInput = deviceId === this.microphoneDevice && voiceProcessing === this.voiceProcessing;
-    if (!enabled || (this.microphone && sameInput)) {
-      if (this.microphone && !sameInput) {
-        this.microphone.stop();
-        this.microphone = null;
-        this.compose();
-      }
-      this.microphoneDevice = deviceId;
-      this.voiceProcessing = voiceProcessing;
-      if (this.microphone) this.microphone.enabled = enabled;
-      this.changed(enabled);
-      return null;
-    }
-    const hadContext = !!this.context;
-    if (!this.context) {
-      this.context = new AudioContext();
-      this.destination = this.context.createMediaStreamDestination();
-      this.microphoneGain = this.context.createGain();
-      this.microphoneGain.gain.value = this.microphoneVolume;
-      this.microphoneGain.connect(this.destination);
-    }
-    const resumed = this.context.resume().then(() => true, () => false);
-    let stream: MediaStream | null = null;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: {
-        ...audioInputConstraints(voiceProcessing),
-        ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
-      } });
-      if (this.closed) return null;
-      if (!await resumed) throw new Error("Audio context unavailable");
-      if (this.closed) return null;
-      const microphone = stream.getAudioTracks()[0];
-      if (!microphone || microphone.readyState === "ended") throw new Error("No live microphone");
-      const previous = this.microphone;
-      this.microphone = microphone;
-      this.microphoneDevice = deviceId;
-      this.voiceProcessing = voiceProcessing;
-      microphone.onended = () => {
-        if (this.closed || this.microphone !== microphone) return;
-        this.microphone = null;
-        this.compose();
-        this.changed(false);
-      };
-      const output = this.compose();
-      previous?.stop();
-      stream = null;
-      this.changed(true);
-      // Existing senders already borrow this destination. A device change is
-      // local input work, not another media/route replacement.
-      return hadContext ? null : output;
-    } catch (error) {
-      if (!hadContext && !this.microphone) this.closeMixer();
-      throw error;
-    } finally {
-      stream?.getTracks().forEach((track) => track.stop());
-    }
-  }
-
-  private compose(): MediaStream {
-    if (!this.context || !this.destination) return this.source;
-    this.inputs.forEach((input) => input.disconnect());
-    this.inputs = [...this.source.getAudioTracks(), this.microphone]
-      .filter((track): track is MediaStreamTrack => !!track && track.readyState === "live")
-      .map((track) => {
-        const input = this.context!.createMediaStreamSource(new MediaStream([track]));
-        // Only the microphone follows the input-volume control. Source audio
-        // and the Viewer's playback volume have separate owners.
-        input.connect(track === this.microphone ? this.microphoneGain! : this.destination!);
-        return input;
-      });
-    const audio = this.destination.stream.getAudioTracks()[0]!;
-    audio.contentHint = "music";
-    return new MediaStream([...this.source.getVideoTracks(), audio]);
-  }
-
-  private closeMixer() {
-    this.inputs.forEach((input) => input.disconnect());
-    this.inputs = [];
-    this.microphoneGain?.disconnect();
-    this.microphoneGain = null;
-    this.destination?.stream.getTracks().forEach((track) => track.stop());
-    void this.context?.close().catch(() => {});
-    this.context = null;
-    this.destination = null;
-  }
-
-  dispose() {
-    this.closed = true;
-    this.microphone?.stop();
-    this.microphone = null;
-    this.source.getAudioTracks().forEach((track) => track.stop());
-    this.closeMixer();
+  dispose(): void {
+    if (this.closed) return;
+    this.closed = true; this.microphoneRequest?.abort(); this.microphoneRequest = null;
+    this.unwatchSource();
+    this.clearMicrophone(); this.closeGraph();
+    this.source.getAudioTracks().forEach(track => track.stop());
   }
 }

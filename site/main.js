@@ -1,14 +1,16 @@
 import { mountBrands } from './assets/brand.js';
 import { initialLanguage, rememberLanguage } from './assets/language.js';
 import { createTextCycle } from '../src/client/ui/text-rotation.ts';
+import { applyTheme, currentTheme, currentThemePreference, initTheme, subscribeTheme } from '../src/client/ui/theme.ts';
 import { DEFAULT_RELEASE_API_URL, parseReleaseMetadata } from '../src/client/lib/release-update.ts';
+import { splitReleaseHeadline } from '../scripts/release-headline.mjs';
 mountBrands();
 const architecturePickers = document.querySelectorAll('.download-architecture');
 function syncDownloadLinks(picker) {
   const selected = picker.querySelector('input:checked');
   for (const link of picker.closest('.download-card').querySelectorAll('a')) {
     const target = new URL(link.href);
-    target.pathname = target.pathname.replace(/piik-app-[a-z0-9]+-[a-z0-9]+\.zip$/, `piik-app-${selected.value}.zip`);
+    target.pathname = target.pathname.replace(/piik-app-[a-z0-9]+-[a-z0-9]+(\.zip|\.apk)$/, `piik-app-${selected.value}$1`);
     link.href = target.href;
   }
 }
@@ -25,17 +27,26 @@ if (releaseLabel) {
   void fetch(DEFAULT_RELEASE_API_URL, {
     credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error',
     signal: controller.signal, headers: { Accept: 'application/vnd.github+json' },
-  }).then(async response => {
-    if (!response.ok) return null;
-    return parseReleaseMetadata(await response.json());
-  })
-    .then(release => {
+  }).then(response => response.ok ? response.json() : null)
+    .then(metadata => {
+      const release = parseReleaseMetadata(metadata);
       if (!release?.publishedAt) return;
       releaseLabel.querySelector('b').textContent = release.version;
       const date = releaseLabel.querySelector('time');
       date.dateTime = release.publishedAt;
       date.textContent = release.publishedAt.slice(0, 10);
       releaseLabel.hidden = false;
+      const { headline } = splitReleaseHeadline(metadata.body);
+      if (headline) {
+        const label = document.getElementById('download-headline');
+        for (const text of label.querySelectorAll('[lang]')) {
+          text.querySelector('strong').textContent = headline[text.lang].title;
+          const description = text.querySelector('span');
+          description.textContent = headline[text.lang].description;
+          description.hidden = !headline[text.lang].description;
+        }
+        label.hidden = false;
+      }
     }).catch(() => {}).finally(() => clearTimeout(timeout));
 }
 const root = document.documentElement;
@@ -57,41 +68,45 @@ const film = document.getElementById('film-preview');
 const filmFrame = document.getElementById('website-film');
 const filmLink = document.querySelector('[data-film-link]');
 const welcomeLines = document.getElementById('welcome-lines')?.content.children;
+const selectedWelcome = new Map();
 function syncWelcome() {
   if (!welcomeLines) return;
   const element = document.getElementById('welcome-line');
   const pool = Array.from(welcomeLines).filter(line => line.lang === root.lang);
-  const line = createTextCycle(pool)();
+  if (!selectedWelcome.has(root.lang)) selectedWelcome.set(root.lang, createTextCycle(pool)());
+  const line = selectedWelcome.get(root.lang);
   element.hidden = pool.length === 0;
   element.replaceChildren(...(line ? [line.cloneNode(true)] : []));
 }
 function syncFilmPreferences() {
   const target = new URL(filmLink.href);
   target.searchParams.set('lang', root.lang);
-  target.searchParams.set('theme', theme.value);
+  const preference = currentThemePreference() ?? 'system';
+  target.searchParams.set('theme', preference);
   filmLink.href = target.href;
-  filmFrame.contentWindow?.postMessage({type:'piik-film-preferences',lang:root.lang,theme:theme.value}, location.origin);
+  if (film.open) filmFrame.contentWindow?.postMessage({type:'piik-film-preferences',lang:root.lang,theme:preference}, location.origin);
 }
 const copy = {
   en: {
     title: document.title,
     description: description.content,
-    themes: Object.fromEntries(Array.from(theme.options, (option) => [option.value, option.textContent])),
     image: roomIllustration.alt,
   },
   'zh-CN': {
     title: 'Piik — 免费开源的屏幕共享',
     description: 'Piik 是免费开源的私密屏幕共享工具，适合游戏直播、一起看电影、展示绘画和照片。支持自部署站点，邀请最多 20 位朋友通过浏览器观看。',
-    themes: { system: '跟随系统', light: '浅色', dark: '深色' },
     image: '戴着小金冠的房主分享 RPG 游戏、绘画、旅行照片和动画电影，三位朋友坐在沙发上观看。',
   },
 };
 function setLanguage(lang) {
   root.lang = lang;
   const chinese = lang === 'zh-CN';
-  language.lang = chinese ? 'en' : 'zh-CN';
-  language.textContent = chinese ? 'English' : '简体中文';
-  language.setAttribute('aria-label', chinese ? 'Switch to English' : '切换到简体中文');
+  language.setAttribute('aria-label', chinese ? '语言' : 'Language');
+  for (const button of language.querySelectorAll('button')) {
+    const selected = button.dataset.language === lang;
+    button.classList.toggle('is-selected', selected);
+    button.setAttribute('aria-pressed', String(selected));
+  }
   const current = copy[root.lang];
   document.title = current.title;
   description.content = current.description;
@@ -102,35 +117,43 @@ function setLanguage(lang) {
     link.href = `./docs/${chinese ? 'zh/' : ''}${link.dataset.docPage}${chinese ? '' : '?lang=en'}`;
   }
   filmFrame.title = chinese ? 'Piik 宣传片' : 'Piik introduction';
-  for (const option of theme.options) option.textContent = current.themes[option.value];
+  syncThemeControl();
   syncWelcome();
   syncFilmPreferences();
 }
-language.addEventListener('click', () => {
-  setLanguage(root.lang === 'zh-CN' ? 'en' : 'zh-CN');
-  rememberLanguage(root.lang);
-});
-function syncThemeColor() {
+for (const button of language.querySelectorAll('button')) {
+  button.addEventListener('click', () => {
+    if (root.lang !== button.dataset.language) setLanguage(button.dataset.language);
+    rememberLanguage(root.lang);
+  });
+}
+function syncThemeControl() {
+  const target = currentTheme() === 'dark' ? 'light' : 'dark';
+  if (theme.dataset.target !== target) {
+    theme.replaceChildren(document.getElementById(`theme-${target}`).content.cloneNode(true));
+    theme.dataset.target = target;
+  }
+  theme.setAttribute('aria-label', theme.querySelector(`[lang="${root.lang}"]`).dataset.label);
   document.querySelector('meta[name="theme-color"]').content = getComputedStyle(root).getPropertyValue('--wall').trim();
 }
-theme.addEventListener('change', () => {
-  root.dataset.theme = theme.value;
-  syncThemeColor();
+theme.addEventListener('click', (event) => {
+  if (event.detail !== 0) theme.blur();
+  applyTheme(currentTheme() === 'dark' ? 'light' : 'dark');
+  const url = new URL(location.href);
+  url.searchParams.set('theme', currentTheme());
+  history.replaceState(history.state, '', url);
+});
+subscribeTheme(() => {
+  syncThemeControl();
   syncFilmPreferences();
 });
-matchMedia('(prefers-color-scheme: dark)').addEventListener('change', syncThemeColor);
-syncThemeColor();
-document.querySelector('.preferences').hidden = false;
 
 // Ordinary links carry explicit choices between the page and its film.
 const preferences = new URLSearchParams(location.search);
+const requestedTheme = preferences.get('theme');
+initTheme(requestedTheme === 'system' ? null : ['light', 'dark'].includes(requestedTheme) ? requestedTheme : undefined);
 setLanguage(initialLanguage());
-if (['light', 'dark'].includes(preferences.get('theme'))) {
-  theme.value = preferences.get('theme');
-  root.dataset.theme = theme.value;
-  syncThemeColor();
-}
-syncFilmPreferences();
+document.querySelector('.preferences').hidden = false;
 filmLink.setAttribute('aria-controls', 'film-preview');
 filmLink.setAttribute('aria-expanded', 'false');
 filmLink.addEventListener('click', (event) => {

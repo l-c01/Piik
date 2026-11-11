@@ -51,6 +51,12 @@ the archive, manifest, and descriptor together to `/opt/piik/uploads`.
 ARM64 file names include `-linux-arm64` after the revision; x64 names stay
 unchanged. The deployment wrapper rejects a package for another host architecture.
 
+`--os windows --arch amd64` packages the same Server core as
+`piik-<revision>-windows-amd64-runtime.zip`, with `piik-server.exe` in place of the
+Linux executable. It uses the same descriptor and checksum inventory; containers
+and `release-server.sh` remain Linux-only. Windows operation follows the
+[self-hosting guide](./operations/self-hosting.md).
+
 Public Release pages expose the runnable packages and put package checksums in
 the release body. Retain the original complete build output outside the checkout
 for later managed deployment or mirror retries: descriptors and manifests are
@@ -85,9 +91,14 @@ native runner. Server builds for both Linux architectures remain cgo-free.
 
 The platform package also carries its native presentation metadata: Windows
 embeds the icon in the Go executable, Linux emits a freedesktop desktop entry
-under `share/`, and macOS emits a thin `.app` launcher with an ICNS resource.
-The latter two are packaging metadata only and do not duplicate the App
-executable.
+under `share/`, and macOS emits a self-contained `.app` with an ICNS resource.
+The macOS `CFBundleExecutable` names the real Mach-O App binary in
+`Contents/MacOS`; its relative `runtime/`, license notices and `REVISION` live
+beside it. Moving the `.app` must retain every runtime dependency. This follows
+[Apple's bundle relocation guidance](https://developer.apple.com/forums/thread/724969)
+and avoids a shell entry that reaches outside the bundle. Package checks execute
+the extracted entry and helpers; Finder/Gatekeeper and desktop permissions still
+need macOS acceptance.
 
 CI and local release-candidate builds use the same wrapper on the target's
 native operating system:
@@ -134,7 +145,8 @@ the same pair and artifact hashes. The [version policy](./standards/versioning.m
 owns ordering and first-public-release readiness.
 
 The default App launcher starts immediately, then checks GitHub Releases in the
-background, falling back to the Gitee mirror if GitHub is unavailable. The
+background. Published binaries still fall back to Gitee if GitHub is unavailable;
+current manual downloads use AtomGit. The
 [release-source policy](./standards/versioning.md#release-sources) owns selection
 and provenance checks. It shows a link only when
 the latest stable release is newer, the same version has a known different source
@@ -211,6 +223,26 @@ not add a migration or compatibility reader for either mode; current exact
 schema validation fails closed before accepting signaling or media admission.
 
 ## Postflight
+
+Package publication, the website, and running Piik services are separate delivery
+targets. CI publishes packages and the website; it does not update the managed
+Demo or private service. Complete their authorized deployment before reporting
+the release as deployed, and verify each service against the release descriptor:
+
+```sh
+node --env-file=.env.maintenance.demo.local scripts/release-maintenance.mjs server-check --revision FULL_SOURCE_SHA
+node --env-file=.env.maintenance.private.local scripts/release-maintenance.mjs server-check --revision FULL_SOURCE_SHA
+```
+
+The website's latest-version card reads GitHub metadata and cannot establish
+which release either service is running.
+
+Download mirrors have a separate completion check: the AtomGit stable/latest
+release must match the published version and source, and every package must pass
+the mirror publisher's anonymous download and checksum verification. A green
+workflow that skipped its upload step is not mirror completion. Keep a failed
+mirror in the active TODO ledger until recovery and postflight succeed; source
+synchronization alone does not publish download attachments.
 
 Verify only the surfaces relevant to the release:
 

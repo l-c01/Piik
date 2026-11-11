@@ -27,16 +27,32 @@ valuable. Duplicate work already independently resolved, personal preferences or
 low-value changes may be declined; merging is not an attribution mechanism.
 Retain authorship for accepted contributions and credit substantive discoveries
 accurately, without attributing independently written code to a PR author.
+Keep contributor patches limited to their necessary changes. Integrate accepted
+external contributions through their own focused PRs, preserving their authors
+separately from a larger maintainer phase. A focused PR may land on `main`
+without releasing a product version; use the
+[publication hold](./docs/operations/github.md#enable-automatic-publication-once)
+before a non-publishing merge. A co-author trailer credits a whole commit, not
+selected lines; do not use a phase-wide squash to attribute unrelated maintainer work.
+Check authorship on the final default-branch commit, not only on patch commits
+that a later squash may discard. Use Git authorship for accepted contributions;
+do not maintain a separate thanks list or manufacture empty credit commits.
 评审看实际价值、证据和产品定位，不看代码行数。发现并解决真实问题的小修复同样值得接纳；
 已经独立解决的重复工作、个人偏好或收益很低的改动可以不合并，不为增加贡献者名单而合并。
 保留已接纳贡献的作者信息，如实说明有价值的问题发现；独立编写的代码不应冒记为他人共同编写。
+接纳的外部贡献单独以小范围 PR 合入，保留作者身份，不混入维护者的大批改动。
+合入 main 不要求立即发版；暂不发布时，合并前先暂停自动发布。共同署名作用于整个提交，不能按行分配；
+验收署名以最终进入默认分支的提交为准，不另设鸣谢名单或空提交补贡献计数。
 
 ## Lean Workflow
 
 This is the default for an ordinary scoped implementation or bug fix.
 
-1. Start from the canonical repository root on a clean, current `main`; preserve unrelated user work.
-2. Inspect the affected code, current owner, and reachable evidence. Research primary sources only when the issue is non-trivial or component behavior is uncertain.
+1. Start a new phase from clean, current canonical `main`; continue scoped work in that phase's existing worktree. Preserve unrelated user work.
+2. Inspect the affected code, current owner, and reachable evidence. Use the
+   repository's existing tools, commands and workflow; introduce another only
+   when the requested result needs it. Research primary sources when the issue
+   is non-trivial or component behavior is uncertain.
 3. Make the smallest coherent change under the repo-tracked [`ponytail` skill](./.agents/skills/ponytail/SKILL.md).
 4. Run the focused tests or checks that exercise the changed behavior, inspect the pending diff, stage requested files, and report the result and evidence.
 
@@ -50,9 +66,9 @@ Use this path only when the owner explicitly requests it or when closing a major
 intermediate implementation, experiments, evidence collection, release notes,
 and cleanup stay in branches/worktrees. One complete, user-accepted phase lands
 through one squash PR after its related checks and acceptance are finished;
-leave `main` alone until the next material phase. Only a user-authorized P0/P1
-emergency may use a separate PR, and that PR must still contain one coherent
-fix.
+leave `main` alone until the next material phase. Accepted external contributions
+and user-authorized P0/P1 emergencies use separate focused PRs. Each must contain
+one complete, reviewed change; a contribution merge does not authorize publication.
 
 1. Create one short-lived branch/worktree from exact canonical `main`, following the [branch naming convention](#commit-pr-and-branch-names).
 2. Update only the single durable owner for changed semantics and any materially changed current snapshot. If semantics remain disputed, record a hold and stop dependent work.
@@ -82,6 +98,11 @@ require a wire bump.
 
 Clean up worktrees and branches only after semantic review and integration are complete and the normal merged-head, open-reference, clean-tree, and non-following link checks pass. Never merge an old branch wholesale after a newer truth checkpoint.
 
+For owner-managed manual deletion, collect permitted retired artifacts in
+`Desktop/Piik-cleanup` with their original paths. Keep worktrees under Git's cleanup
+workflow. Targets of a policy-rejected cleanup stay in place and go in that path
+index; do not substitute a move for the rejected deletion.
+
 ## Research Standard
 
 The [engineering reference](./docs/standards/engineering.md) owns module and
@@ -99,11 +120,49 @@ protocol identifiers; use normal language-specific identifier conventions.
   their own licenses and notices. GPL/AGPL implementation sources remain
   study-only unless a separate distribution decision accepts their obligations.
 
+## Temporary Dependency Patches
+
+Distinguish an upstream defect from a missing capability or a Piik integration
+error. Reproduce defects through the dependency's public API without Piik;
+requiring a new API demonstrates a capability gap, not a broken existing contract.
+For capability additions, prefer a Piik adapter through existing public extension
+points. Where those are insufficient, expose a narrow reusable hook and keep
+application policy outside the dependency. Compare total ownership: moving or
+duplicating private internals into an adapter does not remove maintenance cost.
+Evaluate larger feature additions as dependency choices, rather than treating
+them as small fixes.
+
+The [dependency provenance](./internal/thirdparty/README.md) owns official
+baselines, retained patches and removal criteria. Review upstream when changing
+a patched dependency and before phase acceptance. Do not create a second patch
+inventory or edit shared package caches.
+
+Prepare an update from the recorded base and patch head in a new directory:
+
+```sh
+node scripts/sync-upstream.mjs --source <fork-url-or-local-clone> --upstream <official-url-or-local-clone> --base <official-base> --head <patch-head> --out build/upstream-candidate
+```
+
+The tool fetches official `HEAD` (or `--onto <ref>`) and replays the patch range.
+It records exact revisions, upstream-equivalent patches and conflicts in
+`.git/piik-upstream-sync.json`, with the successful range comparison in
+`.git/piik-upstream-range-diff.txt`. Existing clones, local edits and Piik pins
+remain unchanged. Conflicts stay in the candidate for review.
+
+Inspect that comparison, then run the dependency's relevant checks and Piik's
+existing reproduction or acceptance gate before changing a pin. When upstream
+covers the retained behavior, remove the replacement. The tool prepares source;
+it does not publish changes or approve a dependency update.
+
 ## Verification Entrypoints
 
 Every retained test must be collected by a documented verification entry point.
 Confirm runner inclusion when adding or moving a test; a file's presence alone
 does not establish coverage.
+
+Use local incremental builds and scoped checks during iteration. Batch GitHub
+Actions at review and acceptance boundaries; reuse passing results for unchanged
+code instead of repeatedly running the full platform matrix for one candidate.
 
 - `npm run check` owns deterministic Web type-check, unit, and build acceptance.
 - `npm run check:go` owns Go formatting, unit tests, vet, Windows/Linux
@@ -111,7 +170,11 @@ does not establish coverage.
   The server core is Go, so its acceptance runs here. It builds the Web UI first when
   that output is missing, because both binaries embed it. CI invokes these same
   package commands rather than rebuilding their steps in YAML.
-- `npm run check:go-race` checks port mapping, media-edge and native-control
+- `npm run check:go-core` runs the Go formatting, tests, vet and build stages
+  without platform capture/probing. Windows desktop input and global hotkey
+  acceptance are opt-in: set `PIIK_INPUT_GATE=1` when running
+  `go test ./internal/app/remoteinput` in an isolated desktop session.
+- `npm run check:go-race` checks port mapping, media forwarding, media-edge and native-control
   ownership, loopback delivery, service storage shutdown and scoped NAT dependencies with Go's race detector. It
   requires a supported cgo toolchain; CI runs it on Linux.
 - `npm run check:go-vuln` checks the App and Server entry points and their
@@ -134,10 +197,19 @@ does not establish coverage.
   result. A manual diagnostic may locate a failure, but is not retained as pass
   evidence. Existing `PIIK_CLIENT_*` gate environment names retain their current
   contract; renaming the tools does not change those overrides.
+- `gate:room-voice` exercises normal Host/Viewer pages against a local production
+  server with real fake-device capture. Set `PIIK_ROOM_VOICE_GATE=true`,
+  `CHROME_PATH` and `PIIK_SERVER_EXE`; repeat with `PIIK_ROOM_VOICE_SFU=true`
+  for embedded SFU. Requires `agent-browser` (or `AGENT_BROWSER_PATH`). Reports
+  and screenshots stay under ignored `build/voice-integration`.
 - `gate:network-lab` runs the opt-in [controlled network laboratory](./docs/research/network-lab.md).
   It requires a disposable Linux runner with namespace administration. Its own
   routers contain all firewall and traffic-shaping changes; do not run it on a
   production service or treat its model results as a public success rate.
+- `gate:media-lifecycle` reuses that laboratory's real Browser/App endpoints on
+  loopback for restart, replacement and P2P/SFU continuity. It needs Chrome and
+  current App/Server binaries, without namespace or firewall changes. Synthetic
+  capture keeps it separate from physical-device and real-NAT acceptance.
 - On Windows, execute App/Server and Go test binaries only from stable
   project build paths. Go's temporary compiler/cache files are not firewall
   identities; do not run network tests with a changing temporary executable
@@ -176,11 +248,14 @@ reserve `spike/` for experiments. No issue number is required. 中文说明：PR
 A pull request should explain the problem, the chosen design, verification performed, user-visible or operational effects, and remaining risks.
 
 Before a product-changing integration PR is accepted, fill its exact `## Release notes` section
-with concise public copy in Chinese and English: user-visible changes, fixes and
-required upgrade actions. Use `###` for subsections. Review this text as product
+with concise public copy in English followed by Chinese: user-visible changes,
+fixes and required upgrade actions. Use `###` for subsections. Review this text as product
 copy; it is published automatically from the squash commit, without PR discussion
 or verification logs. The [release-note policy](./docs/standards/versioning.md#release-notes)
-owns aggregation and preview. Do not add a changelog file or release-note archive.
+owns the optional editorial headline, aggregation and preview. Review the
+generated whole release and its website excerpt together before publication;
+keep at most one bilingual theme and make this update's actual changes easy to find.
+Do not add a changelog file or release-note archive.
 Standalone website, documentation and maintenance phases do not need product
 release notes; their public description stays in the PR.
 

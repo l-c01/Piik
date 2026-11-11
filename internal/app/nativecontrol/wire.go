@@ -3,14 +3,16 @@ package nativecontrol
 import (
 	"github.com/TNTcraftHIM/Piik/internal/app/mediaedge"
 	"github.com/TNTcraftHIM/Piik/internal/app/nativecapture"
+	"github.com/TNTcraftHIM/Piik/internal/app/remoteinput"
 	"github.com/TNTcraftHIM/Piik/internal/server/protocol"
 	"github.com/pion/webrtc/v4"
 )
 
 type requestEnvelope struct {
-	Version int    `json:"version"`
-	ID      string `json:"id"`
-	Type    string `json:"type"`
+	reportSourceCancellation bool
+	Version                  int    `json:"version"`
+	ID                       string `json:"id"`
+	Type                     string `json:"type"`
 }
 
 type responseEnvelope struct {
@@ -37,20 +39,23 @@ type sourcePreviewRequest struct {
 type qualitySettings = protocol.QualitySettings
 
 type startShareRequest struct {
-	Version           int                          `json:"version"`
-	ID                string                       `json:"id"`
-	Type              string                       `json:"type"`
-	ShareID           string                       `json:"shareId"`
-	Source            nativecapture.CaptureTarget  `json:"source"`
-	Audio             bool                         `json:"audio"`
-	MicrophoneMixing  bool                         `json:"microphoneMixing,omitempty"`
-	ExcludeAudio      *nativecapture.CaptureTarget `json:"excludeAudio,omitempty"`
-	ShowCaptureBorder bool                         `json:"showCaptureBorder,omitempty"`
-	AdapterIndex      uint32                       `json:"adapterIndex"`
-	EncoderIndex      uint32                       `json:"encoderIndex"`
-	EdgeCapacity      int                          `json:"edgeCapacity"`
-	Profile           qualitySettings              `json:"profile"`
-	Codec             string                       `json:"codec"`
+	ReportSourceCancellation bool                         `json:"reportSourceCancellation,omitempty"`
+	ReportCaptureFailure     bool                         `json:"reportCaptureFailure,omitempty"`
+	Version                  int                          `json:"version"`
+	ID                       string                       `json:"id"`
+	Type                     string                       `json:"type"`
+	ShareID                  string                       `json:"shareId"`
+	Source                   nativecapture.CaptureTarget  `json:"source"`
+	Audio                    bool                         `json:"audio"`
+	MicrophoneMixing         bool                         `json:"microphoneMixing,omitempty"`
+	RemoteInput              bool                         `json:"remoteInput,omitempty"`
+	ExcludeAudio             *nativecapture.CaptureTarget `json:"excludeAudio,omitempty"`
+	ShowCaptureBorder        bool                         `json:"showCaptureBorder,omitempty"`
+	AdapterIndex             uint32                       `json:"adapterIndex"`
+	EncoderIndex             uint32                       `json:"encoderIndex"`
+	EdgeCapacity             int                          `json:"edgeCapacity"`
+	Profile                  qualitySettings              `json:"profile"`
+	Codec                    string                       `json:"codec"`
 }
 
 type microphoneRequest struct {
@@ -59,6 +64,55 @@ type microphoneRequest struct {
 	Enabled  *bool    `json:"enabled,omitempty"`
 	Volume   *float64 `json:"volume,omitempty"`
 	DeviceID *string  `json:"deviceId,omitempty"`
+}
+
+type shareVolumeRequest struct {
+	requestEnvelope
+	ShareID string   `json:"shareId"`
+	Volume  *float64 `json:"volume"`
+}
+
+type remoteControlRequest struct {
+	requestEnvelope
+	ShareID   string `json:"shareId"`
+	RequestID string `json:"requestId"`
+	Allow     *bool  `json:"allow"`
+}
+
+type remoteInputPeersRequest struct {
+	requestEnvelope
+	ShareID string                     `json:"shareId"`
+	Peers   []protocol.RemoteInputPeer `json:"peers"`
+}
+
+type remoteControlPolicyRequest struct {
+	requestEnvelope
+	ShareID  string `json:"shareId"`
+	Mode     string `json:"mode"`
+	Password string `json:"password,omitempty"`
+	CoPlay   bool   `json:"coPlay,omitempty"`
+}
+
+type remoteControlStateEvent struct {
+	eventEnvelope
+	remoteinput.State
+}
+
+type remoteControlSimultaneousRequest struct {
+	requestEnvelope
+	ShareID string `json:"shareId"`
+	Enabled *bool  `json:"enabled"`
+}
+
+type remoteStopShortcutRequest struct {
+	requestEnvelope
+	ShareID string `json:"shareId"`
+	Key     int    `json:"key,omitempty"`
+}
+
+type remoteStopShortcutResponse struct {
+	responseEnvelope
+	remoteinput.StopShortcut
 }
 
 type audioStateEvent struct {
@@ -77,16 +131,17 @@ type updateShareRequest struct {
 }
 
 type replaceShareSourceRequest struct {
-	Version           int                          `json:"version"`
-	ID                string                       `json:"id"`
-	Type              string                       `json:"type"`
-	ShareID           string                       `json:"shareId"`
-	Source            nativecapture.CaptureTarget  `json:"source"`
-	Audio             bool                         `json:"audio"`
-	ExcludeAudio      *nativecapture.CaptureTarget `json:"excludeAudio,omitempty"`
-	ShowCaptureBorder bool                         `json:"showCaptureBorder,omitempty"`
-	AdapterIndex      uint32                       `json:"adapterIndex"`
-	EncoderIndex      uint32                       `json:"encoderIndex"`
+	ReportSourceCancellation bool                         `json:"reportSourceCancellation,omitempty"`
+	Version                  int                          `json:"version"`
+	ID                       string                       `json:"id"`
+	Type                     string                       `json:"type"`
+	ShareID                  string                       `json:"shareId"`
+	Source                   nativecapture.CaptureTarget  `json:"source"`
+	Audio                    bool                         `json:"audio"`
+	ExcludeAudio             *nativecapture.CaptureTarget `json:"excludeAudio,omitempty"`
+	ShowCaptureBorder        bool                         `json:"showCaptureBorder,omitempty"`
+	AdapterIndex             uint32                       `json:"adapterIndex"`
+	EncoderIndex             uint32                       `json:"encoderIndex"`
 }
 
 type stopShareRequest struct {
@@ -324,7 +379,7 @@ type edgeQualityEvent struct {
 	TrackIdentifier       string  `json:"trackIdentifier"`
 	State                 string  `json:"state"`
 	Reason                *string `json:"reason"`
-	IntervalFramesEncoded uint64  `json:"intervalFramesEncoded"`
+	IntervalFramesSent    uint64  `json:"intervalFramesEncoded"` // Published v10 name for output frames.
 	FramesPerSecond       float64 `json:"framesPerSecond"`
 	BitrateKbps           float64 `json:"bitrateKbps"`
 	AvailableOutgoingKbps float64 `json:"availableOutgoingKbps"`
@@ -333,8 +388,9 @@ type edgeQualityEvent struct {
 }
 
 type shareEndedEvent struct {
-	Version int    `json:"version"`
-	Type    string `json:"type"`
-	ShareID string `json:"shareId"`
-	Failed  bool   `json:"failed"`
+	Version int                    `json:"version"`
+	Type    string                 `json:"type"`
+	ShareID string                 `json:"shareId"`
+	Failed  bool                   `json:"failed"`
+	Failure *nativecapture.Failure `json:"failure,omitempty"`
 }

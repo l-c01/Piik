@@ -38,6 +38,177 @@ function fixture(role: "host" | "viewer" = "host") {
 }
 
 describe("room authentication and site admission", () => {
+  it.each(["host", "viewer"] as const)("replays %s capacity settings with their backend capability", async role => {
+    const { signal, sockets } = fixture(role);
+    const wire = JSON.parse(readFileSync(new URL("./fixtures/wire-samples.json", import.meta.url), "utf8"));
+    const authenticated = JSON.parse(wire.serverMessages.find(
+      (sample: { name: string }) => sample.name === `authenticated-${role}-minimal`).json);
+    expect(signal.setRelayVolunteer(true, role === "host" ? 8 : 0, 20)).toBe(true);
+    sockets[0]!.receive(authenticated);
+    const requested = { type: "set-relay-volunteer", enabled: true, capacity: role === "host" ? 8 : 0,
+      settings: true, physicalCapacity: 20 };
+    expect(sockets[0]!.send).toHaveBeenCalledWith(JSON.stringify(requested));
+    sockets[0]!.dispatchEvent(Object.assign(new Event("close"), { code: 1006 }));
+    await vi.advanceTimersByTimeAsync(800);
+    sockets.at(-1)!.dispatchEvent(new Event("open"));
+    sockets.at(-1)!.receive(authenticated);
+    expect(sockets.at(-1)!.send).toHaveBeenCalledWith(JSON.stringify(requested));
+    signal.stop();
+  });
+  it.each([3, 8, 20])("replays this page's relay limit %s after its ordinary capacity report", async (capacity) => {
+    const { signal, sockets, events } = fixture("viewer");
+    const wire = JSON.parse(readFileSync(new URL("./fixtures/wire-samples.json", import.meta.url), "utf8"));
+    const authenticated = JSON.parse(wire.serverMessages.find(
+      (sample: { name: string }) => sample.name === "authenticated-viewer-minimal").json);
+    events.onMessage.mockImplementation(message => {
+      if (message.type === "authenticated") signal.send({ type: "relay-capacity", downstreamEdges: 3 });
+    });
+    sockets[0]!.receive(authenticated);
+    expect(signal.relayVolunteerRequest).toBeNull();
+    expect(sockets[0]!.send.mock.calls.map(([raw]) => JSON.parse(raw).type)).not.toContain("set-relay-volunteer");
+    expect(signal.setRelayVolunteer(true, capacity)).toBe(true);
+    sockets[0]!.receive({ type: "relay-volunteer", enabled: true, capacity });
+    for (const enabled of [true, false]) {
+      if (!enabled) {
+        signal.setRelayVolunteer(false, capacity);
+        // An earlier enabled acknowledgement must not restore consent while
+        // the newer withdrawal is in flight or replay it after socket loss.
+        sockets.at(-1)!.receive({ type: "relay-volunteer", enabled: true, capacity });
+        expect(signal.relayVolunteerRequest?.enabled).toBe(false);
+        sockets.at(-1)!.receive({ type: "relay-volunteer", enabled: false, capacity: 2 });
+      }
+      sockets.at(-1)!.dispatchEvent(Object.assign(new Event("close"), { code: 1006 }));
+      await vi.advanceTimersByTimeAsync(800);
+      const socket = sockets.at(-1)!;
+      socket.dispatchEvent(new Event("open"));
+      socket.receive(authenticated);
+      const reports = socket.send.mock.calls.map(([raw]) => JSON.parse(raw)).filter(message =>
+        message.type === "relay-capacity" || message.type === "set-relay-volunteer");
+      expect(reports).toEqual([
+        { type: "relay-capacity", downstreamEdges: 3 },
+        { type: "set-relay-volunteer", enabled, capacity },
+      ]);
+    }
+    signal.stop();
+    expect(signal.relayVolunteerRequest).toBeNull();
+  });
+
+  it("publishes collaboration only after capability discovery and clears it across shares", () => {
+    const wire = JSON.parse(readFileSync(new URL("./fixtures/wire-samples.json", import.meta.url), "utf8"));
+    const auth = (role: string) => JSON.parse(wire.serverMessages.find(
+      (sample: { name: string }) => sample.name === `authenticated-${role}-minimal`).json);
+    const host = fixture("host");
+    const authenticated = auth("host");
+    const grants = [{ endpointId: "1".repeat(32) }];
+    host.sockets[0]!.receive(authenticated);
+    host.signal.setCoPlayGrants(grants);
+    expect(host.sockets[0]!.send.mock.calls.some(([raw]) => JSON.parse(raw).type === "set-co-play-presence")).toBe(false);
+    host.signal.enableCoPlayPresence();
+    expect(host.sockets[0]!.send).toHaveBeenCalledWith(JSON.stringify({ type: "set-co-play-presence", shareGeneration: authenticated.shareGeneration, grants }));
+    host.signal.stopSharing(authenticated.shareGeneration);
+    host.signal.startSharing("next_coplay_generation", authenticated.qualitySettings, DEFAULT_ROUTE_POLICY);
+    host.sockets[0]!.receive({ type: "sharing-started", shareGeneration: "next_coplay_generation",
+      routePolicy: DEFAULT_ROUTE_POLICY, routeRevision: authenticated.routeRevision,
+      routeAssignment: authenticated.routeAssignment, qualitySettings: authenticated.qualitySettings, paused: false });
+    expect(host.sockets[0]!.send).toHaveBeenLastCalledWith(JSON.stringify({ type: "set-co-play-presence", shareGeneration: "next_coplay_generation", grants: [] }));
+    host.signal.stop();
+    const viewer = fixture("viewer");
+    viewer.sockets[0]!.receive(auth("viewer"));
+    viewer.signal.enableCoPlayPresence();
+    expect(viewer.sockets[0]!.send).toHaveBeenCalledWith(JSON.stringify({ type: "subscribe-co-play-presence" }));
+    viewer.signal.stop();
+  });
+
+  it("opts into audio presence after discovery and replays subscriptions and Host intent on reconnect", async () => {
+    const wire = JSON.parse(readFileSync(new URL("./fixtures/wire-samples.json", import.meta.url), "utf8"));
+    const auth = (role: string) => JSON.parse(wire.serverMessages.find(
+      (sample: { name: string }) => sample.name === `authenticated-${role}-minimal`).json);
+    const viewer = fixture("viewer");
+    viewer.sockets[0]!.receive(auth("viewer"));
+    expect(viewer.sockets[0]!.send.mock.calls.some(([raw]) => JSON.parse(raw).type === "subscribe-audio-presence")).toBe(false);
+    viewer.signal.enableAudioPresence();
+    expect(viewer.sockets[0]!.send).toHaveBeenCalledWith(JSON.stringify({ type: "subscribe-audio-presence" }));
+    viewer.sockets[0]!.dispatchEvent(Object.assign(new Event("close"), { code: 1006 }));
+    await vi.advanceTimersByTimeAsync(800);
+    viewer.sockets[1]!.dispatchEvent(new Event("open"));
+    viewer.sockets[1]!.receive(auth("viewer"));
+    expect(viewer.sockets[1]!.send).toHaveBeenCalledWith(JSON.stringify({ type: "subscribe-audio-presence" }));
+    viewer.signal.stop();
+
+    const host = fixture();
+    host.signal.setAudioAvailable(false);
+    const authenticated = { ...auth("host"), shareGeneration: "share_generation_12345678" };
+    host.sockets[0]!.receive(authenticated);
+    expect(host.sockets[0]!.send.mock.calls.some(([raw]) => JSON.parse(raw).type === "set-audio-presence")).toBe(false);
+    host.signal.enableAudioPresence();
+    host.signal.setAudioAvailable(true);
+    const intent = { type: "set-audio-presence", shareGeneration: authenticated.shareGeneration, available: true };
+    expect(host.sockets[0]!.send).toHaveBeenLastCalledWith(JSON.stringify(intent));
+    host.sockets[0]!.dispatchEvent(Object.assign(new Event("close"), { code: 1006 }));
+    host.signal.setAudioAvailable(false);
+    await vi.advanceTimersByTimeAsync(800);
+    host.sockets[1]!.dispatchEvent(new Event("open"));
+    host.sockets[1]!.receive(authenticated);
+    expect(host.sockets[1]!.send).toHaveBeenCalledWith(JSON.stringify({ ...intent, available: false }));
+    host.signal.stopSharing(authenticated.shareGeneration);
+    host.signal.startSharing("next_audio_generation", authenticated.qualitySettings, DEFAULT_ROUTE_POLICY);
+    host.signal.setAudioAvailable(true);
+    const next = { ...intent, shareGeneration: "next_audio_generation" };
+    expect(host.sockets[1]!.send).not.toHaveBeenCalledWith(JSON.stringify(next));
+    host.sockets[1]!.receive({ type: "sharing-started", shareGeneration: "next_audio_generation",
+      routePolicy: DEFAULT_ROUTE_POLICY, routeRevision: authenticated.routeRevision,
+      routeAssignment: authenticated.routeAssignment, qualitySettings: authenticated.qualitySettings, paused: false });
+    expect(host.sockets[1]!.send).toHaveBeenCalledWith(JSON.stringify(next));
+    host.signal.stop();
+  });
+
+  it("restores Viewer route preference after discovery without replacing personal intent with a rejected effective choice", async () => {
+    const { signal, sockets, events } = fixture("viewer");
+    const wire = JSON.parse(readFileSync(new URL("./fixtures/wire-samples.json", import.meta.url), "utf8"));
+    const authenticated = JSON.parse(wire.serverMessages.find(
+      (sample: { name: string }) => sample.name === "authenticated-viewer-minimal").json);
+    expect(JSON.parse(sockets[0]!.send.mock.calls[0]![0])).not.toHaveProperty("routePreference");
+    expect(signal.setViewerRoutePreference("sfu")).toBe(false);
+    // Capability discovery finishes after authenticate went onto the wire.
+    signal.enableViewerRouteSelection("sfu");
+    sockets[0]!.receive(authenticated);
+    expect(sockets[0]!.send).toHaveBeenCalledWith(JSON.stringify({ type: "set-viewer-route-preference", preference: "sfu" }));
+    expect(signal.setViewerRoutePreference("p2p")).toBe(true);
+    sockets[0]!.receive({ type: "viewer-route-preference", preference: "p2p", accepted: true });
+    expect(signal.setViewerRoutePreference("sfu")).toBe(true);
+    sockets[0]!.receive({ type: "viewer-route-preference", preference: "p2p", accepted: false });
+    sockets[0]!.dispatchEvent(Object.assign(new Event("close"), { code: 1006 }));
+    await vi.advanceTimersByTimeAsync(800);
+    sockets[1]!.dispatchEvent(new Event("open"));
+    expect(JSON.parse(sockets[1]!.send.mock.calls[0]![0])).toMatchObject({ type: "authenticate", routePreference: "sfu" });
+    expect(events.onTerminated).not.toHaveBeenCalled();
+    signal.stop();
+  });
+
+  it.each([true, false])("retains the latest submitted Viewer route choice across socket loss and a late %s acknowledgement", async accepted => {
+    const { signal, sockets } = fixture("viewer");
+    const wire = JSON.parse(readFileSync(new URL("./fixtures/wire-samples.json", import.meta.url), "utf8"));
+    const authenticated = JSON.parse(wire.serverMessages.find(
+      (sample: { name: string }) => sample.name === "authenticated-viewer-minimal").json);
+    signal.enableViewerRouteSelection("auto");
+    sockets[0]!.receive(authenticated);
+    sockets[0]!.receive({ type: "viewer-route-preference", preference: "auto", accepted: true });
+    expect(signal.setViewerRoutePreference("sfu")).toBe(true);
+    sockets[0]!.dispatchEvent(Object.assign(new Event("close"), { code: 1006 }));
+    await vi.advanceTimersByTimeAsync(800);
+    sockets[1]!.dispatchEvent(new Event("open"));
+    expect(JSON.parse(sockets[1]!.send.mock.calls[0]![0])).toMatchObject({ routePreference: "sfu" });
+    sockets[1]!.receive(authenticated);
+    // Authentication makes controls available before its preference response.
+    expect(signal.setViewerRoutePreference("p2p")).toBe(true);
+    sockets[1]!.receive({ type: "viewer-route-preference", preference: accepted ? "sfu" : "auto", accepted });
+    sockets[1]!.dispatchEvent(Object.assign(new Event("close"), { code: 1006 }));
+    await vi.advanceTimersByTimeAsync(800);
+    sockets[2]!.dispatchEvent(new Event("open"));
+    expect(JSON.parse(sockets[2]!.send.mock.calls[0]![0])).toMatchObject({ routePreference: "p2p" });
+    signal.stop();
+  });
+
   it("skips an unknown reaction without interrupting chat, media messages or a pending send", () => {
     const { signal, sockets, events } = fixture();
     const interactions = signal.interactions!;

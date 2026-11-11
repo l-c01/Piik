@@ -21,13 +21,13 @@ import {
 import {
   iceServersWithNatPrediction,
   isNativeNatSurveyCandidate,
-  NatPredictionCandidateBatch,
+  NatPredictionCandidateEmitter,
   natPredictionSurveyUrls,
   type SignalCandidate,
 } from "../webrtc/nat-prediction";
 import { NativeClient } from "./client";
 import { NativeMediaBridge } from "./media-bridge";
-import type { NativeClientEvent, NativeVideoCodec } from "./wire";
+import { nativeRelayCapacity, type NativeClientEvent, type NativeVideoCodec } from "./wire";
 import { NativePunchReceiver, punchIceConfig } from "./native-punch";
 
 
@@ -104,19 +104,6 @@ export class NativeCapableViewerPeer implements ViewerMediaPeer {
         return;
       }
       if (payload.kind === "description" && payload.description.type === "offer") {
-        const preparation = this.punch;
-        this.punch = null;
-        const committed = payload.punched && preparation?.peerId === parentPeerId &&
-          preparation.connectionId === payload.connectionId && preparation.commit();
-        if (!committed) {
-          preparation?.dispose();
-          if (payload.punched) {
-            // An expired optional preparation is a route failure, not evidence
-            // that the App's media capability is unavailable for this session.
-            this.events.onRecoveryExhausted?.(parentPeerId, payload.connectionId);
-            return;
-          }
-        }
         const nextIdentity = {
           parentPeerId,
           connectionId: payload.connectionId,
@@ -133,6 +120,20 @@ export class NativeCapableViewerPeer implements ViewerMediaPeer {
           }
           this.identity = nextIdentity;
         }
+        const preparation = this.punch;
+        this.punch = null;
+        const committed = payload.punched && preparation?.peerId === parentPeerId &&
+          preparation.connectionId === payload.connectionId && preparation.commit();
+        if (!committed) {
+          preparation?.dispose();
+          if (payload.punched) {
+            // Adopt the offer identity before reporting failure: the route
+            // owner ignores reports from a peer that does not own this edge.
+            // Expiry does not disable the App's media capability.
+            this.events.onRecoveryExhausted?.(parentPeerId, payload.connectionId);
+            return;
+          }
+        }
         if (!this.backend) {
           const client = offerHasNativeVideoCodec(payload.description.sdp)
             ? await this.acquireNativeClient().catch(() => null)
@@ -145,7 +146,7 @@ export class NativeCapableViewerPeer implements ViewerMediaPeer {
                 this.options,
                 client,
                 this.nativeSessionId,
-                this.edgeCapacity,
+                nativeRelayCapacity(this.edgeCapacity, client.health),
                 this.onNativeUnavailable,
               )
             : this.newBrowserPeer();
@@ -176,6 +177,7 @@ export class NativeCapableViewerPeer implements ViewerMediaPeer {
   }
 
   isRecovering(): boolean { return this.backend?.isRecovering() ?? false; }
+  getRemoteInput(): RTCDataChannel | null { return this.backend?.getRemoteInput?.() ?? null; }
   hasConnection(): boolean { return this.backend?.hasConnection() ?? this.identity !== null; }
   hasConnectionId(connectionId: string): boolean {
     return this.backend?.hasConnectionId(connectionId) ??
@@ -229,11 +231,12 @@ export class NativeCapableViewerPeer implements ViewerMediaPeer {
 }
 
 class NativeViewerPeer implements ViewerMediaPeer {
+  getRemoteInput(): RTCDataChannel | null { return this.bridge?.getRemoteInput() ?? null; }
   private currentIceConfig: PeerIceConfig;
   private parentPeerId: string | null = null;
   private connectionId: string | null = null;
   private bridge: NativeMediaBridge | null = null;
-  private localCandidates: { batch: NatPredictionCandidateBatch; iceConfig: IceConfig } | null = null;
+  private localCandidates: { emitter: NatPredictionCandidateEmitter; iceConfig: IceConfig } | null = null;
   private unsubscribe: (() => void) | null = null;
   private unsubscribeClose: (() => void) | null = null;
   private snapshot: PeerSnapshot | null = null;
@@ -378,7 +381,7 @@ class NativeViewerPeer implements ViewerMediaPeer {
     this.disposed = true;
     this.clearTimers();
     this.disposeBridge();
-    this.localCandidates?.batch.discard();
+    this.localCandidates?.emitter.discard();
     this.localCandidates = null;
     this.unsubscribe?.();
     this.unsubscribe = null;
@@ -408,7 +411,8 @@ class NativeViewerPeer implements ViewerMediaPeer {
     if (identityChanged) {
       const previous = this.connectionId;
       this.disposeBridge();
-      this.localCandidates?.batch.discard();
+      this.localCandidates?.emitter.discard();
+      this.localCandidates = null;
       if (previous) {
         await this.client.closeReceiver(this.sessionId, previous).catch(
           () => undefined,
@@ -419,7 +423,6 @@ class NativeViewerPeer implements ViewerMediaPeer {
     } else if (!retainSource) {
       this.disposeBridge();
     }
-    this.localCandidates?.batch.discard();
     if (!retainSource) {
       this.state = "connecting";
       this.failureNotified = false;
@@ -466,10 +469,12 @@ class NativeViewerPeer implements ViewerMediaPeer {
         candidate,
       });
     };
-    const candidates = predictionEnabled
-      ? new NatPredictionCandidateBatch(sendCandidate)
-      : null;
-    this.localCandidates = candidates ? { batch: candidates, iceConfig: nativeIceConfig } : null;
+    if (!this.localCandidates) {
+      this.localCandidates = {
+        emitter: new NatPredictionCandidateEmitter(this.natPredictionEnabled, sendCandidate),
+        iceConfig: nativeIceConfig,
+      };
+    } else this.localCandidates.iceConfig = nativeIceConfig;
     this.emit();
     const pending = { bridge: retainSource ? this.bridge : null, bridgeFailed: false };
     this.pendingOffer = pending;
@@ -532,6 +537,7 @@ class NativeViewerPeer implements ViewerMediaPeer {
       this.client,
       () => this.handlePlaybackFailure(bridge, connectionId),
       connectionId,
+      () => { if (this.bridge === bridge) this.emit(); },
     );
     this.bridge = bridge;
     void bridge.start(result.audio).then((stream) => {
@@ -574,13 +580,9 @@ class NativeViewerPeer implements ViewerMediaPeer {
     }
     if (event.type === "edge-candidate") {
       if (this.localCandidates) {
-        const { batch, iceConfig } = this.localCandidates;
-        if (event.candidate) {
-          batch.add(
-            event.candidate,
-            isNativeNatSurveyCandidate(event.candidate, iceConfig.iceServers, iceConfig.natPredictionStunUrls),
-          );
-        } else batch.complete();
+        const { emitter, iceConfig } = this.localCandidates;
+        emitter.addSignal(event.candidate,
+          isNativeNatSurveyCandidate(event.candidate, iceConfig.iceServers, iceConfig.natPredictionStunUrls));
       } else if (this.parentPeerId && this.connectionId) {
         this.events.sendSignal(this.parentPeerId, {
           kind: "candidate",
@@ -610,7 +612,8 @@ class NativeViewerPeer implements ViewerMediaPeer {
       readFramesDecoded: () => bridge.decodedVideoFrames(),
       owns: () =>
         !this.disposed && this.bridge === bridge && this.connectionId === connectionId,
-      onProof: () => this.events.onFirstDecodedFrame?.(connectionId) ?? true,
+      onProof: () => this.isConnected() &&
+        (this.events.onFirstDecodedFrame?.(connectionId) ?? true),
     });
     this.statsTimer = window.setInterval(() => {
       void this.updateStats(bridge, connectionId);

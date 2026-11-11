@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { Fragment, useEffect, useId, useRef, useState, type CSSProperties } from "react";
 import { MIN_AUDIO_BITRATE } from "../../../shared/protocol";
 import {
   QUALITY_PROFILES, QUALITY_PROFILE_KEYS, QUALITY_RESOLUTIONS, DEGRADATION_PREFERENCE_KEYS, qualityResolutionEqual,
@@ -10,12 +10,18 @@ import { useCopy, type CopyKey } from "../../ui/copy";
 import { Glyph } from "../../ui/icons";
 import { Cap, Chip } from "./primitives";
 import { QualityTileGlyph } from "./QualityTileGlyph";
+import { NumberControl } from "./NumberControl";
 import { Tooltip } from "./Tooltip";
 
 const PRESET_LABELS: Record<QualityProfileId, CopyKey> = {
   "720p30": "host.quality.light",
   "1080p30": "host.quality.hd",
   "1080p60": "host.quality.highFps",
+};
+
+const RESOLUTION_HINTS: Partial<Record<keyof typeof QUALITY_RESOLUTIONS, CopyKey>> = {
+  "1440p": "host.video.resolution1440p",
+  "2160p": "host.video.resolution2160p",
 };
 
 export function QualityPresets({ selected, limits = VIDEO_CAPTURE_LIMITS, disabled = false, busy = false, onSelect }: {
@@ -44,6 +50,15 @@ export function QualityPresets({ selected, limits = VIDEO_CAPTURE_LIMITS, disabl
   </div>;
 }
 
+export function PictureSettingsSummary({ value }: { value: QualityProfile }) {
+  const { t } = useCopy();
+  return <span className="lr-sharing-picture-summary" aria-label={t("host.settings.pictureLimits")}>
+    <span>{value.resolution.width} × {value.resolution.height}</span>
+    <span>{value.maxFramerate} fps</span>
+    <span>{value.maxBitrate / 1_000_000} Mbps</span>
+  </span>;
+}
+
 export function ResolutionControl({ value, limits, disabled, onChange }: {
   value: QualityResolution;
   limits: VideoCaptureLimits;
@@ -54,12 +69,12 @@ export function ResolutionControl({ value, limits, disabled, onChange }: {
   const controls = useRef<HTMLDivElement>(null);
   const [invalid, setInvalid] = useState(false);
   const errorId = useId();
-  useEffect(() => setInvalid(false), [value.width, value.height]);
   const axes = ["width", "height"] as const;
   const reset = (container: HTMLElement) => {
     setInvalid(false);
     for (const axis of axes) container.querySelector<HTMLInputElement>(`input[name="${axis}"]`)!.value = String(value[axis]);
   };
+  useEffect(() => { reset(controls.current!); }, [value.width, value.height]);
   const apply = (container: HTMLElement) => {
     const width = container.querySelector<HTMLInputElement>('input[name="width"]')!;
     const height = container.querySelector<HTMLInputElement>('input[name="height"]')!;
@@ -80,7 +95,8 @@ export function ResolutionControl({ value, limits, disabled, onChange }: {
       if (!event.currentTarget.contains(event.relatedTarget)) apply(event.currentTarget);
     }}
     onKeyDown={event => {
-      if (!(event.target instanceof HTMLInputElement) || (event.key !== "Enter" && event.key !== "Escape")) return;
+      if (event.defaultPrevented || event.nativeEvent.isComposing ||
+          !(event.target instanceof HTMLInputElement) || (event.key !== "Enter" && event.key !== "Escape")) return;
       event.preventDefault();
       event.stopPropagation();
       if (event.key === "Escape") reset(event.currentTarget);
@@ -92,7 +108,7 @@ export function ResolutionControl({ value, limits, disabled, onChange }: {
         width: String(limits.maxVideoResolution.width), height: String(limits.maxVideoResolution.height),
         pixels: limits.maxVideoPixels.toLocaleString("en-US"),
       })}>
-        <span className="lr-input lr-video-size" key={`${value.width}x${value.height}`}
+        <span className="lr-input lr-video-size"
           role="group" aria-label={t("host.advanced.resolution")}>
           {axes.map((axis, index) => <Fragment key={axis}>
             {index === 1 ? <span aria-hidden="true">×</span> : null}
@@ -114,7 +130,10 @@ export function ResolutionControl({ value, limits, disabled, onChange }: {
       {Object.entries(QUALITY_RESOLUTIONS).map(([label, resolution]) => <Chip key={label}
         selected={qualityResolutionEqual(value, resolution)}
         disabled={disabled || captureFramerateCeiling(resolution, limits) < MIN_VIDEO_FRAMERATE}
-        title={label} hint="hint-quality" onClick={() => {
+        title={label} hint="hint-quality"
+        hintText={t(RESOLUTION_HINTS[label as keyof typeof QUALITY_RESOLUTIONS] ?? "host.video.resolutionPreset", {
+          width: String(resolution.width), height: String(resolution.height),
+        })} onClick={() => {
           // Selecting even the current preset replaces an unsubmitted draft.
           reset(controls.current!);
           onChange(resolution);
@@ -128,57 +147,9 @@ const AUDIO_QUALITY_CAPTIONS: Record<ScreenAudioPreset, CopyKey> = {
   music: "host.advanced.audio.music",
   "very-high": "host.advanced.audio.veryHigh",
 };
-
-function QualityNumberControl({ value, min, max, step, unit, name, label, disabled, onChange, className, children }: {
-  value: number;
-  min: number;
-  max: number;
-  step: number;
-  unit: string;
-  name: string;
-  label: string;
-  disabled: boolean;
-  onChange: (value: number) => void;
-  className: string;
-  children: (input: ReactNode, select: (value: number) => void) => ReactNode;
-}) {
-  const { t } = useCopy();
-  const [invalid, setInvalid] = useState(false);
-  const errorId = useId();
-  const input = useRef<HTMLInputElement>(null);
-  useEffect(() => setInvalid(false), [value, min, max, step]);
-  const reset = () => { input.current!.value = String(value); setInvalid(false); };
-  const select = (next: number) => {
-    // A preset or slider replaces the draft, including a choice of the current value.
-    reset();
-    if (next !== value) onChange(next);
-  };
-  const number = <label className="lr-input lr-quality-number">
-    <input ref={input} type="number" inputMode={step < 1 ? "decimal" : "numeric"} name={name} key={value}
-      defaultValue={value} min={min} max={max} step={step} disabled={disabled} required aria-label={label}
-      aria-invalid={invalid || undefined} aria-describedby={invalid ? errorId : undefined}
-      onInput={() => setInvalid(false)}
-      onKeyDown={event => {
-        if (event.key !== "Enter" && event.key !== "Escape") return;
-        event.preventDefault();
-        event.stopPropagation();
-        if (event.key === "Escape") reset();
-        event.currentTarget.blur();
-      }} />
-    <span>{unit}</span>
-  </label>;
-  return <div className={className} onBlur={event => {
-    if (event.currentTarget.contains(event.relatedTarget)) return;
-    const field = input.current!;
-    const valid = field.validity.valid && Number.isFinite(field.valueAsNumber);
-    setInvalid(!valid);
-    if (valid && field.valueAsNumber !== value) onChange(field.valueAsNumber);
-  }}>{children(number, select)}
-    {invalid && <small id={errorId} className="lr-quality-validation" role="alert">{t("host.quality.invalidNumber", {
-      min: String(min), max: String(max), step: String(step), unit,
-    })}</small>}
-  </div>;
-}
+const VOICE_QUALITY_CAPTIONS: Record<ScreenAudioPreset, CopyKey> = {
+  saver: "voice.quality.saver", music: "voice.quality.standard", "very-high": "voice.quality.clear",
+};
 
 export function VideoRateControls({ value, limits, disabled, onChange }: {
   value: QualityProfile;
@@ -207,7 +178,7 @@ export function VideoRateControls({ value, limits, disabled, onChange }: {
       const commonValue = Math.min(sliderMax, Math.max(control.sliderMin,
         Math.round(control.value / control.sliderStep) * control.sliderStep));
       const custom = !hasCommonRange || control.value !== commonValue;
-      return <QualityNumberControl key={control.name} {...control}
+      return <NumberControl key={control.name} {...control}
         className="lr-quality-rate" label={t(control.label)}
         disabled={disabled || control.max < control.min} onChange={control.change}>
         {(input, select) => <>
@@ -227,8 +198,8 @@ export function VideoRateControls({ value, limits, disabled, onChange }: {
             {hasCommonRange ? <Tooltip kind={control.hint} text={vis ? undefined : t("host.video.returnCommonHint", {
               value: String(commonValue), unit: control.unit,
             })}>
-              <button type="button" className="lr-btn" disabled={disabled}
-                aria-label={`${t(control.label)} · ${t("host.video.returnCommonHint", { value: String(commonValue), unit: control.unit })}`}
+              <button type="button" className="lr-btn is-dense" disabled={disabled}
+                aria-label={`${t(control.label)}\n${t("host.video.returnCommonHint", { value: String(commonValue), unit: control.unit })}`}
                 onClick={event => {
                   const group = event.currentTarget.closest(".lr-quality-rate");
                   select(commonValue);
@@ -242,7 +213,7 @@ export function VideoRateControls({ value, limits, disabled, onChange }: {
             <input type="range" min={control.sliderMin} max={sliderMax} step={control.sliderStep}
               value={control.value} disabled={disabled}
               style={{ "--range-fill": `${100 * (control.value - control.sliderMin) / (sliderMax - control.sliderMin || 1)}%` } as CSSProperties}
-              aria-label={`${t(control.label)} · ${t("host.video.commonRange")}`}
+              aria-label={`${t(control.label)}\n${t("host.video.commonRange")}`}
               onChange={event => select(event.currentTarget.valueAsNumber)}
               onClick={event => select(event.currentTarget.valueAsNumber)} />
             <div className="lr-quality-range-labels" aria-hidden="true">
@@ -251,40 +222,44 @@ export function VideoRateControls({ value, limits, disabled, onChange }: {
             </div>
           </>}
         </>}
-      </QualityNumberControl>;
+      </NumberControl>;
     })}
   </div>;
 }
 
-export function AudioBitrateControl({ value, max, disabled, onChange }: {
+export function AudioBitrateControl({ value, max, disabled, onChange, purpose = "screen" }: {
   value: number;
   max: number;
   disabled: boolean;
   onChange: (bitrate: number) => void;
+  purpose?: "screen" | "voice";
 }) {
   const { t, vis } = useCopy();
-  return <QualityNumberControl value={value / 1_000} min={MIN_AUDIO_BITRATE / 1_000} max={max / 1_000} step={1}
-    name="audioBitrate" unit="kbps" label={t("host.advanced.audioBitrate")} className="lr-door-group lr-audio-quality"
+  const title = purpose === "voice" ? "voice.bitrate" : "host.advanced.audio";
+  const presets = purpose === "voice" ? { saver: 32_000, music: 64_000, "very-high": 96_000 } : SCREEN_AUDIO_BITRATES;
+  const captions = purpose === "voice" ? VOICE_QUALITY_CAPTIONS : AUDIO_QUALITY_CAPTIONS;
+  return <NumberControl value={value / 1_000} min={MIN_AUDIO_BITRATE / 1_000} max={max / 1_000} step={1}
+    name="audioBitrate" unit="kbps" label={t(purpose === "voice" ? "voice.bitrate" : "host.advanced.audioBitrate")} className="lr-door-group lr-audio-quality"
     disabled={disabled} onChange={kbps => onChange(kbps * 1_000)}>
     {(input, select) => <>
       <div className="lr-quality-heading">
-        <span className="lr-door-glyph"><Glyph name="speaker" size={19} /><Cap k="host.advanced.audio" /></span>
-        <Tooltip kind="hint-audio-quality" text={vis ? undefined : t("host.audio.bitrateHint", {
+        <span className="lr-door-glyph"><Glyph name={purpose === "voice" ? "microphone" : "speaker"} size={19} /><Cap k={title} /></span>
+        <Tooltip kind="hint-audio-quality" text={vis ? undefined : t(purpose === "voice" ? "voice.bitrateHint" : "host.audio.bitrateHint", {
           min: String(MIN_AUDIO_BITRATE / 1_000), max: String(max / 1_000),
         })}>{input}</Tooltip>
       </div>
-      <div className="lr-row-group" role="group" aria-label={t("host.advanced.audio")}>
+      <div className="lr-row-group" role="group" aria-label={t(title)}>
         {(Object.keys(SCREEN_AUDIO_BITRATES) as ScreenAudioPreset[]).map(preset => {
-          const bitrate = SCREEN_AUDIO_BITRATES[preset];
+          const bitrate = presets[preset];
           return <Chip key={preset} selected={value === bitrate} disabled={disabled || bitrate > max}
-            title={t("host.audio.title", { label: t(AUDIO_QUALITY_CAPTIONS[preset]), kbps: String(bitrate / 1_000) })}
+            title={t("host.audio.title", { label: t(captions[preset]), kbps: String(bitrate / 1_000) })}
             hint="hint-audio-quality" onClick={() => select(bitrate / 1_000)}>
-            <Cap k={AUDIO_QUALITY_CAPTIONS[preset]} /><small className="lr-audio-rate">{bitrate / 1_000}</small>
+            <Cap k={captions[preset]} /><small className="lr-audio-rate">{bitrate / 1_000}</small>
           </Chip>;
         })}
       </div>
     </>}
-  </QualityNumberControl>;
+  </NumberControl>;
 }
 
 export function PicturePreferenceControl({ value, disabled, onChange }: {
@@ -301,7 +276,7 @@ export function PicturePreferenceControl({ value, disabled, onChange }: {
     <div className="lr-row-group" role="group" aria-label={t("host.advanced.preference")}>
       {choices.map(choice => <Chip key={choice.value} name="degradationPreference" value={choice.value}
         selected={value === choice.value} disabled={disabled} onClick={() => onChange(choice.value)}
-        title={`${t(DEGRADATION_PREFERENCE_KEYS[choice.value])} · ${t(choice.hint)}`} hint={choice.comic}>
+        title={`${t(DEGRADATION_PREFERENCE_KEYS[choice.value])}\n${t(choice.hint)}`} hint={choice.comic}>
         <Glyph name={choice.icon} size={18} /><Cap k={DEGRADATION_PREFERENCE_KEYS[choice.value]} />
       </Chip>)}
     </div>

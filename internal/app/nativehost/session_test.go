@@ -8,15 +8,19 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/TNTcraftHIM/Piik/internal/app/mediaedge"
 	"github.com/TNTcraftHIM/Piik/internal/app/nativecapture"
+	"github.com/pion/webrtc/v4"
 )
 
 func TestMain(tests *testing.M) {
@@ -27,6 +31,16 @@ func TestMain(tests *testing.M) {
 				value, _ := strconv.Atoi(layer)
 				writeCaptureFixtureFrame(nativecapture.Frame{Kind: nativecapture.FrameLayerUnavailable, Layer: value, Data: []byte("fixture")})
 			}
+		}
+		if failure := os.Getenv("PIIK_CAPTURE_LIVE_FAILURE"); failure != "" {
+			if failure == "control" {
+				_ = os.Stdin.Close()
+				writeCaptureFixtureFrame(nativecapture.Frame{Kind: nativecapture.FrameBegin, Timestamp: time.Second, Duration: time.Second / 30})
+				// A final buffered frame can reach the reader before process exit is joined.
+				time.Sleep(50 * time.Millisecond)
+			}
+			_, _ = io.WriteString(os.Stderr, "stage=windows-runtime\nhresult=0x887a0005\ndetail=private capture detail\n")
+			os.Exit(2)
 		}
 		_, _ = io.Copy(io.Discard, os.Stdin)
 		os.Exit(0)
@@ -44,6 +58,153 @@ func TestMain(tests *testing.M) {
 		os.Exit(0)
 	}
 	os.Exit(tests.Run())
+}
+
+type retiringCapture struct {
+	processCapture
+	entered, release chan struct{}
+}
+
+type videoCaptureFunc struct {
+	processCapture
+	video func(context.Context, nativecapture.VideoOptions) (CaptureStream, error)
+}
+
+func (capture videoCaptureFunc) Video(ctx context.Context, options nativecapture.VideoOptions) (CaptureStream, error) {
+	return capture.video(ctx, options)
+}
+
+func (capture retiringCapture) Video(ctx context.Context, options nativecapture.VideoOptions) (CaptureStream, error) {
+	stream, err := capture.processCapture.Video(ctx, options)
+	if err != nil {
+		return nil, err
+	}
+	return &retiringCaptureStream{CaptureStream: stream, entered: capture.entered, release: capture.release}, nil
+}
+
+type retiringCaptureStream struct {
+	CaptureStream
+	entered, release chan struct{}
+	once             sync.Once
+}
+
+func (stream *retiringCaptureStream) Close() error {
+	stream.once.Do(func() { close(stream.entered) })
+	<-stream.release
+	return stream.CaptureStream.Close()
+}
+
+func TestCloseReleasesUpdateLockBeforeWaitingForCaptureRetirement(t *testing.T) {
+	t.Setenv("PIIK_NATIVEHOST_PIPE_FIXTURE", "audio-recovery")
+	t.Setenv("PIIK_VIDEO_START_GATE", filepath.Join(t.TempDir(), "video"))
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	video := nativecapture.VideoOptions{Codec: "vp8", Profile: audioRecoveryProfile(),
+		Target: nativecapture.CaptureTarget{Kind: "display", SourceID: "1", Title: "Fixture"}}
+	session, err := Start(ctx, Options{ShareID: "retiring-audio", Video: video,
+		Capture:      retiringCapture{processCapture{executable}, entered, release},
+		Profile:      QualityProfile{Video: video.Profile, AudioBitrate: 64_000},
+		AudioEnabled: true, MicrophoneMixing: true, EdgeCapacity: 1, BindAddress: "127.0.0.1:0"})
+	if err != nil {
+		resume()
+		t.Fatal(err)
+	}
+	defer func() { resume(); _ = session.Close() }()
+	closed := make(chan error, 1)
+	go func() { closed <- session.Close() }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("Close did not reach capture retirement")
+	}
+	// A startup worker awakened by active/cancellation may still need this lock
+	// before it can finish. Close cannot retain it while waiting for that worker.
+	if session.updateMu.TryLock() {
+		session.updateMu.Unlock()
+	} else {
+		t.Error("Close retained the update lock across blocking retirement")
+	}
+	resume()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("Close did not finish after capture retirement")
+	}
+}
+
+func TestEdgeReplacementFencesNativeControl(t *testing.T) {
+	engine, err := mediaedge.NewEngine(mediaedge.EngineOptions{BindAddress: "127.0.0.1:0", IncludeLoopback: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+	source, err := engine.NewSource("vp8", 1, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	if err = source.SetFormat(0, 320, 180); err != nil {
+		t.Fatal(err)
+	}
+	if err = source.ConfigureOutputs([]uint32{300_000}); err != nil {
+		t.Fatal(err)
+	}
+	events := make(chan Event, 64)
+	session := &Session{shareID: "share_12345678", engine: engine, source: source, ctx: t.Context(),
+		edges: make(map[string]*mediaedge.Edge), events: func(ctx context.Context, event Event) {
+			select {
+			case events <- event:
+			case <-ctx.Done():
+			}
+		}}
+	const connectionID = "connection_12345678"
+	if _, err = session.PrepareEdge(connectionID, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	old := session.edge(connectionID)
+	if err = old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var closed Event
+	var observations []Event
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	for closed.Current == nil {
+		select {
+		case event := <-events:
+			observations = append(observations, event)
+			if event.Type == "edge-state" && event.State == "closed" {
+				if event.Current == nil || !event.Current() {
+					t.Fatal("current transport failure lost its delivery authority")
+				}
+				closed = event
+			}
+		case <-deadline.C:
+			t.Fatal("edge did not emit its terminal state")
+		}
+	}
+	session.CloseEdge(connectionID)
+	if _, err = session.PrepareEdge(connectionID, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	defer session.CloseEdge(connectionID)
+	if session.edge(connectionID) == old {
+		t.Fatal("replacement reused the retired edge")
+	}
+	for _, event := range observations {
+		if event.Current == nil || event.Current() {
+			t.Fatal("same-ID replacement accepted a retired edge observation", event.Type)
+		}
+	}
 }
 
 func TestCaptureCommitWaitsForReaderMetadataOrTermination(t *testing.T) {
@@ -90,7 +251,7 @@ func TestCaptureCommitWaitsForReaderMetadataOrTermination(t *testing.T) {
 			go func() {
 				session.updateMu.Lock()
 				err := session.commitCapture(options, QualityProfile{Video: options.Profile, AudioBitrate: 64_000}, replacement,
-					CaptureState{AdapterIndex: &adapter, EncoderIndex: &encoder, unavailableLayers: []int{0}}, nil, false)
+					CaptureState{AdapterIndex: &adapter, EncoderIndex: &encoder, unavailableLayers: []int{0}}, nil, false, nil)
 				session.updateMu.Unlock()
 				committed <- err
 			}()
@@ -133,7 +294,7 @@ func TestCaptureCommitWaitsForReaderMetadataOrTermination(t *testing.T) {
 				check(err)
 				defer healthy.Close()
 				go func() {
-					committed <- session.commitCapture(options, session.profile, healthy, CaptureState{}, nil, false)
+					committed <- session.commitCapture(options, session.profile, healthy, CaptureState{}, nil, false, nil)
 				}()
 				select {
 				case <-replacement.Done():
@@ -154,7 +315,9 @@ func TestCaptureCommitWaitsForReaderMetadataOrTermination(t *testing.T) {
 				}
 				return
 			}
-			go session.run()
+			videoDone := make(chan error, 1)
+			go func() { videoDone <- session.runVideo() }()
+			go session.run(videoDone, nil)
 			closed := make(chan error, 1)
 			if mode == "closed" {
 				go func() { closed <- session.Close() }()
@@ -184,6 +347,304 @@ func TestCaptureCommitWaitsForReaderMetadataOrTermination(t *testing.T) {
 					}
 				case <-time.After(5 * time.Second):
 					t.Fatal("reader death did not end the share")
+				}
+			}
+		})
+	}
+}
+
+func TestCaptureFailurePreservesProcessCause(t *testing.T) {
+	for _, mode := range []string{"read", "control"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("PIIK_NATIVEHOST_PIPE_FIXTURE", "backend")
+			t.Setenv("PIIK_CAPTURE_LIVE_FAILURE", mode)
+			t.Setenv("PIIK_CAPTURE_STARTING", string(captureStatePayload(t,
+				`{"state":"starting","codec":"vp8","adapterIndex":0,"adapterName":"Fixture","adapterIdentity":"0:0","encoderName":"VP8","encoderIdentity":"vp8"}`)))
+			t.Setenv("PIIK_CAPTURE_ACTIVE", string(captureStatePayload(t, `{"state":"active","codec":"vp8","width":1280,"height":720,"fps":30}`)))
+			executable, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			options := nativecapture.VideoOptions{Target: nativecapture.CaptureTarget{Kind: "display", SourceID: "1", Title: "Fixture"}, Codec: "vp8",
+				Profile: nativecapture.VideoProfile{Width: 1280, Height: 720, Framerate: 30, Bitrate: 3_000_000, Preference: "balanced"}, OutputGroups: 4}
+			stream, err := nativecapture.StartVideo(t.Context(), executable, options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stream.Close()
+			engine, err := mediaedge.NewEngine(mediaedge.EngineOptions{BindAddress: "127.0.0.1:0", IncludeLoopback: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer engine.Close()
+			preparationFailed := errors.New("replacement could not start")
+			session := &Session{ctx: t.Context(), engine: engine, stream: stream, videoOptions: options,
+				capture: videoCaptureFunc{video: func(context.Context, nativecapture.VideoOptions) (CaptureStream, error) {
+					return nil, preparationFailed
+				}}, edgeCapacity: 4, ready: make(chan error, 1), events: func(context.Context, Event) {}}
+			err = session.runVideo()
+			if session.source != nil {
+				defer session.source.Close()
+			}
+			if err == nil || !strings.Contains(err.Error(), "windows-runtime") || !strings.Contains(err.Error(), "0x887a0005") || (mode == "read" && !errors.Is(err, io.EOF)) {
+				t.Fatalf("live capture lost its read/process failure: %v", err)
+			}
+			if mode == "control" && errors.Is(err, io.EOF) {
+				t.Fatal("control fixture ended through the reader instead of its closed input pipe")
+			}
+			failure := nativecapture.FailureDetails(err)
+			if failure == nil || failure.Stage != "windows-runtime" || failure.HRESULT != "0x887a0005" || failure.ExitCode != 2 {
+				t.Fatalf("failure event lost its typed helper codes: %+v", failure)
+			}
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 2 || strings.Contains(err.Error(), "private") {
+				t.Fatalf("live capture changed or exposed its process failure: %v", err)
+			}
+		})
+	}
+}
+
+func TestDeviceLossRecoversWithRetainedMedia(t *testing.T) {
+	for _, mode := range []string{"read", "control"} {
+		t.Run(mode, func(t *testing.T) {
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("PIIK_NATIVEHOST_PIPE_FIXTURE", "audio-recovery")
+			failure := filepath.Join(t.TempDir(), "device-failure")
+			t.Setenv("PIIK_VIDEO_DEVICE_FAILURE", failure)
+			if mode == "control" {
+				t.Setenv("PIIK_VIDEO_DEVICE_CONTROL", "1")
+			}
+			executable, err := os.Executable()
+			check(err)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			events := make(chan Event, 64)
+			var active atomic.Uint32
+			video := nativecapture.VideoOptions{Codec: "vp8", Profile: audioRecoveryProfile(),
+				Target: nativecapture.CaptureTarget{Kind: "display", SourceID: "1", Title: "Device fixture"}}
+			session, err := Start(ctx, Options{ShareID: "device-recovery", CaptureProcess: executable,
+				Video: video, Profile: QualityProfile{Video: video.Profile, AudioBitrate: 64_000},
+				AudioEnabled: true, EdgeCapacity: 1, BindAddress: "127.0.0.1:0", Events: func(_ context.Context, event Event) {
+					if event.Type == "capture-state" && event.State == "active" {
+						active.Add(1)
+					}
+					select {
+					case events <- event:
+					case <-ctx.Done():
+					}
+				}})
+			check(err)
+			defer session.Close()
+			settings := webrtc.SettingEngine{}
+			settings.SetIncludeLoopbackCandidate(true)
+			settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
+			receiver, err := webrtc.NewAPI(webrtc.WithSettingEngine(settings)).NewPeerConnection(webrtc.Configuration{})
+			check(err)
+			defer receiver.Close()
+			var audioPackets, videoPackets, videoTracks atomic.Uint32
+			var clockBroken atomic.Bool
+			receiver.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+				videoTrack := track.Kind() == webrtc.RTPCodecTypeVideo
+				if videoTrack {
+					videoTracks.Add(1)
+				}
+				var previous uint32
+				for {
+					packet, _, err := track.ReadRTP()
+					if err != nil {
+						return
+					}
+					if videoTrack {
+						if previous != 0 && int32(packet.Timestamp-previous) <= 0 {
+							clockBroken.Store(true)
+						}
+						previous = packet.Timestamp
+						videoPackets.Add(1)
+					} else {
+						audioPackets.Add(1)
+					}
+				}
+			})
+			offer, err := session.PrepareLocalEdge("device-edge", "device-offer", false)
+			check(err)
+			check(receiver.SetRemoteDescription(offer))
+			for _, transceiver := range receiver.GetTransceivers() {
+				if transceiver.Kind() != webrtc.RTPCodecTypeAudio {
+					continue
+				}
+				for _, codec := range transceiver.Receiver().GetParameters().Codecs {
+					if codec.MimeType == webrtc.MimeTypeOpus {
+						codec.SDPFmtpLine = "stereo=1;maxaveragebitrate=510000"
+						check(transceiver.SetCodecPreferences([]webrtc.RTPCodecParameters{codec}))
+						break
+					}
+				}
+			}
+			go func() {
+				for {
+					select {
+					case event := <-events:
+						if event.Type == "edge-candidate" && event.Candidate != nil {
+							_ = receiver.AddICECandidate(*event.Candidate)
+						}
+					case <-ctx.Done():
+						return
+					}
+				}
+			}()
+			gathered := webrtc.GatheringCompletePromise(receiver)
+			answer, err := receiver.CreateAnswer(nil)
+			check(err)
+			check(receiver.SetLocalDescription(answer))
+			select {
+			case <-gathered:
+			case <-ctx.Done():
+				t.Fatal("receiver gathering timed out")
+			}
+			check(session.SetAnswer("device-edge", *receiver.LocalDescription(), "device-offer"))
+			wait := func(condition func() bool, label string) {
+				t.Helper()
+				for !condition() {
+					select {
+					case <-ctx.Done():
+						t.Fatal(label)
+					case <-session.Done():
+						t.Fatal("share ended during", label)
+					case <-time.After(10 * time.Millisecond):
+					}
+				}
+			}
+			wait(func() bool { return audioPackets.Load() >= 3 && videoPackets.Load() >= 3 }, "initial media")
+			stream, audioStream := session.currentStream(), session.currentAudioStream()
+			source, audioSource, edge := session.source, session.audioSource, session.edge("device-edge")
+			session.mu.Lock()
+			selectedOptions := session.videoOptions
+			session.mu.Unlock()
+			beforeAudio := audioPackets.Load()
+			check(os.WriteFile(failure, nil, 0600))
+			wait(func() bool { return active.Load() >= 2 }, "replacement installation")
+			afterVideo := videoPackets.Load()
+			wait(func() bool { return audioPackets.Load() >= beforeAudio+5 && videoPackets.Load() >= afterVideo+5 }, "media after device recovery")
+			if session.currentStream() == stream || session.currentAudioStream() != audioStream || session.source != source ||
+				session.audioSource != audioSource || session.edge("device-edge") != edge || videoTracks.Load() != 1 || clockBroken.Load() {
+				t.Fatal("device recovery replaced media owners or reset the receiver clock")
+			}
+			session.mu.Lock()
+			actualOptions := session.videoOptions
+			session.mu.Unlock()
+			if actualOptions != selectedOptions {
+				t.Fatal("recovery changed capture source/profile/backend")
+			}
+		})
+	}
+}
+
+func TestDeviceLossRecoveryYieldsToCaptureOperations(t *testing.T) {
+	for _, mode := range []string{"profile", "stop"} {
+		t.Run(mode, func(t *testing.T) {
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("PIIK_NATIVEHOST_PIPE_FIXTURE", "audio-recovery")
+			failure := filepath.Join(t.TempDir(), "device-failure")
+			t.Setenv("PIIK_VIDEO_DEVICE_FAILURE", failure)
+			executable, err := os.Executable()
+			check(err)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			entered, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			var starts atomic.Uint32
+			capture := videoCaptureFunc{processCapture: processCapture{executable}}
+			capture.video = func(ctx context.Context, options nativecapture.VideoOptions) (CaptureStream, error) {
+				if starts.Add(1) == 2 {
+					close(entered)
+					defer close(finished)
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				return capture.processCapture.Video(ctx, options)
+			}
+			recovering := make(chan struct{}, 1)
+			previousLog := slog.Default()
+			defer slog.SetDefault(previousLog)
+			slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug,
+				ReplaceAttr: func(_ []string, attr slog.Attr) slog.Attr {
+					if attr.Key == "event" && attr.Value.String() == "capture-device-recovering" {
+						select {
+						case recovering <- struct{}{}:
+						default:
+						}
+					}
+					return attr
+				}})))
+			video := nativecapture.VideoOptions{Codec: "vp8", Profile: audioRecoveryProfile(),
+				Target: nativecapture.CaptureTarget{Kind: "display", SourceID: "1", Title: "Operation fixture"}}
+			session, err := Start(ctx, Options{ShareID: "device-operation", Capture: capture,
+				Video: video, Profile: QualityProfile{Video: video.Profile, AudioBitrate: 64_000}, EdgeCapacity: 1, BindAddress: "127.0.0.1:0"})
+			check(err)
+			defer session.Close()
+			completed := make(chan error, 1)
+			next := QualityProfile{Video: video.Profile, AudioBitrate: 64_000}
+			next.Video.Width, next.Video.Height = 640, 360
+			if mode == "profile" {
+				go func() { completed <- session.UpdateProfile(next) }()
+				select {
+				case <-entered:
+				case <-ctx.Done():
+					t.Fatal("profile preparation did not start")
+				}
+			}
+			check(os.WriteFile(failure, nil, 0600))
+			select {
+			case <-recovering:
+			case <-ctx.Done():
+				t.Fatal("reader did not identify device loss")
+			}
+			if mode == "stop" {
+				select {
+				case <-entered:
+				case <-ctx.Done():
+					t.Fatal("recovery preparation did not start")
+				}
+				go func() { completed <- session.Close() }()
+			} else {
+				unblock()
+			}
+			select {
+			case err := <-completed:
+				check(err)
+			case <-ctx.Done():
+				t.Fatal("capture operation deadlocked with its reader")
+			}
+			select {
+			case <-finished:
+			default:
+				t.Fatal("capture operation returned before preparation retired")
+			}
+			if starts.Load() != 2 {
+				t.Fatal("recovery replaced a newer user operation")
+			}
+			if mode == "profile" {
+				if session.profile != next || session.videoOptions.Profile != next.Video {
+					t.Fatal("recovery overwrote the user's profile")
+				}
+				select {
+				case <-session.Done():
+					t.Fatal("profile update ended the share")
+				default:
 				}
 			}
 		})
@@ -275,7 +736,7 @@ func TestCaptureFailureBelongsToSelectedStream(t *testing.T) {
 			committed := make(chan error, 1)
 			if replace {
 				go func() {
-					committed <- session.commitCapture(options, QualityProfile{Video: options.Profile}, replacement, CaptureState{}, nil, false)
+					committed <- session.commitCapture(options, QualityProfile{Video: options.Profile}, replacement, CaptureState{}, nil, false, nil)
 				}()
 				deadline := time.Now().Add(5 * time.Second)
 				for session.currentStream() != replacement {
@@ -306,12 +767,57 @@ func TestCaptureFailureBelongsToSelectedStream(t *testing.T) {
 	}
 }
 
-func TestCaptureProfileRetainsSelectedBackendFromStarting(t *testing.T) {
+func TestPreparedCaptureOutlivesItsPermissionOperation(t *testing.T) {
+	t.Setenv("PIIK_NATIVEHOST_PIPE_FIXTURE", "backend")
+	t.Setenv("PIIK_CAPTURE_STARTING", string(captureStatePayload(t,
+		`{"state":"starting","codec":"vp8","adapterIndex":0,"adapterName":"Fixture","adapterIdentity":"0:0","encoderName":"VP8","encoderIdentity":"vp8"}`)))
+	t.Setenv("PIIK_CAPTURE_ACTIVE", string(captureStatePayload(t, `{"state":"active","codec":"vp8","width":1280,"height":720,"fps":30}`)))
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	shareContext, stopShare := context.WithCancel(t.Context())
+	defer stopShare()
+	operationContext, finishOperation := context.WithCancel(shareContext)
+	defer finishOperation()
+	session := &Session{ctx: shareContext, capture: processCapture{executable}, edgeCapacity: 4}
+	stream, _, err := session.prepareVideo(operationContext, nativecapture.VideoOptions{
+		Target: nativecapture.CaptureTarget{Kind: "display", SourceID: "1", Title: "Fixture"}, Codec: "vp8",
+		Profile: nativecapture.VideoProfile{Width: 1280, Height: 720, Framerate: 30, Bitrate: 3_000_000, Preference: "balanced"},
+	}, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	finishOperation()
+	select {
+	case <-stream.(*nativecapture.Stream).Done():
+		t.Fatal("finishing permission preparation stopped its accepted picture")
+	case <-time.After(250 * time.Millisecond):
+	}
+	stopShare()
+	select {
+	case <-stream.(*nativecapture.Stream).Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("capture outlived its owning share")
+	}
+}
+
+func TestCaptureProfileRetainsSelectedBackendAndFittedSize(t *testing.T) {
 	t.Setenv("PIIK_NATIVEHOST_PIPE_FIXTURE", "backend")
 	t.Setenv("PIIK_CAPTURE_STARTING", string(captureStatePayload(t,
 		`{"state":"starting","hardwareOnly":true,"codec":"h264","adapterIndex":1,"adapterName":"GPU","adapterIdentity":"0:1","encoderIndex":2,"encoderName":"H264","encoderIdentity":"encoder"}`)))
-	t.Setenv("PIIK_CAPTURE_ACTIVE", string(captureStatePayload(t,
-		`{"state":"active","hardwareOnly":true,"codec":"h264","profileLevelId":"42c01f","width":1280,"height":720,"fps":30}`)))
+	var active CaptureState
+	if err := json.Unmarshal(captureStatePayload(t,
+		`{"state":"active","hardwareOnly":true,"codec":"h264","profileLevelId":"42c01f","width":1280,"height":720,"fps":30}`), &active); err != nil {
+		t.Fatal(err)
+	}
+	active.Width, active.Height = 640, 480
+	payload, err := json.Marshal(active)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PIIK_CAPTURE_ACTIVE", string(payload))
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -339,6 +845,9 @@ func TestCaptureProfileRetainsSelectedBackendFromStarting(t *testing.T) {
 			}
 			if state.AdapterIndex == nil || *state.AdapterIndex != 1 || state.EncoderIndex == nil || *state.EncoderIndex != 2 {
 				t.Fatalf("active profile lost the actual hardware selection: %+v", state)
+			}
+			if state.Width != 640 || state.Height != 480 {
+				t.Fatalf("active profile lost the actual fitted size: %+v", state)
 			}
 			var unavailable []int
 			if failed != "" {
@@ -451,11 +960,11 @@ func TestCaptureStateUsesOriginalSlotAndBoundsPhysicalGroups(t *testing.T) {
 	if err != nil || len(state.Outputs) != 6 || state.Outputs[5] != state.Outputs[0] {
 		t.Fatalf("independent output groups = %+v, %v", state, err)
 	}
-	wrongOriginal := state
-	wrongOriginal.Width = state.Outputs[5].Width
+	oversized := state
+	oversized.Width = state.Outputs[1].Width + 2
 	tooMany := state
 	tooMany.Outputs = append(tooMany.Outputs, tooMany.Outputs[0])
-	for _, invalid := range []CaptureState{wrongOriginal, tooMany} {
+	for _, invalid := range []CaptureState{oversized, tooMany} {
 		payload, err := json.Marshal(invalid)
 		if err != nil {
 			t.Fatal(err)

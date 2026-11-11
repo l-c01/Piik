@@ -2,7 +2,6 @@ package mediaedge
 
 import (
 	"errors"
-	"io"
 	"log/slog"
 	"slices"
 	"strconv"
@@ -12,6 +11,7 @@ import (
 	"github.com/TNTcraftHIM/Piik/internal/app/nativeaudio"
 	"github.com/TNTcraftHIM/Piik/internal/app/nativecapture"
 	"github.com/TNTcraftHIM/Piik/internal/media/forwarding"
+	"github.com/TNTcraftHIM/Piik/internal/media/inputroute"
 	"github.com/pion/rtcp"
 	"github.com/pion/sdp/v3"
 	"github.com/pion/webrtc/v4"
@@ -20,7 +20,10 @@ import (
 type ReceiverEvents struct {
 	// The final consumer must check current again after any event queues.
 	LocalCandidate  func(candidate *webrtc.ICECandidateInit, current func() bool)
-	ConnectionState func(state webrtc.PeerConnectionState, pair *SelectedPair, current func() bool)
+	ConnectionState func(state webrtc.PeerConnectionState, pair *SelectedPair, isCurrentState func(webrtc.PeerConnectionState) bool)
+	DataChannel     func(*webrtc.DataChannel)
+	// Bound before SDP starts the transport; runs in Pion's ordered ICE observer.
+	InputTransportAvailable func(bool)
 }
 
 type ReceiverOptions struct {
@@ -90,6 +93,9 @@ func (engine *Engine) NewReceiver(options ReceiverOptions) (_ *Receiver, _ webrt
 	if err != nil {
 		return nil, webrtc.SessionDescription{}, err
 	}
+	if options.Events.InputTransportAvailable != nil {
+		inputroute.ObserveTransport(connection.SCTP().Transport().ICETransport(), options.Events.InputTransportAvailable)
+	}
 	if err = connection.SetRemoteDescription(options.Offer); err != nil {
 		_ = connection.Close()
 		return nil, webrtc.SessionDescription{}, err
@@ -124,6 +130,17 @@ func (engine *Engine) NewReceiver(options ReceiverOptions) (_ *Receiver, _ webrt
 		_ = connection.Close()
 		return nil, webrtc.SessionDescription{}, err
 	}
+	// Install before OnTrack can feed the source. Only the received original
+	// requests upstream repair; derived outputs keep their existing recovery.
+	receiver.source.writeNACK = func(nack *rtcp.TransportLayerNack) {
+		receiver.mu.Lock()
+		ssrc, closed := receiver.videoSSRC, receiver.closed
+		receiver.mu.Unlock()
+		if !closed && ssrc != 0 {
+			nack.MediaSSRC = uint32(ssrc)
+			_ = connection.WriteRTCP([]rtcp.Packet{nack})
+		}
+	}
 	if hasAudio {
 		receiver.audioSource, err = engine.NewRelayedAudioSource(options.EdgeCapacity)
 		if err != nil {
@@ -141,15 +158,24 @@ func (engine *Engine) NewReceiver(options ReceiverOptions) (_ *Receiver, _ webrt
 		}
 	})
 	connection.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		isCurrentState := func(expected webrtc.PeerConnectionState) bool {
+			return receiver.active() && connection.ConnectionState() == expected
+		}
 		if !receiver.active() {
 			return
+		}
+		if state == webrtc.PeerConnectionStateConnected && isCurrentState(state) {
+			// A retained source can have lost a frame's dependencies while ICE
+			// restarted. Refresh it when transport resumes, before downstream
+			// decoders have to exhaust NACK repair and request their own key.
+			receiver.RequestKeyFrame()
 		}
 		debug := slog.Default().Enabled(engine.ctx, slog.LevelDebug)
 		if debug {
 			slog.Debug("piik-client", "event", "media-connection-state", "direction", "inbound", "state", state.String())
 		}
 		var selected *SelectedPair
-		if state == webrtc.PeerConnectionStateConnected && (receiver.events.ConnectionState != nil || debug) {
+		if state == webrtc.PeerConnectionStateConnected && isCurrentState(state) && (receiver.events.ConnectionState != nil || debug) {
 			if pair, pairErr := receiver.SelectedPair(); pairErr == nil {
 				selected = &pair
 				if debug {
@@ -159,13 +185,16 @@ func (engine *Engine) NewReceiver(options ReceiverOptions) (_ *Receiver, _ webrt
 			}
 		}
 		if receiver.events.ConnectionState != nil {
-			receiver.events.ConnectionState(state, selected, receiver.active)
+			receiver.events.ConnectionState(state, selected, isCurrentState)
 		}
 	})
 	connection.OnTrack(func(track *webrtc.TrackRemote, rtpReceiver *webrtc.RTPReceiver) {
 		go receiver.readRTCP(track, rtpReceiver)
 		receiver.consumeTrack(track, rtpReceiver)
 	})
+	if options.Events.DataChannel != nil {
+		connection.OnDataChannel(options.Events.DataChannel)
+	}
 	answer, err := receiver.createAnswer()
 	if err != nil {
 		_ = receiver.Close()
@@ -216,6 +245,10 @@ func (receiver *Receiver) Renegotiate(offer webrtc.SessionDescription, servers [
 }
 
 func (receiver *Receiver) beginGathering() {
+	parameters, err := receiver.connection.SCTP().Transport().ICETransport().GetLocalParameters()
+	if err != nil {
+		return
+	}
 	// Serialize candidate delivery with collector replacement, without holding
 	// the receiver state lock across the caller's event delivery.
 	receiver.candidateMu.Lock()
@@ -232,7 +265,7 @@ func (receiver *Receiver) beginGathering() {
 		defer receiver.mu.Unlock()
 		return !receiver.closed && receiver.localCandidates == gathering
 	}
-	gathering = newLocalCandidateGathering(receiver.socket, receiver.iceServers, receiver.prepareMapping,
+	gathering = newLocalCandidateGathering(receiver.socket, receiver.iceServers, receiver.prepareMapping, parameters.UsernameFragment,
 		func(candidate *webrtc.ICECandidateInit) {
 			receiver.candidateMu.Lock()
 			defer receiver.candidateMu.Unlock()
@@ -282,10 +315,14 @@ func (receiver *Receiver) createAnswer() (webrtc.SessionDescription, error) {
 	if err = receiver.connection.SetLocalDescription(answer); err != nil {
 		return webrtc.SessionDescription{}, err
 	}
-	if receiver.connection.LocalDescription() == nil {
+	local := receiver.connection.LocalDescription()
+	if local == nil {
 		return webrtc.SessionDescription{}, errors.New("native media receiver produced no SDP answer")
 	}
-	return *receiver.connection.LocalDescription(), nil
+	// This is a trickled answer: Pion can finish before the extra STUN/mapping
+	// observations. Only the merged collector may announce their completion.
+	return webrtc.SessionDescription{Type: local.Type,
+		SDP: strings.ReplaceAll(local.SDP, "a=end-of-candidates\r\n", "")}, nil
 }
 
 func (receiver *Receiver) AddRemoteCandidate(candidate *webrtc.ICECandidateInit) error {
@@ -302,7 +339,7 @@ func (receiver *Receiver) AddRemoteCandidate(candidate *webrtc.ICECandidateInit)
 		return nil
 	}
 	receiver.mu.Unlock()
-	_ = receiver.connection.AddICECandidate(value)
+	_ = forwarding.AddICECandidate(receiver.connection, value)
 	return nil
 }
 
@@ -374,9 +411,6 @@ func (receiver *Receiver) consumeTrack(track *webrtc.TrackRemote, _ *webrtc.RTPR
 		for {
 			packet, _, err := forwarding.ReadRTP(track)
 			if err != nil {
-				if !errors.Is(err, io.EOF) {
-					return
-				}
 				return
 			}
 			// Pion completes all bindings; each edge owns its write failure.

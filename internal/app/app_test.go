@@ -14,15 +14,19 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/TNTcraftHIM/Piik/internal/app/buildinfo"
 	appconfig "github.com/TNTcraftHIM/Piik/internal/app/config"
 	"github.com/TNTcraftHIM/Piik/internal/app/lan"
+	"github.com/TNTcraftHIM/Piik/internal/app/launcher"
 	"github.com/TNTcraftHIM/Piik/internal/app/loopback"
 	serverconfig "github.com/TNTcraftHIM/Piik/internal/server/config"
 )
@@ -307,9 +311,97 @@ func TestLauncherRetainsItsRuntimeFailureDuringCancellation(t *testing.T) {
 	}
 }
 
+func TestLauncherRetriesARetiredFailureWithoutReplacingAReadyRoom(t *testing.T) {
+	t.Setenv("PIIK_APP_TUNNEL_FIXTURE", "ready")
+	t.Setenv("PIIK_APP_TUNNEL_STARTED", filepath.Join(t.TempDir(), "started"))
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	occupied, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	port := occupied.Addr().(*net.TCPAddr).Port
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	control, err := loopback.Start(ctx, loopback.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer control.Close()
+	configPath := filepath.Join(t.TempDir(), "client.json")
+	config, err := appconfig.LoadOrCreate(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.SetApprovedSites([]string{"https://site.example"})
+	opened := make(chan string, 1)
+	console := newConsole(cancel, true)
+	console.openURL = func(target string) error { opened <- target; return nil }
+	done := make(chan error, 1)
+	go func() {
+		done <- runLauncher(ctx, Options{Port: port, console: console, TunnelProcess: executable},
+			configPath, config, control, func(*Options, appconfig.Config) error { return nil })
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("retried room exit retained an obsolete failure: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("retried launcher did not retire")
+		}
+	})
+	var target string
+	select {
+	case target = <-opened:
+	case <-time.After(2 * time.Second):
+		t.Fatal("launcher did not open")
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	endpoint := strings.TrimSuffix(target, "/client") + "/api/client-launcher/launch"
+	post := func() *http.Response {
+		t.Helper()
+		response, err := postLocalLauncher(client, endpoint, "application/json", strings.NewReader(`{"mode":"link","language":"en"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { response.Body.Close() })
+		return response
+	}
+	if response := post(); response.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("occupied port startup = %d", response.StatusCode)
+	}
+	if err := occupied.Close(); err != nil {
+		t.Fatal(err)
+	}
+	response := post()
+	var ready struct{ Target string }
+	if err := json.NewDecoder(response.Body).Decode(&ready); err != nil || response.StatusCode != http.StatusOK || ready.Target == "" {
+		t.Fatalf("retry did not become ready: %d %+v %v", response.StatusCode, ready, err)
+	}
+	response = post()
+	var reopened struct{ Target string }
+	if err := json.NewDecoder(response.Body).Decode(&reopened); err != nil || response.StatusCode != http.StatusOK || reopened.Target != ready.Target {
+		t.Fatalf("reentry replaced the ready room: %d %+v %v", response.StatusCode, reopened, err)
+	}
+	response, err = client.Get(fmt.Sprintf("http://127.0.0.1:%d/healthz", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("launcher reopening retired the ready room = %d", response.StatusCode)
+	}
+}
+
 func TestHungBrowserHandoffDoesNotBlockLauncherOrSiteExit(t *testing.T) {
 	t.Setenv("TERM", "dumb")
-	for _, mode := range []string{"launcher", "site"} {
+	for _, mode := range []string{"launcher", "site", "starred-site", "starred-second-site", "revoked-site"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -327,6 +419,20 @@ func TestHungBrowserHandoffDoesNotBlockLauncherOrSiteExit(t *testing.T) {
 			config, err := appconfig.LoadOrCreate(configPath)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if mode == "starred-site" || mode == "revoked-site" {
+				if err := launcher.SaveStartupSite(configPath, "https://share.example"); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "starred-site" {
+					config.Site = "https://share.example"
+				}
+			}
+			if mode == "starred-second-site" {
+				config.SetApprovedSites([]string{"https://first.example", "https://share.example"})
+				if err := launcher.SaveStartupSite(configPath, "https://share.example"); err != nil {
+					t.Fatal(err)
+				}
 			}
 			done := make(chan error, 1)
 			go func() {
@@ -348,6 +454,27 @@ func TestHungBrowserHandoffDoesNotBlockLauncherOrSiteExit(t *testing.T) {
 			console.mu.Unlock()
 			if model.view.entry == "" {
 				t.Fatal("manual entry was not available while browser opening hung")
+			}
+			if mode == "site" || mode == "starred-site" || mode == "starred-second-site" {
+				if model.view.entry != launcher.EntryURL("https://share.example", control.Endpoint().Port) {
+					t.Fatalf("App did not open the selected Site: %s", model.view.entry)
+				}
+				response, err := http.Get(strings.TrimSuffix(model.launcher, "/client") + "/api/client-launcher")
+				if err != nil {
+					t.Fatalf("launcher management is unavailable: %v", err)
+				}
+				var state struct {
+					ControlPort int `json:"controlPort"`
+				}
+				if err := json.NewDecoder(response.Body).Decode(&state); err != nil || state.ControlPort != control.Endpoint().Port {
+					t.Fatalf("launcher selected another App runtime: %+v, %v", state, err)
+				}
+				response.Body.Close()
+				if response.StatusCode != http.StatusOK {
+					t.Fatal("Site entry lost access to the launcher")
+				}
+			} else if !strings.HasSuffix(model.view.entry, "/client") {
+				t.Fatalf("App did not preserve launcher entry: %s", model.view.entry)
 			}
 			for range 5 {
 				_, command := model.Update(tea.KeyPressMsg{Code: 'o'})
@@ -437,17 +564,17 @@ func TestBrowserOpenFailureKeepsTheAppAvailable(t *testing.T) {
 				origin := strings.TrimSuffix(view.entry, "/client")
 
 				response, err := postLocalLauncher(client, origin+"/api/client-launcher/site", "application/json",
-					strings.NewReader(`{"site":"https://share.example","expectedSite":""}`))
+					strings.NewReader(`{"site":"https://share.example","allowed":true}`))
 				if err != nil {
 					t.Fatal(err)
 				}
 				defer response.Body.Close()
-				var result struct{ Site string }
-				if json.NewDecoder(response.Body).Decode(&result) != nil || response.StatusCode != http.StatusOK || result.Site != "https://share.example" {
-					t.Fatalf("manual approval failed: status=%d, site=%q", response.StatusCode, result.Site)
+				var result struct{ Sites []string }
+				if json.NewDecoder(response.Body).Decode(&result) != nil || response.StatusCode != http.StatusOK || strings.Join(result.Sites, ",") != "https://share.example" {
+					t.Fatalf("manual approval failed: status=%d, site=%q", response.StatusCode, result.Sites)
 				}
 				saved, err := appconfig.LoadOrCreate(configPath)
-				if err != nil || saved.Site != result.Site {
+				if err != nil || saved.Site != strings.Join(result.Sites, ",") {
 					t.Fatalf("approval was not saved: %v", err)
 				}
 
@@ -464,7 +591,7 @@ func TestSavedSiteAllowsBrowserOriginAtNativeControl(t *testing.T) {
 	} {
 		t.Run(site.input, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "client.json")
-			payload := fmt.Sprintf(`{"version":1,"localAccessPassword":"","site":%q}`, site.input)
+			payload := fmt.Sprintf(`{"version":1,"localAccessPassword":"","site":%q,"sites":["https://second.example"]}`, site.input)
 			if err := os.WriteFile(path, []byte(payload), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -473,7 +600,7 @@ func TestSavedSiteAllowsBrowserOriginAtNativeControl(t *testing.T) {
 				t.Fatal(err)
 			}
 			control, err := loopback.Start(t.Context(), loopback.Options{
-				AllowedOrigins: allowedOrigins(configuration.Site, 8787),
+				AllowedOrigins: allowedOrigins(configuration.ApprovedSites(), 8787),
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -486,6 +613,7 @@ func TestSavedSiteAllowsBrowserOriginAtNativeControl(t *testing.T) {
 			}{
 				{http.MethodOptions, site.origin, http.StatusNoContent},
 				{http.MethodGet, site.origin, http.StatusOK},
+				{http.MethodGet, "https://second.example", http.StatusOK},
 				{http.MethodOptions, "https://other.example", http.StatusForbidden},
 			} {
 				request, err := http.NewRequest(probe.method, control.Endpoint().URL+"/health", nil)
@@ -540,10 +668,10 @@ func TestLocalLaunchRevalidatesTheChosenLANAddress(t *testing.T) {
 }
 
 func TestAppLaunchURLMarksThePageWithoutChangingOrigin(t *testing.T) {
-	value := launchURL("https://share.example/")
+	value := launcher.EntryURL("https://share.example/", loopback.DefaultPortStart)
 	parsed, err := url.Parse(value)
 	if err != nil || parsed.Scheme != "https" || parsed.Host != "share.example" ||
-		parsed.RawQuery != "" {
+		parsed.Query().Get("piik-client-port") != strconv.Itoa(loopback.DefaultPortStart) {
 		t.Fatalf("launch URL = %q, %v", value, err)
 	}
 	fragment, err := url.ParseQuery(parsed.EscapedFragment())
@@ -589,7 +717,7 @@ func TestAppDiagnosticsUseFilesOnlyWhenEnabled(t *testing.T) {
 			continue
 		}
 		if readErr != nil || !strings.Contains(string(content), `"event":"start"`) ||
-			!strings.Contains(string(content), `"version":"`+buildVersion()+`"`) ||
+			!strings.Contains(string(content), `"version":"`+buildinfo.Version()+`"`) ||
 			!strings.Contains(string(content), `"revision":`) ||
 			!strings.Contains(string(content), `"event":"stopped","failed":true`) {
 			t.Fatalf("missing file lifecycle events: %s, %v", content, readErr)
@@ -648,7 +776,10 @@ func TestMissingCaptureKeepsViewerControlAvailable(t *testing.T) {
 	if native.capabilities.Video || native.capabilities.HardwareH264 {
 		t.Fatalf("missing native capture = %+v", native)
 	}
-	control := native.controlFactory()()
+	if !native.capabilities.ReceiverReuse || native.capabilities.MaxRelayChildren != 20 {
+		t.Fatalf("missing capture lost native receiver capability: %+v", native.capabilities)
+	}
+	control := native.controlFactory(nil)()
 	if control == nil {
 		t.Fatal("missing capture disabled the native Viewer control")
 	}
@@ -664,9 +795,9 @@ func TestFailedCaptureProbeRetainsItsCause(t *testing.T) {
 }
 
 func TestLaunchURLPreservesLocalAccessInsideThePrivateFragment(t *testing.T) {
-	value := launchURL("http://localhost:8787/#client-access=secret")
+	value := launcher.EntryURL("http://localhost:8787/#client-access=secret", loopback.DefaultPortStart)
 	parsed, err := url.Parse(value)
-	if err != nil || parsed.RawQuery != "" {
+	if err != nil || parsed.Query().Get("piik-client-port") != strconv.Itoa(loopback.DefaultPortStart) {
 		t.Fatalf("local native launch URL = %q, %v", value, err)
 	}
 	fragment, err := url.ParseQuery(parsed.EscapedFragment())
@@ -679,13 +810,15 @@ func TestLaunchURLPreservesLocalAccessInsideThePrivateFragment(t *testing.T) {
 func TestLaunchURLEncodesAndClearsOptionalLocalAccess(t *testing.T) {
 	for _, password := range []string{"x", "好", " ", "+", "%", "#&?=", " 中文 a+b&c?d=e% "} {
 		t.Run(password, func(t *testing.T) {
-			value := launchURLWithLocalAccess(
+			value := launcher.LocalEntryURL(
 				"http://localhost:8787/?retained=query#retained=a%2Bb%25&client-access=old&piik-lang=zh&piik-mode=text&piik-theme=dark",
 				password,
+				loopback.DefaultPortStart,
 			)
-			for _, target := range []string{value, launchURL(value)} {
+			for _, target := range []string{value, launcher.EntryURL(value, loopback.DefaultPortStart)} {
 				parsed, err := url.Parse(target)
-				if err != nil || parsed.RawQuery != "retained=query" {
+				if err != nil || parsed.Query().Get("retained") != "query" ||
+					parsed.Query().Get("piik-client-port") != strconv.Itoa(loopback.DefaultPortStart) {
 					t.Fatalf("local launch URL = %q, %v", target, err)
 				}
 				// location.hash stays escaped. Parsing Fragment instead would decode
@@ -701,7 +834,7 @@ func TestLaunchURLEncodesAndClearsOptionalLocalAccess(t *testing.T) {
 		})
 	}
 
-	open := launchURLWithLocalAccess("http://localhost:8787/#client-access=old", "")
+	open := launcher.LocalEntryURL("http://localhost:8787/#client-access=old", "", loopback.DefaultPortStart)
 	parsed, err := url.Parse(open)
 	if err != nil {
 		t.Fatal(err)
@@ -720,7 +853,7 @@ func TestLinkModeKeepsOneLocalAuthority(t *testing.T) {
 	}
 	for _, options := range []Options{{Link: true}, {Local: true}} {
 		selected, err := applyMode(config, options)
-		if err != nil || selected != config {
+		if err != nil || !reflect.DeepEqual(selected, config) {
 			t.Fatalf("mode selection changed saved settings: %+v, %v", selected, err)
 		}
 	}
@@ -739,27 +872,50 @@ func TestLocalServerOwnsItsSTUNConfiguration(t *testing.T) {
 	for _, testCase := range []struct {
 		name                  string
 		link                  bool
+		override              string
 		stunURLs              []string
 		natPredictionSTUNURLs []string
 	}{
 		{name: "local"},
+		{name: "local ignores public override", override: "invalid"},
 		{
 			name: "link", link: true,
-			stunURLs: []string{publicSTUNURL, publicFallbackSTUNURLA, publicFallbackSTUNURLB},
+			stunURLs: []string{"stun:stun.cloudflare.com:3478", "stun:stun.miwifi.com:3478", "stun:stun.chat.bilibili.com:3478"},
 			natPredictionSTUNURLs: []string{
-				publicFallbackSTUNURLA, publicFallbackSTUNURLB,
+				"stun:stun.miwifi.com:3478", "stun:stun.chat.bilibili.com:3478",
 			},
+		},
+		{
+			name: "custom discovery", link: true, override: "stun:chosen.test:3478",
+			stunURLs: []string{"stun:chosen.test:3478"},
+		},
+		{
+			name: "custom survey", link: true,
+			override:              "stun:a.test:19302, stun:b.test:3478, stun:c.test:3478, stun:fallback.test:3478",
+			stunURLs:              []string{"stun:a.test:19302", "stun:b.test:3478", "stun:c.test:3478", "stun:fallback.test:3478"},
+			natPredictionSTUNURLs: []string{"stun:b.test:3478", "stun:c.test:3478"},
 		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			stunURLs, natPredictionSTUNURLs := localSTUNURLs(testCase.link)
+			t.Setenv("PIIK_STUN_URLS", testCase.override)
+			stunURLs, natPredictionSTUNURLs, err := localSTUNURLs(testCase.link)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if !slices.Equal(stunURLs, testCase.stunURLs) ||
 				!slices.Equal(natPredictionSTUNURLs, testCase.natPredictionSTUNURLs) {
 				t.Fatalf("Local STUN selection = %v, %v", stunURLs, natPredictionSTUNURLs)
 			}
+			publicOrigin := ""
+			wantSTUNURLs := []string{"stun:192.168.1.2:8787"}
+			if testCase.link {
+				publicOrigin = "https://public.example.test"
+				wantSTUNURLs = testCase.stunURLs
+			}
 			config, err := serverconfig.Local(serverconfig.LocalOptions{
 				Port:                  8787,
 				PublicAddress:         "192.168.1.2",
+				PublicOrigin:          publicOrigin,
 				AllowedAddresses:      []string{"192.168.1.2"},
 				SiteAccessPassword:    "abcdefghijklmnopqrstuvwxyzABCDEF",
 				STUNURLs:              stunURLs,
@@ -768,12 +924,19 @@ func TestLocalServerOwnsItsSTUNConfiguration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !slices.Equal(config.STUNURLs, testCase.stunURLs) ||
-				config.NATPredictionEnabled != testCase.link {
+			if !slices.Equal(config.STUNURLs, wantSTUNURLs) ||
+				config.NATPredictionEnabled != (len(testCase.natPredictionSTUNURLs) != 0) {
 				t.Fatalf("Local server config = %v, NAT prediction %t",
 					config.STUNURLs, config.NATPredictionEnabled)
 			}
 		})
+	}
+	for _, value := range []string{"turn:chosen.test:3478", "stun:a.test:3478,,stun:b.test:3478",
+		"stun:a:1,stun:b:2,stun:c:3,stun:d:4,stun:e:5,stun:f:6,stun:g:7"} {
+		t.Setenv("PIIK_STUN_URLS", value)
+		if _, _, err := localSTUNURLs(true); err == nil {
+			t.Fatalf("invalid public STUN list accepted: %q", value)
+		}
 	}
 }
 

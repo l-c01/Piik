@@ -1,30 +1,31 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type CSSProperties } from "react";
 
 import type { NativeCaptureTarget } from "../../native/wire";
 import { audioApplicationKey, audioApplications, nativeCaptureTargetKey } from "../../native/capture-selection";
 import { useCopy } from "../../ui/copy";
 import { Glyph, type GlyphName } from "../../ui/icons";
+import { navigateTabs } from "../../ui/tab-navigation";
 import { Tooltip } from "./Tooltip";
 import { HintComic } from "./hints";
 import { Pill } from "./primitives";
 import { CameraSources, useCameraSources } from "./CameraSources";
 import { CaptureSourceCard } from "./CaptureSourceCard";
 import { AudioExclusionSelect } from "./AudioExclusionSelect";
-import { AppConnectionButton } from "./AppConnectionButton";
 import type { loadCameraPreviews } from "../../media/camera-previews";
 
-const SOURCE_TABS = ["browser", "camera", "window", "display"] as const;
+const SOURCE_TABS = ["browser", "camera", "window", "display", "picker"] as const;
 type SourceTab = (typeof SOURCE_TABS)[number];
 const SOURCE_ICONS = {
   browser: "globe",
   window: "window",
   display: "display",
   camera: "camera",
+  picker: "share",
 } satisfies Record<SourceTab, GlyphName>;
 
 export type NativeSourceList =
   | { kind: "browser" }
-  | { kind: "loading" }
+  | { kind: "loading"; appDetected?: boolean; sources?: NativeCaptureTarget[] }
   | { kind: "unavailable" }
   | { kind: "incompatible" }
   | { kind: "unsupported" }
@@ -38,6 +39,11 @@ export type NativeSourceList =
       captureBorderControl?: boolean;
     };
 
+export function nativeAppDetected(sources: NativeSourceList | null): boolean {
+  return sources?.kind === "loading" ? sources.appDetected === true
+    : sources !== null && sources.kind !== "browser" && sources.kind !== "unavailable";
+}
+
 export function CaptureSourcePicker({
   nativeSources,
   onBrowser,
@@ -46,9 +52,8 @@ export function CaptureSourcePicker({
   onPreview,
   onRefresh,
   onCancel,
-  onAppConnected,
-  browserAvailable = true,
-  cameraAvailable = !!onCamera,
+  browserSupported = true,
+  cameraSupported = true,
   initialTab = "window",
   initialCamera = "",
   activeCameraVideo,
@@ -72,9 +77,8 @@ export function CaptureSourcePicker({
   ) => Promise<string | null>;
   onRefresh: () => void;
   onCancel: () => void;
-  onAppConnected?: () => void;
-  browserAvailable?: boolean;
-  cameraAvailable?: boolean;
+  browserSupported?: boolean;
+  cameraSupported?: boolean;
   initialTab?: SourceTab;
   initialAudio?: boolean;
   initialShowCaptureBorder?: boolean;
@@ -85,24 +89,30 @@ export function CaptureSourcePicker({
   const { vis, t } = useCopy();
   const pickerId = useId();
   const panelRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
   const [tab, setTab] = useState<SourceTab | null>(null);
   const [shareAudio, setShareAudio] = useState(initialAudio);
   const [showCaptureBorder, setShowCaptureBorder] = useState(initialShowCaptureBorder);
   const [excludeAudio, setExcludeAudio] = useState(initialExcludeAudio);
-  const appDetected = nativeSources.kind === "ready" || nativeSources.kind === "failed" ||
-    nativeSources.kind === "unsupported" || nativeSources.kind === "incompatible";
-  const tabs = SOURCE_TABS.filter((value) => appDetected || value === "browser" || value === "camera");
-  const preferredTab = tab ?? initialTab;
-  const tabAvailable = (value: SourceTab) => value === "camera" ? cameraAvailable
-    : value === "browser" || nativeSources.kind === "browser" ? browserAvailable : true;
+  const appDetected = nativeAppDetected(nativeSources);
+  // Retained targets classify tabs during refresh; only ready targets are selectable.
+  const pickerOnly = (nativeSources.kind === "ready" || nativeSources.kind === "loading") && !!nativeSources.sources?.length &&
+    nativeSources.sources.every(target => target.kind === "picker");
+  const tabs = SOURCE_TABS.filter(value => value === "browser" ? browserSupported
+    : value === "camera" ? cameraSupported
+    : value === "picker" ? pickerOnly
+    : !pickerOnly && (appDetected || nativeSources.kind === "loading"));
+  const requestedTab = tab ?? initialTab;
+  const preferredTab = pickerOnly && (requestedTab === "window" || requestedTab === "display") ? "picker" : requestedTab;
+  const tabAvailable = (value: SourceTab) => value !== "camera" || !!onCamera;
   const activeTab = tabs.includes(preferredTab) && tabAvailable(preferredTab)
-    ? preferredTab : tabs.find(tabAvailable) ?? "browser";
-  const nativeTab = activeTab === "window" || activeTab === "display";
+    ? preferredTab : tabs.find(tabAvailable) ?? tabs[0];
+  const nativeTab = activeTab === "window" || activeTab === "display" || activeTab === "picker";
+  useEffect(() => { bodyRef.current?.scrollTo({ top: 0 }); }, [activeTab]);
   const browserCapture = activeTab === "browser";
-  const cameraSources = useCameraSources(activeTab === "camera", activeCameraVideo, loadCameras);
+  const cameraSources = useCameraSources(activeTab === "camera" && !!onCamera, activeCameraVideo, loadCameras);
   const supportsCaptureBorder = nativeTab && nativeSources.kind === "ready" && nativeSources.captureBorderControl === true;
-  const issueKey = nativeSources.kind === "incompatible" ? "native.incompatible"
-    : nativeSources.kind === "unavailable" ? "host.sourcePicker.unavailable" : !nativeTab ? null
+  const issueKey = !nativeTab ? null : nativeSources.kind === "incompatible" ? "native.incompatible"
     : (nativeSources.kind === "unsupported" || nativeSources.kind === "failed")
       ? `host.sourcePicker.${nativeSources.kind}` as const
       : null;
@@ -150,7 +160,7 @@ export function CaptureSourcePicker({
   const refreshButton = (
     <button
       type="button"
-      className="lr-source-picker-refresh"
+      className="lr-btn is-dense lr-source-picker-refresh"
       aria-label={refreshLabel}
       disabled={refreshing}
       onClick={activeTab === "camera" ? cameraSources.refresh : onRefresh}
@@ -161,7 +171,7 @@ export function CaptureSourcePicker({
   const closeButton = (
     <button
       type="button"
-      className="lr-source-picker-close"
+      className="lr-btn is-dense is-quiet lr-source-picker-close"
       aria-label={t("common.cancel")}
       onClick={onCancel}
       autoFocus
@@ -187,11 +197,22 @@ export function CaptureSourcePicker({
       className={`lr-tv-overlay lr-source-picker${vis ? " is-visual" : ""}`}
       role="dialog"
       aria-label={t("host.sourcePicker.title")}
+      onKeyDown={event => {
+        if (event.key !== "Tab" || event.defaultPrevented || event.nativeEvent.isComposing) return;
+        // This TV-local task keeps its keyboard loop without making the room
+        // modal; pointer users can still reach the surrounding room controls.
+        const controls = [...event.currentTarget.querySelectorAll<HTMLElement>(
+          'button, input, select, textarea, a[href], summary, [tabindex]',
+        )].filter(element => element.tabIndex >= 0 && !element.matches(":disabled") && element.getClientRects().length);
+        const next = event.shiftKey && event.target === controls[0] ? controls.at(-1)
+          : !event.shiftKey && event.target === controls.at(-1) ? controls[0] : undefined;
+        if (next) { event.preventDefault(); next.focus(); }
+      }}
     >
       <div className="lr-source-picker-panel">
         <header className="lr-source-picker-head">
           <span className="lr-source-picker-mark" aria-hidden="true">
-            <Glyph name="share" size={22} draw="capture-source" />
+            <Glyph name="window" size={22} draw="capture-source" />
           </span>
           {vis ? null : (
             <span className="lr-source-picker-copy">
@@ -209,35 +230,12 @@ export function CaptureSourcePicker({
           </Tooltip>
         </header>
 
-        <div
-          className="lr-source-picker-tabs"
-          style={{ gridTemplateColumns: `repeat(${tabs.length}, minmax(0, 1fr))` }}
+        {tabs.length > 0 && <div
+          className="lr-toggle lr-source-picker-tabs"
+          style={{ "--lr-segments": tabs.length, "--lr-selected-index": tabs.indexOf(activeTab) } as CSSProperties}
           role="tablist"
           aria-label={t("host.sourcePicker.title")}
-          onKeyDown={(event) => {
-            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key))
-              return;
-            const available = tabs.filter(tabAvailable);
-            if (!available.length) return;
-            const index = available.indexOf(activeTab);
-            const next =
-              event.key === "Home"
-                ? 0
-                : event.key === "End"
-                  ? available.length - 1
-                  : (index +
-                      (event.key === "ArrowRight" ? 1 : -1) +
-                      available.length) %
-                    available.length;
-            const nextTab = available[next]!;
-            event.preventDefault();
-            setTab(nextTab);
-            event.currentTarget
-              .querySelector<HTMLButtonElement>(
-                `[data-source-tab="${nextTab}"]`,
-              )
-              ?.focus();
-          }}
+          onKeyDown={navigateTabs}
         >
           {tabs.map((value) => {
             const button = (
@@ -245,6 +243,7 @@ export function CaptureSourcePicker({
                 type="button"
                 role="tab"
                 id={`${pickerId}-${value}`}
+                className={activeTab === value ? "is-selected" : undefined}
                 data-source-tab={value}
                 aria-controls={`${pickerId}-panel`}
                 aria-selected={activeTab === value}
@@ -266,7 +265,7 @@ export function CaptureSourcePicker({
             return (
               <Tooltip
                 key={value}
-                kind={`hint-capture-${value}`}
+                kind={value === "picker" ? "hint-source-picker" : `hint-capture-${value}`}
                 text={vis ? undefined : t(value === "browser" ? "host.sourcePicker.browserHint" : `host.sourcePicker.tab.${value}`)}
                 place="below"
               >
@@ -274,13 +273,14 @@ export function CaptureSourcePicker({
               </Tooltip>
             );
           })}
-        </div>
+        </div>}
 
         <div
+          ref={bodyRef}
           className="lr-source-picker-body"
-          role="tabpanel"
+          role={activeTab ? "tabpanel" : undefined}
           id={`${pickerId}-panel`}
-          aria-labelledby={`${pickerId}-${activeTab}`}
+          aria-labelledby={activeTab ? `${pickerId}-${activeTab}` : undefined}
         >
           {nativeTab &&
           nativeSources.kind === "ready" &&
@@ -314,7 +314,7 @@ export function CaptureSourcePicker({
                     kind={!anyNativeAudio ? "no-audio" : audioLocked
                       ? (shareAudio ? "hint-share-audio-fixed" : "hint-silent-share-fixed")
                       : shareAudio ? "hint-stop-audio" : "hint-share-audio"}
-                    text={vis ? undefined : `${audioAction} · ${t("host.sourcePicker.audioHint")}`}
+                    text={vis ? undefined : `${audioAction}\n${t("host.sourcePicker.audioHint")}`}
                     place="below"
                   >
                     {audioSwitch}
@@ -327,7 +327,7 @@ export function CaptureSourcePicker({
                 }}>
                   <summary aria-label={vis ? t("host.sourcePicker.excludeAudio") : undefined}>
                     <Glyph name="speakerOff" size={18} />
-                    {!vis && <span>{t("host.sourcePicker.excludeAudio")}{excludeAudio ? ` · ${excludeAudio.title}` : ""}</span>}
+                    {!vis && <span>{t("host.sourcePicker.excludeAudio")}{excludeAudio ? `: ${excludeAudio.title}` : ""}</span>}
                     <Glyph name="chevron" size={14} />
                   </summary>
                   <AudioExclusionSelect sources={applications} value={excludeAudio}
@@ -338,22 +338,25 @@ export function CaptureSourcePicker({
           ) : null}
 
           {activeTab === "camera" ? <CameraSources {...cameraSources} selected={initialCamera}
-            disabled={selectionDisabled} onSelect={id => onCamera?.(id)} /> : <>
+            disabled={selectionDisabled || !onCamera} onSelect={id => {
+              cameraSources.cancel();
+              onCamera?.(id);
+            }} /> : <>
           <div className="lr-source-picker-list">
             {browserCapture ? (
               <button
                 type="button"
-                className="lr-source-option is-browser"
+                className="lr-source-option is-action"
                 aria-label={t("host.sourcePicker.browser")}
-                disabled={selectionDisabled || !tabAvailable(activeTab)}
+                disabled={selectionDisabled}
                 onClick={onBrowser}
               >
                 <span className="lr-source-option-icon" aria-hidden="true">
-                  <Glyph name={SOURCE_ICONS[activeTab]} size={23} />
+                  <Glyph name={SOURCE_ICONS.browser} size={23} />
                 </span>
                 {vis ? (
                   <span className="visually-hidden">
-                    {t(`host.sourcePicker.tab.${activeTab}`)}
+                    {t("host.sourcePicker.tab.browser")}
                   </span>
                 ) : (
                   <span className="lr-source-option-copy">
@@ -383,25 +386,20 @@ export function CaptureSourcePicker({
           </div>
           </>}
 
-          {onAppConnected && (nativeSources.kind === "browser" || nativeSources.kind === "unavailable") && (
-            <div className="lr-source-app-connection">
-              <AppConnectionButton sourcePicker onConnected={onAppConnected} />
-              {vis ? null : <small>{t("client.connect.captureHint")}</small>}
-            </div>
-          )}
-
-
-
-          {issueKey ? (
+          {nativeTab && nativeSources.kind === "loading" ? (
+            <span className="lr-source-picker-status" role="status" aria-label={t("host.sourcePicker.loading")}>
+              <Glyph name="refresh" className="lr-spin" size={18} />{!vis && t("host.sourcePicker.loading")}
+            </span>
+          ) : issueKey ? (
             <Pill icon="alert" label={t(issueKey)} comic="warning" />
           ) : browserCapture || activeTab === "camera" ? null : sources.length === 0 ? (
             <span
               className="lr-source-picker-status"
               role="status"
-              aria-label={t("host.sourcePicker.empty")}
+              aria-label={t(activeTab ? "host.sourcePicker.empty" : "host.capture.noSource")}
             >
               <HintComic kind="hint-no-sources" size={240} />
-              {vis ? null : t("host.sourcePicker.empty")}
+              {vis ? null : t(activeTab ? "host.sourcePicker.empty" : "host.capture.noSource")}
             </span>
           ) : null}
         </div>
@@ -473,6 +471,6 @@ function CaptureSourceOption({
   return <CaptureSourceCard title={title} action={action}
     icon={target.kind === "picker" ? "share" : target.kind}
     hint={target.kind === "picker" ? "hint-source-picker" : target.kind === "display" ? "hint-capture-display" : "hint-capture-window"}
-    preview={preview} nativeKey={nativeCaptureTargetKey(target)} buttonRef={buttonRef}
+    preview={target.kind === "picker" ? undefined : preview} nativeKey={nativeCaptureTargetKey(target)} buttonRef={buttonRef}
     disabled={disabled} onPreview={requestPreview} onSelect={onSelect} />;
 }

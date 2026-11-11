@@ -4,6 +4,9 @@
 import { memo, useState } from "react";
 
 import type { LabeledViewerPresence } from "../../lib/viewer-presence";
+import type { RoomVoiceState } from "../../../shared/protocol";
+import { participantConnection } from "../../lib/participant-connection";
+import { deriveParticipantStatus } from "../../ui/media-status";
 import { useElementWidth } from "../../lib/use-element-width";
 import {
   deriveParticipantTopology,
@@ -34,6 +37,7 @@ const PAWN_CENTER_X = 20;
 const PAWN_SCALE = 0.82;
 const PAWN_CENTER_Y = 24;
 const LABEL_GAP = 12;
+const SFU_HALF_WIDTH = 20;
 
 function centeredPawnX(centerX: number, scale: number): number {
   return centerX - PAWN_CENTER_X * scale;
@@ -91,6 +95,8 @@ export const RouteTree = memo(function RouteTree({
   hostIdentity,
   hostLabel,
   viewers,
+  pictureActive,
+  voice,
   selfPeerId,
   selectedPeerId,
   selectablePeerIds,
@@ -101,16 +107,22 @@ export const RouteTree = memo(function RouteTree({
   hostIdentity?: string | null;
   hostLabel: string;
   viewers: readonly LabeledViewerPresence[];
+  pictureActive: boolean;
+  voice?: RoomVoiceState | null;
   selfPeerId?: string | null;
   selectedPeerId?: string | null;
   selectablePeerIds?: readonly string[];
   onSelectPeer?: (peerId: string) => void;
 }) {
-  const { t } = useCopy();
+  const { t, vis } = useCopy();
   const [routeRef, containerWidth] = useElementWidth(DEFAULT_TOPOLOGY_WIDTH);
   const [hoveredPeerId, setHoveredPeerId] = useState<string | null>(null);
   const layoutConfig = topologyLayoutForWidth(containerWidth);
-  const topology = deriveParticipantTopology(hostPeerId, viewers);
+  const topologyViewers = viewers.map((viewer): LabeledViewerPresence => {
+    const connection = participantConnection(viewer, pictureActive, voice);
+    return { ...viewer, upstream: connection.upstream, mediaReady: connection.ready ? true : undefined };
+  });
+  const topology = deriveParticipantTopology(hostPeerId, topologyViewers);
   const selectable = new Set(
     selectablePeerIds ?? (onSelectPeer ? viewers.map((viewer) => viewer.peerId) : []),
   );
@@ -186,7 +198,8 @@ export const RouteTree = memo(function RouteTree({
       y: ROW_BASE + row * spacing,
     };
     row += 1;
-    return { viewer, ...point };
+    const status = deriveParticipantStatus(viewer, pictureActive, undefined, voice);
+    return { viewer, ...point, waiting: status.pulse === true, status };
   });
 
   let height = Math.max(140, row * spacing + 64);
@@ -304,9 +317,10 @@ export const RouteTree = memo(function RouteTree({
       </Tooltip>
     </foreignObject>;
   };
-  const linkPath = (parent: { x: number; y: number }, child: { x: number; y: number }) => outline
-    ? `M ${parent.x - 17} ${parent.y} H ${parent.x - 28} V ${child.y} H ${child.x - 18}`
-    : `M ${parent.x + 20} ${parent.y} Q ${(parent.x + child.x) / 2} ${parent.y + (child.y - parent.y) * 0.55}, ${child.x - 18} ${child.y}`;
+  const linkPath = (parent: { x: number; y: number }, child: { x: number; y: number },
+    { from = outline ? 17 : 20, to = 18 } = {}) => outline
+    ? `M ${parent.x - from} ${parent.y} H ${parent.x - 28} V ${child.y} H ${child.x - to}`
+    : `M ${parent.x + from} ${parent.y} Q ${(parent.x + child.x) / 2} ${parent.y + (child.y - parent.y) * 0.55}, ${child.x - to} ${child.y}`;
   const sfuChildPoints = sfuChildren.map((child) => ({
     child,
     point: pos.get(child.key)!,
@@ -332,6 +346,9 @@ export const RouteTree = memo(function RouteTree({
       <span id={topologyTitleId} className="visually-hidden">
         {t("host.topology")}
       </span>
+      {nodes.length === 0 && pendingPos.every(point => !point.waiting) ? (
+        <p className={vis ? "visually-hidden" : "lr-route-idle"}>{t("host.topology.idle")}</p>
+      ) : null}
       <svg
         viewBox={`0 0 ${width} ${height}`}
         aria-label={t("host.topology")}
@@ -354,19 +371,19 @@ export const RouteTree = memo(function RouteTree({
         {sfuPos ? (
           <>
             <path
-              d={linkPath(hostPos, sfuPos)}
+              d={linkPath(hostPos, sfuPos, { to: SFU_HALF_WIDTH })}
               className={edgeClass("sfu")}
             />
             {outline ? sfuChildPoints.map(({ child, point }) => <path key={`edge-${child.key}`}
-              d={linkPath(sfuPos!, point)} className={edgeClass("sfu", child.ready)} />) : sfuChildren.length === 1 ? (
+              d={linkPath(sfuPos!, point, { from: SFU_HALF_WIDTH })} className={edgeClass("sfu", child.ready)} />) : sfuChildren.length === 1 ? (
               <path
-                d={`M ${sfuPos.x + 20} ${sfuPos.y} L ${pos.get(sfuChildren[0]!.key)!.x - 18} ${pos.get(sfuChildren[0]!.key)!.y}`}
+                d={`M ${sfuPos.x + SFU_HALF_WIDTH} ${sfuPos.y} L ${pos.get(sfuChildren[0]!.key)!.x - 18} ${pos.get(sfuChildren[0]!.key)!.y}`}
                 className={edgeClass("sfu", sfuChildren[0]!.ready)}
               />
             ) : sfuRail ? (
               <>
                 <path
-                  d={`M ${sfuPos.x + 20} ${sfuPos.y} H ${sfuRail.x}`}
+                  d={`M ${sfuPos.x + SFU_HALF_WIDTH} ${sfuPos.y} H ${sfuRail.x}`}
                   className={edgeClass("sfu")}
                 />
                 <path
@@ -385,7 +402,7 @@ export const RouteTree = memo(function RouteTree({
           </>
         ) : null}
 
-        {pendingPos.map((point) => (
+        {pendingPos.filter(point => point.waiting).map((point) => (
           <path
             key={`edge-pending-${point.viewer.peerId}`}
             d={linkPath(hostPos, point)}
@@ -408,9 +425,9 @@ export const RouteTree = memo(function RouteTree({
           <>
             <g
               className="lr-route-sfu"
-              transform={`translate(${sfuPos.x - 20}, ${sfuPos.y - 16})`}
+              transform={`translate(${sfuPos.x - SFU_HALF_WIDTH}, ${sfuPos.y - 16})`}
             >
-              <rect width="40" height="32" rx="7" />
+              <rect width={SFU_HALF_WIDTH * 2} height="32" rx="7" />
               <path d="M8 12h24M8 20h24" />
             </g>
             <text
@@ -454,7 +471,7 @@ export const RouteTree = memo(function RouteTree({
           return (
             <g
               key={`pending-${point.viewer.peerId}`}
-              className={`lr-route-node is-pending${hovered ? " is-hovered" : ""}${selected ? " is-selected" : ""}`}
+              className={`lr-route-node${point.waiting ? " is-pending" : ""}${hovered ? " is-hovered" : ""}${selected ? " is-selected" : ""}`}
               transform={`translate(${centeredPawnX(point.x, PAWN_SCALE)}, ${centeredPawnY(point.y, PAWN_SCALE)}) scale(${PAWN_SCALE})`}
             >
               <PawnSvg color={participantColor(point.viewer.peerId)} identity={point.viewer.peerId} />
@@ -473,7 +490,7 @@ export const RouteTree = memo(function RouteTree({
 
         {renderName(hostPeerId ?? "host", hostLabel, hostPos, " is-host")}
         {nodes.map(node => renderName(node.key, node.label, pos.get(node.key)!))}
-        {pendingPos.map(point => renderName(point.viewer.peerId, point.viewer.label, point, " is-pending"))}
+        {pendingPos.map(point => renderName(point.viewer.peerId, point.viewer.label, point, point.waiting ? " is-pending" : ""))}
       </svg>
 
       <ul className="visually-hidden">
@@ -494,9 +511,9 @@ export const RouteTree = memo(function RouteTree({
             </li>
           );
         })}
-        {topology.pending.map((viewer) => (
+        {pendingPos.map(({ viewer, status }) => (
           <li key={`sr-pending-${viewer.peerId}`}>
-            {viewer.label} · {t("host.topology.pending")}
+            {viewer.label} · {t(status.labelKey)}
           </li>
         ))}
       </ul>

@@ -4,6 +4,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
+  copyFileSync,
   createWriteStream,
   existsSync,
   mkdirSync,
@@ -19,8 +20,9 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 
-import { appPackageTarget, CLOUDFLARED_VERSION } from "./app-package-targets.mjs";
+import { appPackageTarget, appPackageDirectory, CLOUDFLARED_VERSION } from "./app-package-targets.mjs";
 import { createZip, extractZip, tarExecutable } from "./archive-tool.mjs";
 import { assertCleanRevision, resetBuildWorkspace } from "./build-workspace.mjs";
 
@@ -187,10 +189,10 @@ async function verifyLocalPackage(root, target, temporaryRoot) {
       if (!healthReady) {
         try {
           const response = await fetch(healthURL, {
-            headers: { Connection: "close" },
             signal: AbortSignal.timeout(500),
           });
-          healthReady = response.ok && (await response.json())?.status === "ok";
+          if (response.ok) healthReady = (await response.json())?.status === "ok";
+          else await response.body?.cancel();
         } catch {}
       }
       if (healthReady && appReady) break;
@@ -201,9 +203,9 @@ async function verifyLocalPackage(root, target, temporaryRoot) {
     }
     // The Web notices ship inside the binary; the embedded assets serve them.
     const notices = await fetch(noticeURL, {
-      headers: { Connection: "close" },
       signal: AbortSignal.timeout(2_000),
     });
+    if (!notices.ok) await notices.body?.cancel();
     if (!notices.ok || (await notices.text()).length === 0) {
       fail("Packaged App did not serve its Web third-party notices");
     }
@@ -222,10 +224,10 @@ async function verifyLocalPackage(root, target, temporaryRoot) {
     const closeDeadline = Date.now() + 5_000;
     while (Date.now() < closeDeadline) {
       try {
-        await fetch(healthURL, {
-          headers: { Connection: "close" },
+        const response = await fetch(healthURL, {
           signal: AbortSignal.timeout(300),
         });
+        await response.arrayBuffer();
       } catch {
         return;
       }
@@ -238,27 +240,28 @@ async function verifyLocalPackage(root, target, temporaryRoot) {
 }
 
 async function verifyPackage(root, target, revision, temporaryRoot) {
-  const packagedRevision = readFileSync(join(root, "REVISION"), "ascii").trim();
+  const runtimeRoot = join(root, appPackageDirectory(target));
+  const packagedRevision = readFileSync(join(runtimeRoot, "REVISION"), "ascii").trim();
   if (packagedRevision !== revision) fail("App package revision mismatch");
   for (const file of ["LICENSE", "THIRD-PARTY-NOTICES.txt",
     "runtime/tunnel/THIRD-PARTY-NOTICES.txt"]) {
-    if (!existsSync(join(root, file)) || readFileSync(join(root, file)).length === 0) {
+    if (!existsSync(join(runtimeRoot, file)) || readFileSync(join(runtimeRoot, file)).length === 0) {
       fail(`App package license text is missing: ${file}`);
     }
   }
 
-  const app = join(root, target.appName);
-  const tunnel = join(root, "runtime", "tunnel", target.tunnelName);
+  const app = join(runtimeRoot, target.appName);
+  const tunnel = join(runtimeRoot, "runtime", "tunnel", target.tunnelName);
   run(app, ["--help"], root);
   run(tunnel, ["--version"], root);
   verifyPlatformAssets(root, target);
 
   if (target.captureName) {
-    const capture = join(root, "runtime", "native", target.captureName);
+    const capture = join(runtimeRoot, "runtime", "native", target.captureName);
     const probe = JSON.parse(run(capture, ["--probe"], root));
     if (probe?.protocol !== 7) fail("Packaged native capture probe is invalid");
   }
-  await verifyLocalPackage(root, target, temporaryRoot);
+  await verifyLocalPackage(runtimeRoot, target, temporaryRoot);
 }
 
 function verifyPlatformAssets(root, target) {
@@ -288,36 +291,42 @@ function verifyPlatformAssets(root, target) {
   }
   if (target.goos === "darwin") {
     const bundle = join(root, "Piik App.app");
-    const launcher = join(bundle, "Contents", "MacOS", "launcher");
+    const executable = join(bundle, "Contents", "MacOS", target.appName);
     const plist = join(bundle, "Contents", "Info.plist");
     const icon = join(bundle, "Contents", "Resources", "piik.icns");
-    if (!existsSync(launcher) || !existsSync(plist) || !existsSync(icon)) {
-      fail("macOS App app icon assets are missing");
+    if (!existsSync(executable) || !existsSync(plist) || !existsSync(icon)) {
+      fail("macOS App bundle is incomplete");
     }
     if (!readFileSync(icon).subarray(0, 4).equals(Buffer.from("icns"))) {
       fail("macOS App icon is not ICNS");
     }
     const plistText = readFileSync(plist, "utf8");
     if (
+      !plistText.includes(`<key>CFBundleExecutable</key><string>${target.appName}</string>`) ||
+      !plistText.includes("<key>NSLocalNetworkUsageDescription</key>") ||
+      !plistText.includes("<key>NSMicrophoneUsageDescription</key>") ||
       !plistText.includes("<key>NSScreenCaptureUsageDescription</key>") ||
       !plistText.includes("<key>NSAudioCaptureUsageDescription</key>")
     ) {
-      fail("macOS App capture usage descriptions are missing");
+      fail("macOS App entry or permission usage descriptions are missing");
     }
-    if (process.platform === "darwin") run(launcher, ["--help"], root);
   }
 }
 
-if (process.argv.length !== 5) {
+const { values, positionals } = parseArgs({
+  args: process.argv.slice(2), allowPositionals: true,
+  options: { "tunnel-asset": { type: "string" } },
+});
+if (positionals.length !== 3) {
   fail(
-    "Usage: node scripts/package-app-candidate.mjs <server-release-directory> <target> <new-output-directory>",
+    "Usage: node scripts/package-app-candidate.mjs <server-release-directory> <target> <new-output-directory> [--tunnel-asset <raw-release-asset>]",
   );
 }
 
 const repositoryRoot = realpathSync(resolve(dirname(fileURLToPath(import.meta.url)), ".."));
-const serverRoot = realpathSync(resolve(process.argv[2]));
-const target = appPackageTarget(process.argv[3]);
-const outputRoot = resolve(process.cwd(), process.argv[4]);
+const serverRoot = realpathSync(resolve(positionals[0]));
+const target = appPackageTarget(positionals[1]);
+const outputRoot = resolve(process.cwd(), positionals[2]);
 if (!target) fail("App package target is invalid");
 if (process.platform !== target.nodePlatform || process.arch !== target.nodeArch) {
   fail(`App candidate ${target.id} requires its native runner`);
@@ -331,10 +340,14 @@ const temporaryRoot = resetBuildWorkspace(repositoryRoot, "app-package", target.
 let outputOwned = false;
 try {
   const tunnelDownload = join(temporaryRoot, target.tunnelAsset);
-  await download(
-    `https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/${target.tunnelAsset}`,
-    tunnelDownload,
-  );
+  if (values["tunnel-asset"] !== undefined) {
+    copyFileSync(realpathSync(resolve(values["tunnel-asset"])), tunnelDownload);
+  } else {
+    await download(
+      `https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/${target.tunnelAsset}`,
+      tunnelDownload,
+    );
+  }
   if (sha256(tunnelDownload) !== target.tunnelSha256) {
     fail("Public-link runtime digest does not match the pinned release");
   }

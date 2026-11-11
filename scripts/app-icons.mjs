@@ -1,10 +1,9 @@
 import {
-  chmodSync,
   mkdirSync,
   readFileSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const PNG_SIGNATURE = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
@@ -131,7 +130,7 @@ function writeMacAssets(packageRoot, version, revision, entries) {
       '<plist version="1.0"><dict>',
       "<key>CFBundleDevelopmentRegion</key><string>en</string>",
       "<key>CFBundleDisplayName</key><string>Piik App</string>",
-      "<key>CFBundleExecutable</key><string>launcher</string>",
+      "<key>CFBundleExecutable</key><string>piik-app</string>",
       "<key>CFBundleIconFile</key><string>piik.icns</string>",
       "<key>CFBundleIdentifier</key><string>tv.piik.app</string>",
       "<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>",
@@ -139,7 +138,8 @@ function writeMacAssets(packageRoot, version, revision, entries) {
       "<key>CFBundlePackageType</key><string>APPL</string>",
       `<key>CFBundleShortVersionString</key><string>${bundleVersion}</string>`,
       "<key>NSScreenCaptureUsageDescription</key><string>Share a screen or application selected by you.</string>",
-      "<key>NSMicrophoneUsageDescription</key><string>Include your voice while sharing.</string>",
+      "<key>NSMicrophoneUsageDescription</key><string>Use your microphone for voice communication.</string>",
+      "<key>NSLocalNetworkUsageDescription</key><string>Connect to devices on your local network for Piik rooms and screen sharing.</string>",
       "<key>NSAudioCaptureUsageDescription</key><string>Share sound from the selected screen or application.</string>",
       `<key>CFBundleVersion</key><string>${bundleVersion}</string>`,
       `<key>PiikSourceRevision</key><string>${revision}</string>`,
@@ -148,19 +148,6 @@ function writeMacAssets(packageRoot, version, revision, entries) {
     ].join("\n"),
     "utf8",
   );
-  const launcher = join(macos, "launcher");
-  writeFileSync(
-    launcher,
-    [
-      "#!/bin/sh",
-      "set -eu",
-      'base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)',
-      'exec "$base/../../../piik-app" "$@"',
-      "",
-    ].join("\n"),
-    "utf8",
-  );
-  chmodSync(launcher, 0o755);
 }
 
 export function writeAppPlatformAssets({
@@ -178,4 +165,9 @@ export function writeAppPlatformAssets({
     : target.goos === "darwin"
       ? "Piik App.app"
       : null;
+}
+
+export function writeAndroidAppIcon(iconPath, outputFile) {
+  mkdirSync(dirname(outputFile), { recursive: true });
+  writeFileSync(outputFile, requireEntry(readPngEntries(iconPath), 256));
 }

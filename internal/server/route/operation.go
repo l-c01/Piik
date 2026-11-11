@@ -8,19 +8,17 @@ import (
 
 // validation is the private validateOrAdvance result.
 type validation struct {
-	released             []*Resource
-	exhaustedChildPeerID string
-	expired              bool
-	consumedGuard        bool
+	released         []*Resource
+	exhaustedPeerIDs []string
+	expired          bool
+	consumedGuard    bool
 }
 
 // failedPeerIDsFrom deduplicates while preserving argument order.
 func failedPeerIDsFrom(results ...validation) []string {
 	ids := make([]string, 0, len(results))
 	for _, result := range results {
-		if result.exhaustedChildPeerID != "" {
-			ids = append(ids, result.exhaustedChildPeerID)
-		}
+		ids = append(ids, result.exhaustedPeerIDs...)
 	}
 	return dedupeStrings(ids)
 }
@@ -32,7 +30,7 @@ func isBackgroundConvergence(reason DemandReason) bool {
 }
 
 func isAvailabilityOperation(reason DemandReason) bool {
-	return reason != DemandSfuBootstrap && !isBackgroundConvergence(reason)
+	return reason != DemandPublicationAttach && reason != DemandSfuBootstrap && !isBackgroundConvergence(reason)
 }
 
 // operationRequiresNativeCandidateProof returns false for a nil operation.
@@ -76,6 +74,16 @@ func (c *Controller) Reconcile(nowMs int64) ReconcileResult {
 			Released:       released,
 		}
 	}
+	// Attach existing upstreams before asking them to supply a new video child.
+	if c.startPublicationAttach(nowMs) {
+		return ReconcileResult{Operation: c.operationSnapshot(), RemovedPeerIDs: removedPeerIDs,
+			FailedPeerIDs: failedPeerIDs, Released: released}
+	}
+
+	// Refresh current parent/session opportunities; the ledger preserves spent attempts.
+	for peerID := range c.upstreamByViewer.All() {
+		c.restoreDirectContinuation(peerID)
+	}
 
 	// The loop bound is a count, not an order.
 	for remaining := c.participants.Len(); remaining > 0; remaining-- {
@@ -89,11 +97,11 @@ func (c *Controller) Reconcile(nowMs int64) ReconcileResult {
 			continuation = c.selectDirectContinuation()
 		}
 		qualityChildPeerID := ""
-		if routeChildPeerID == "" && bootstrap == nil && continuation == nil {
+		if routeChildPeerID == "" && bootstrap == nil && continuation == nil && c.videoWorkEnabled() {
 			qualityChildPeerID = c.selectQualityChild(nowMs)
 		}
 		var rootConvergence *rootConvergencePick
-		if routeChildPeerID == "" && bootstrap == nil && continuation == nil && qualityChildPeerID == "" {
+		if routeChildPeerID == "" && bootstrap == nil && continuation == nil && qualityChildPeerID == "" && c.videoWorkEnabled() {
 			rootConvergence = c.takeRootConvergenceIntent()
 		}
 		childPeerID := routeChildPeerID
@@ -203,6 +211,7 @@ func (c *Controller) Reconcile(nowMs int64) ReconcileResult {
 			qualitySource = c.currentQualityOperationSource(childPeerID)
 		}
 		c.operation = &operation{
+			videoGeneration:       c.requiredVideoGeneration(),
 			childPeerID:           childPeerID,
 			childSessionID:        child.sessionID,
 			demandPeerID:          demandPeerID,
@@ -235,7 +244,8 @@ func (c *Controller) Reconcile(nowMs int64) ReconcileResult {
 
 // BeginCurrentCandidate starts the candidate at the guarded cursor with the
 // caller's reservation; every rejection echoes the reservation back in
-// Released. Panics on a reservation that does not match the tuple.
+// Released. Publication attachment takes an empty reservation and preserves
+// the committed edge. Other attempts panic on a mismatched reservation.
 func (c *Controller) BeginCurrentCandidate(input BeginInput) BeginResult {
 	validation := c.validateOrAdvance(input.NowMs, nil)
 	op := c.operation
@@ -246,6 +256,9 @@ func (c *Controller) BeginCurrentCandidate(input BeginInput) BeginResult {
 			Released:      concatResources(validation.released, reservationResources(input.Reservation)),
 			FailedPeerIDs: failedPeerIDsFrom(validation),
 		}
+	}
+	if op.reason == DemandPublicationAttach {
+		return c.beginPublicationAttach(input, op, validation)
 	}
 	plan := op.planAt(op.cursor)
 	if plan == nil || !c.operationCandidateValid(op, *plan, nil) {
@@ -324,7 +337,7 @@ func (c *Controller) BeginCurrentCandidate(input BeginInput) BeginResult {
 		details := []any{
 			"child", c.debugPeer(op.childPeerID),
 			"candidate", c.debugTuple(tuple),
-			"revision", op.current.revision,
+			"candidateRevision", op.current.revision,
 			"cursor", op.cursor,
 		}
 		if op.current.connectionAttempt != nil {
@@ -364,8 +377,12 @@ func (c *Controller) SkipCurrentCandidate(guard CandidateCursorGuard, nowMs int6
 			Released:      validation.released,
 		}
 	}
+	if op.reason == DemandPublicationAttach {
+		failed := c.finishPublicationAttach(op, false)
+		return BeginResult{Accepted: true, FailedPeerIDs: failed, Released: validation.released}
+	}
 	if bucket == RejectionCandidateFailed {
-		if isAvailabilityOperation(op.reason) {
+		if isAvailabilityOperation(op.reason) || op.reason == DemandDirectConvergence {
 			c.consumeCandidateOpportunity(op.childPeerID, op.candidates[op.cursor])
 		}
 		c.promoteNextDirectWithinHeadStart(op, nowMs)
@@ -493,6 +510,16 @@ func (c *Controller) CandidateReady(guard CandidateGuard, nowMs int64, commitRes
 			Released:       validation.released,
 		}
 	}
+	if c.roomMedia && op.videoGeneration != "" && proof.VideoGeneration != op.videoGeneration {
+		return SettleResult{ActiveRevision: c.revision, Released: validation.released}
+	}
+	if c.roomMedia && op.videoGeneration == "" && !att.transportConnected {
+		return SettleResult{ActiveRevision: c.revision, Released: validation.released}
+	}
+	if op.reason == DemandPublicationAttach {
+		c.finishPublicationAttach(op, true)
+		return SettleResult{Accepted: true, Committed: true, ActiveRevision: c.revision, Released: validation.released}
+	}
 	qualityPeer := op.reason == DemandQualityConvergence && att.tuple.Kind == UpstreamPeer
 	relativeP2pProof := qualityPeer && proof.RelativeQualityApproved
 	if relativeP2pProof && att.relativeQualityApprovedAtMs == nil {
@@ -574,11 +601,10 @@ func (c *Controller) CandidateReady(guard CandidateGuard, nowMs int64, commitRes
 		}
 	}
 	if !commitReservation(att.reservation) {
-		c.consumeCurrentAvailabilityOpportunity(op)
 		c.debug("candidate-commit-rejected",
 			"child", c.debugPeer(op.childPeerID),
 			"candidate", c.debugTuple(att.tuple),
-			"revision", att.revision)
+			"candidateRevision", att.revision)
 		c.promoteNextDirectWithinHeadStart(op, nowMs)
 		c.noteRejection(op.demandPeerID, RejectionCandidateFailed)
 		failed := c.validateOrAdvance(nowMs, &guard)
@@ -599,7 +625,7 @@ func (c *Controller) CandidateReady(guard CandidateGuard, nowMs int64, commitRes
 	c.debug("candidate-ready",
 		"child", c.debugPeer(op.childPeerID),
 		"candidate", c.debugTuple(att.tuple),
-		"revision", att.revision)
+		"candidateRevision", att.revision)
 	// Displaced SFU children in map order.
 	displacedSfuChildren := []string{}
 	if att.tuple.Kind == UpstreamSfu && att.tuple.Publication == PublicationReplace {
@@ -622,8 +648,9 @@ func (c *Controller) CandidateReady(guard CandidateGuard, nowMs int64, commitRes
 	}
 }
 
-// CandidateTransportConnected marks the guarded peer attempt as connected so
-// it survives the direct head start until the operation deadline.
+// CandidateTransportConnected records actual transport establishment. Peer
+// attempts survive the direct head start; room-mode silent Peer/SFU attempts
+// also require this evidence before CandidateReady may commit.
 func (c *Controller) CandidateTransportConnected(guard CandidateGuard, nowMs int64) SettleResult {
 	validation := c.validateOrAdvance(nowMs, nil)
 	op := c.operation
@@ -631,7 +658,7 @@ func (c *Controller) CandidateTransportConnected(guard CandidateGuard, nowMs int
 	if op != nil {
 		att = op.current
 	}
-	if op == nil || att == nil || att.tuple.Kind != UpstreamPeer || !c.guardMatches(guard, op, att) {
+	if op == nil || att == nil || (att.tuple.Kind != UpstreamPeer && !c.roomMedia) || !c.guardMatches(guard, op, att) {
 		return SettleResult{
 			Accepted:       false,
 			FailedPeerIDs:  failedPeerIDsFrom(validation),
@@ -643,7 +670,7 @@ func (c *Controller) CandidateTransportConnected(guard CandidateGuard, nowMs int
 	c.debug("candidate-transport-connected",
 		"child", c.debugPeer(op.childPeerID),
 		"candidate", c.debugTuple(att.tuple),
-		"revision", att.revision)
+		"candidateRevision", att.revision)
 	return SettleResult{
 		Accepted:       true,
 		FailedPeerIDs:  failedPeerIDsFrom(validation),
@@ -656,12 +683,16 @@ func (c *Controller) CandidateTransportConnected(guard CandidateGuard, nowMs int
 // and advancing the cursor; Accepted reports whether the guard was consumed.
 func (c *Controller) CandidateFailed(guard CandidateGuard, nowMs int64) SettleResult {
 	op := c.operation
+	if op != nil && op.reason == DemandPublicationAttach {
+		validation := c.validateOrAdvance(nowMs, &guard)
+		return SettleResult{Accepted: validation.consumedGuard, FailedPeerIDs: failedPeerIDsFrom(validation),
+			ActiveRevision: c.revision, Released: validation.released}
+	}
 	if op != nil && op.current != nil && c.guardMatches(guard, op, op.current) {
-		c.consumeCurrentAvailabilityOpportunity(op)
 		c.debug("candidate-failed",
 			"child", c.debugPeer(op.childPeerID),
 			"candidate", c.debugTuple(op.current.tuple),
-			"revision", op.current.revision)
+			"candidateRevision", op.current.revision)
 		c.promoteNextDirectWithinHeadStart(op, nowMs)
 		c.noteRejection(op.demandPeerID, RejectionCandidateFailed)
 	}
@@ -677,28 +708,6 @@ func (c *Controller) CandidateFailed(guard CandidateGuard, nowMs int64) SettleRe
 // OperationExpired applies head-start and deadline expiry at nowMs;
 // Accepted reports whether something expired.
 func (c *Controller) OperationExpired(nowMs int64) SettleResult {
-	if op := c.operation; op != nil && c.debugEnabled() {
-		current := op.current
-		noProgress := current != nil &&
-			current.tuple.Kind == UpstreamPeer &&
-			!current.transportConnected &&
-			c.peerCandidateHasSuccessor(op) &&
-			nowMs >= current.startedAtMs+c.directHeadStartMs() &&
-			nowMs < op.deadlineAtMs
-		event := "operation-deadline"
-		if noProgress {
-			event = "candidate-no-progress"
-		}
-		var candidate any
-		if current != nil {
-			candidate = c.debugTuple(current.tuple)
-		}
-		c.debug(event,
-			"child", c.debugPeer(op.childPeerID),
-			"candidate", candidate,
-			"cursor", op.cursor,
-			"candidateCount", len(op.candidates))
-	}
 	validation := c.validateOrAdvance(nowMs, nil)
 	return SettleResult{
 		Accepted:       validation.expired,
@@ -717,7 +726,11 @@ func (c *Controller) validateOrAdvance(nowMs int64, failedGuard *CandidateGuard)
 	if op == nil {
 		return result
 	}
+	if op.reason == DemandPublicationAttach {
+		return c.validatePublicationAttach(op, nowMs, failedGuard)
+	}
 	if !c.bootstrapOperationOwned(op) {
+		c.debugOperation("operation-stale", op, &nowMs, "reason", "bootstrap-owner")
 		if op.current != nil {
 			result.released = append(result.released, reservationResources(op.current.reservation)...)
 			c.advanceActiveRevision(op)
@@ -735,6 +748,9 @@ func (c *Controller) validateOrAdvance(nowMs int64, failedGuard *CandidateGuard)
 		return result
 	}
 	if nowMs >= op.deadlineAtMs {
+		c.debugOperation("operation-deadline", op, &nowMs)
+		c.settleCandidateOpportunity(op)
+		c.consumeCurrentCandidateOpportunity(op)
 		directConvergence := op.reason == DemandDirectConvergence
 		sfuBootstrap := op.reason == DemandSfuBootstrap
 		qualityConvergence := op.reason == DemandQualityConvergence
@@ -762,16 +778,14 @@ func (c *Controller) validateOrAdvance(nowMs int64, failedGuard *CandidateGuard)
 			failedBootstrapDemand = c.completeSfuBootstrapCarrier(op.childPeerID, nowMs, deadlineBucket, op.planAtOrLast())
 		}
 		bootstrapAvailable := !backgroundConvergence && !sfuBootstrap && c.bootstrapCandidateAvailable(op.demandPeerID)
-		if bootstrapAvailable {
-			c.consumeCurrentAvailabilityOpportunity(op)
-		} else {
+		if !bootstrapAvailable {
 			c.consumeAvailabilityOperation(op)
 		}
 		var exhausted bool
 		if sfuBootstrap {
 			exhausted = failedBootstrapDemand != ""
 		} else {
-			exhausted = !backgroundConvergence && !bootstrapAvailable && !c.hasRemainingNatOpportunity(op)
+			exhausted = !backgroundConvergence && !bootstrapAvailable && !c.hasRemainingAvailabilityOpportunity(op)
 		}
 		if bootstrapAvailable {
 			c.stageSfuBootstrap(op)
@@ -785,9 +799,9 @@ func (c *Controller) validateOrAdvance(nowMs int64, failedGuard *CandidateGuard)
 		}
 		result.expired = true
 		if failedBootstrapDemand != "" {
-			result.exhaustedChildPeerID = failedBootstrapDemand
+			result.exhaustedPeerIDs = []string{failedBootstrapDemand}
 		} else if exhausted {
-			result.exhaustedChildPeerID = op.demandPeerID
+			result.exhaustedPeerIDs = []string{op.demandPeerID}
 		}
 		return result
 	}
@@ -797,6 +811,7 @@ func (c *Controller) validateOrAdvance(nowMs int64, failedGuard *CandidateGuard)
 	child, _ := c.participants.Get(op.childPeerID)
 	demand, _ := c.participants.Get(op.demandPeerID)
 	if child == nil || !child.sessionIs(op.childSessionID) || demand == nil || !demand.sessionIs(op.demandSessionID) {
+		c.debugOperation("operation-stale", op, &nowMs, "reason", "participant-session")
 		if op.current != nil {
 			result.released = append(result.released, reservationResources(op.current.reservation)...)
 			c.advanceActiveRevision(op)
@@ -822,17 +837,21 @@ func (c *Controller) validateOrAdvance(nowMs int64, failedGuard *CandidateGuard)
 			if !guardFailed && !peerNoProgressExpired && plan != nil && c.operationCandidateValid(op, *plan, att) {
 				return result
 			}
+			bucket := RejectionCandidateFailed
 			if !guardFailed {
-				bucket := RejectionStale
+				bucket = RejectionStale
 				if peerNoProgressExpired {
 					bucket = RejectionFirstFrameTimeout
 				}
 				c.noteRejection(op.demandPeerID, bucket)
 			}
+			c.debugOperation("candidate-retired", op, &nowMs, "reason", bucket, "planAvailable", plan != nil)
 			if peerNoProgressExpired {
 				result.expired = true
 			}
 			if guardFailed || peerNoProgressExpired {
+				c.settleCandidateOpportunity(op)
+				c.consumeCurrentCandidateOpportunity(op)
 				c.consumeQualityCandidateOpportunity(op, plan)
 			}
 			if op.reason == DemandDirectConvergence {
@@ -841,7 +860,11 @@ func (c *Controller) validateOrAdvance(nowMs int64, failedGuard *CandidateGuard)
 			result.released = append(result.released, reservationResources(att.reservation)...)
 			c.advanceActiveRevision(op)
 			op.current = nil
-			op.cursor++
+			if guardFailed || peerNoProgressExpired {
+				op.cursor++
+			} else {
+				op.candidates = slices.Delete(op.candidates, op.cursor, min(op.cursor+1, len(op.candidates)))
+			}
 			c.clearCandidateTiming(op.demandPeerID)
 			result.consumedGuard = guardFailed
 			c.replanRemaining(op, nil, nil)
@@ -851,7 +874,7 @@ func (c *Controller) validateOrAdvance(nowMs int64, failedGuard *CandidateGuard)
 			if op.reason == DemandDirectConvergence {
 				c.consumeDirectContinuationCandidate(op)
 			}
-			op.cursor++
+			op.candidates = slices.Delete(op.candidates, op.cursor, op.cursor+1)
 			c.clearCandidateTiming(op.demandPeerID)
 		}
 		if op.cursor < len(op.candidates) {
@@ -878,7 +901,7 @@ func (c *Controller) validateOrAdvance(nowMs int64, failedGuard *CandidateGuard)
 		if sfuBootstrap {
 			exhausted = failedBootstrapDemand != ""
 		} else {
-			exhausted = !backgroundConvergence && !bootstrapAvailable && !c.hasRemainingNatOpportunity(op)
+			exhausted = !backgroundConvergence && !bootstrapAvailable && !c.hasRemainingAvailabilityOpportunity(op)
 		}
 		if bootstrapAvailable {
 			c.stageSfuBootstrap(op)
@@ -888,9 +911,9 @@ func (c *Controller) validateOrAdvance(nowMs int64, failedGuard *CandidateGuard)
 		}
 		c.blockAndClear(op, !backgroundConvergence && !sfuBootstrap, &result.released, c.revision != activeRevisionAtStart)
 		if failedBootstrapDemand != "" {
-			result.exhaustedChildPeerID = failedBootstrapDemand
+			result.exhaustedPeerIDs = []string{failedBootstrapDemand}
 		} else if exhausted {
-			result.exhaustedChildPeerID = op.demandPeerID
+			result.exhaustedPeerIDs = []string{op.demandPeerID}
 			c.rememberUnavailableSfuBootstrap(op.demandPeerID)
 		}
 	}
@@ -913,6 +936,7 @@ func (c *Controller) expiredFinalRoute(op *operation, backgroundConvergence, exh
 // edge and returns the resources committed before but not after, plus the
 // overlap.
 func (c *Controller) commitAttempt(op *operation, att *attempt) []*Resource {
+	c.settleCandidateOpportunity(op)
 	before := &resourceSet{}
 	before.add(c.committedResources()...)
 	old, _ := c.upstreamByViewer.Get(op.childPeerID)
@@ -948,7 +972,12 @@ func (c *Controller) commitAttempt(op *operation, att *attempt) []*Resource {
 			ConnectionID:    att.connectionID,
 			Usable:          true,
 			PhysicalActive:  true,
-			opportunityKey:  c.candidateOpportunityBase(op.childPeerID, CandidatePlan{Tuple: att.tuple}),
+			VideoReady:      !c.roomMedia || op.videoGeneration != "",
+			// Regenerate distinguishes quality trials, not the acquired route's
+			// availability opportunity if this committed connection later fails.
+			opportunityKey: c.candidateOpportunityBase(op.childPeerID, CandidatePlan{Tuple: CandidateTuple{
+				Kind: UpstreamPeer, ParentPeerID: att.tuple.ParentPeerID,
+			}}),
 		})
 		c.directContinuations.Delete(op.childPeerID)
 	} else {
@@ -981,6 +1010,7 @@ func (c *Controller) commitAttempt(op *operation, att *attempt) []*Resource {
 			ConnectionID:          att.connectionID,
 			Usable:                true,
 			PhysicalActive:        true,
+			VideoReady:            !c.roomMedia || op.videoGeneration != "",
 			Resource:              att.reservation.Edge,
 			opportunityKey:        c.candidateOpportunityBase(op.childPeerID, CandidatePlan{Tuple: att.tuple}),
 		})
@@ -1002,7 +1032,7 @@ func (c *Controller) commitAttempt(op *operation, att *attempt) []*Resource {
 			}
 			remainingParentPeerIDs = append(remainingParentPeerIDs, op.deferredParentPeerIDs...)
 		}
-		if len(remainingParentPeerIDs) > 0 {
+		if len(remainingParentPeerIDs) > 0 && c.allowsIncoming(op.childPeerID, UpstreamPeer) {
 			// Dedupe preserving first occurrence.
 			c.directContinuations.Set(op.childPeerID, &directContinuation{
 				childSessionID:        op.childSessionID,
@@ -1013,6 +1043,10 @@ func (c *Controller) commitAttempt(op *operation, att *attempt) []*Resource {
 		} else {
 			c.directContinuations.Delete(op.childPeerID)
 		}
+	}
+	if c.roomMedia && op.videoGeneration != "" {
+		edge, _ := c.upstreamByViewer.Get(op.childPeerID)
+		edge.VideoGeneration, edge.VideoConnectionID, edge.VideoReady = op.videoGeneration, att.connectionID, true
 	}
 	producerPeerIDs := []string{}
 	if oldPeer {
@@ -1075,7 +1109,7 @@ func (c *Controller) commitAttempt(op *operation, att *attempt) []*Resource {
 	c.debug("route-committed",
 		"child", c.debugPeer(op.childPeerID),
 		"route", c.debugTuple(att.tuple),
-		"revision", att.revision)
+		"candidateRevision", att.revision)
 	after := &resourceSet{}
 	after.add(c.committedResources()...)
 	released := []*Resource{}
@@ -1176,16 +1210,18 @@ func (c *Controller) operationSnapshot() *OperationSnapshot {
 		candidates = append(candidates, cloneCandidatePlan(candidate))
 	}
 	snapshot := &OperationSnapshot{
-		ChildPeerID:    op.childPeerID,
-		ChildSessionID: op.childSessionID,
-		DemandPeerID:   op.demandPeerID,
-		Reason:         op.reason,
-		BaseRevision:   op.baseRevision,
-		FactVersion:    op.builtAtFactVersion,
-		Candidates:     candidates,
-		Cursor:         op.cursor,
-		DeadlineAtMs:   op.deadlineAtMs,
-		WakeAtMs:       c.operationWakeAt(op),
+		VideoGeneration:    op.videoGeneration,
+		AttachConnectionID: op.attachConnectionID,
+		ChildPeerID:        op.childPeerID,
+		ChildSessionID:     op.childSessionID,
+		DemandPeerID:       op.demandPeerID,
+		Reason:             op.reason,
+		BaseRevision:       op.baseRevision,
+		FactVersion:        op.builtAtFactVersion,
+		Candidates:         candidates,
+		Cursor:             op.cursor,
+		DeadlineAtMs:       op.deadlineAtMs,
+		WakeAtMs:           c.operationWakeAt(op),
 	}
 	if op.current != nil {
 		current := &CurrentAttempt{
@@ -1216,9 +1252,11 @@ func (c *Controller) advanceExpiredDirectHeadStart(op *operation, nowMs int64, r
 	}
 	var activeCandidate any
 	if op.current != nil {
+		c.debugOperation("candidate-retired", op, &nowMs, "reason", RejectionFirstFrameTimeout)
+		c.settleCandidateOpportunity(op)
 		activeCandidate = c.debugTuple(op.current.tuple)
 		c.noteRejection(op.demandPeerID, RejectionFirstFrameTimeout)
-		c.consumeCurrentAvailabilityOpportunity(op)
+		c.consumeCurrentCandidateOpportunity(op)
 		*released = append(*released, reservationResources(op.current.reservation)...)
 		c.advanceActiveRevision(op)
 		op.current = nil
@@ -1241,6 +1279,9 @@ func (c *Controller) advanceExpiredDirectHeadStart(op *operation, nowMs int64, r
 }
 
 func (c *Controller) operationWakeAt(op *operation) int64 {
+	if op.reason == DemandPublicationAttach {
+		return op.deadlineAtMs
+	}
 	currentTuple := op.currentTuple()
 	if currentTuple != nil && currentTuple.Kind == UpstreamPeer &&
 		!(op.current != nil && op.current.transportConnected) &&
@@ -1330,7 +1371,8 @@ func (c *Controller) selectNextChild() string {
 				departedParents = append(departedParents, viewer.peerID)
 			}
 		}
-		if edge != nil && !edge.Usable {
+		if edge != nil && (!edge.Usable || !c.allowsIncoming(viewer.peerID, edge.Kind) ||
+			c.parentRouteRetired(edge) || c.voiceRouteMissing(viewer.peerID)) {
 			unusable = append(unusable, viewer.peerID)
 		}
 		if edge != nil && edge.Kind == UpstreamSfu &&
@@ -1350,6 +1392,33 @@ func (c *Controller) selectNextChild() string {
 		return ""
 	}
 	return candidates[0]
+}
+
+// Restore newly available session opportunities behind a healthy SFU edge.
+// Existing parent intents survive temporary capacity constraints; the normal
+// opportunity ledger still owns eligibility and the attempt budget.
+func (c *Controller) restoreDirectContinuation(peerID string) {
+	child, _ := c.participants.Get(peerID)
+	edge, _ := c.upstreamByViewer.Get(peerID)
+	if child == nil || child.sessionID == "" || !c.allowsIncoming(peerID, UpstreamPeer) ||
+		edge == nil || edge.Kind != UpstreamSfu || !edge.Usable || !edge.PhysicalActive || !c.usableRoute(peerID) {
+		return
+	}
+	var parents []string
+	if previous, ok := c.directContinuations.Get(peerID); ok {
+		parents = append(parents, previous.parentPeerIDs...)
+	}
+	for _, plan := range c.buildCandidates(peerID, false) {
+		if plan.Tuple.Kind == UpstreamPeer && plan.EndpointTransition.Kind != TransitionBoundedGap {
+			parents = append(parents, plan.Tuple.ParentPeerID)
+		}
+	}
+	if len(parents) > 0 {
+		c.directContinuations.Set(peerID, &directContinuation{
+			childSessionID: child.sessionID, sfuConnectionID: edge.ConnectionID,
+			publicationGeneration: edge.PublicationGeneration, parentPeerIDs: dedupeStrings(parents),
+		})
+	}
 }
 
 // directContinuationPick is the selectDirectContinuation result.
@@ -1420,6 +1489,7 @@ func (c *Controller) consumeDirectContinuationCandidate(op *operation) {
 	if op.reason != DemandDirectConvergence || tuple == nil || tuple.Kind != UpstreamPeer {
 		return
 	}
+	plan := op.planAt(op.cursor)
 	continuation, ok := c.directContinuations.Get(op.childPeerID)
 	if !ok {
 		return
@@ -1429,7 +1499,6 @@ func (c *Controller) consumeDirectContinuationCandidate(op *operation) {
 		return
 	}
 	continuation.parentPeerIDs = slices.Delete(continuation.parentPeerIDs, index, index+1)
-	plan := op.planAt(op.cursor)
 	if op.current != nil && op.current.connectionAttempt != nil &&
 		plan != nil &&
 		c.candidateOpportunityAvailable(op.childPeerID, *plan) {

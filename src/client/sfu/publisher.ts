@@ -5,11 +5,11 @@ import { debugRtcFailure, debugRtcStats, debugTrack } from "../lib/debug-webrtc"
 import {
   audioSenderParameterWarning,
   applyVideoCaptureProfile,
-  configureScreenAudioSender,
+  configureAudioSender,
   configureVideoSender,
   needsStartupVideoProfile,
   screenAudioBitrate,
-  screenAudioSenderCeiling,
+  audioSenderCeiling,
   senderParameterWarning,
   STARTUP_VIDEO_ENCODED_FRAMES,
   startupVideoProfile,
@@ -109,7 +109,7 @@ export class SfuPublisher {
             throw new Error("SFU publisher expected an answer");
           await peer.waitForOperation(() => peer.pc.setRemoteDescription(description));
           const audio = this.audioSender;
-          if (this.profile && audio?.track && screenAudioSenderCeiling(audio.getParameters(),
+          if (this.profile && audio?.track && audioSenderCeiling(audio.getParameters(),
             screenAudioBitrate(this.profile.maxAudioBitrate)) !== audio.getParameters().encodings[0]?.maxBitrate) {
             void this.enqueue(async () => {
               if (this.peer !== peer || !this.profile) return false;
@@ -141,7 +141,7 @@ export class SfuPublisher {
   }
 
   activate(
-    stream: MediaStream,
+    stream: MediaStream | null,
     profile: QualityProfile,
     codec: BrowserVideoCodec = "vp8",
   ): Promise<boolean> {
@@ -155,6 +155,7 @@ export class SfuPublisher {
       let video: MediaStreamTrack | null = null;
       try {
         this.failureStage = "source";
+        if (!stream) throw new Error("SFU source has no stream");
         const sourceVideo = requiredVideo(stream);
         video = this.cloneVideoTrack(sourceVideo);
         await peer.waitForOperation(() => applyVideoCaptureProfile(video!, profile));
@@ -228,7 +229,7 @@ export class SfuPublisher {
     return true;
   }
 
-  replaceStream(stream: MediaStream): Promise<boolean> {
+  replaceStream(stream: MediaStream | null): Promise<boolean> {
     return this.enqueue(async () => {
       const peer = this.peer;
       const profile = this.profile;
@@ -236,7 +237,7 @@ export class SfuPublisher {
       const previousAudio = this.audio;
       const videoSender = this.videoSender;
       const audioSender = this.audioSender;
-      if (!peer || !profile || !previousVideo || !videoSender || !audioSender)
+      if (!stream || !peer || !profile || !previousVideo || !videoSender || !audioSender)
         return false;
       const sourceVideo = requiredVideo(stream);
       const videoChanged = sourceVideo !== this.sourceVideo;
@@ -519,7 +520,7 @@ export class SfuPublisher {
       return true;
     }
     try {
-      const audio = await peer.waitForOperation(() => configureScreenAudioSender(
+      const audio = await peer.waitForOperation(() => configureAudioSender(
         audioSender,
         screenAudioBitrate(profile.maxAudioBitrate),
       ));
@@ -555,10 +556,10 @@ export class SfuPublisher {
     this.statsInFlight = stats;
     try {
       const report = await peer.waitForOperation(() => peer.pc.getStats());
-      debugRtcStats(peer.pc, report);
-      debugTrack(video, { event: "sfu-sample" });
       if (this.peer !== peer || this.video !== video || this.stats !== stats)
         return;
+      debugRtcStats(peer.pc, report);
+      debugTrack(senderCaptureTrack(video), { event: "sfu-sample", role: "sender-input", senderTrackId: video.id });
       const native = collectNativeSenderQualityFromReport(
         report,
         video.id,

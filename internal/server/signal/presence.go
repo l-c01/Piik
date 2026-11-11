@@ -56,7 +56,9 @@ func (s *Server) sendViewerPresence(roomID string) {
 		}
 		upstream := s.router.getViewerRouteUpstream(roomID, viewer.PeerID)
 		activeEdge, hasActiveEdge := s.router.resolveActiveViewerMediaEdge(roomID, viewer.PeerID)
-		mediaReady := hasActiveEdge && upstream.Kind != "none"
+		rm, _ := s.router.rooms.Get(roomID)
+		mediaReady := hasActiveEdge && upstream.Kind != "none" &&
+			rm != nil && rm.controller != nil && rm.controller.SourceVideoReady(viewer.PeerID)
 		if mediaReady {
 			if activeEdge.upstream.Kind == "sfu" {
 				mediaReady = upstream.Kind == "sfu"
@@ -148,6 +150,8 @@ func (s *Server) handleDisconnect(sess *session) {
 		return
 	}
 	s.router.disconnectParticipant(disconnected.RoomID, disconnected.PeerID, sess.sessionID)
+	s.disconnectRoomVoice(disconnected.RoomID, disconnected.PeerID, sess.sessionID)
+	s.refreshRemoteInputMembers(disconnected.RoomID)
 	if disconnected.Role == protocol.RoleHost {
 		s.broadcastHostStatus(disconnected.RoomID, false, false)
 		s.sendViewerPresence(disconnected.RoomID)
@@ -169,6 +173,10 @@ func (s *Server) handleDisconnect(sess *session) {
 		}
 		delete(s.viewerGraceTimers, key)
 		if s.store.RemoveDisconnectedViewer(roomID, peerID) {
+			if voice := s.voices[roomID]; voice != nil {
+				delete(voice.members, peerID)
+				s.syncRoomVoice(roomID)
+			}
 			s.clearViewerEvidence(roomID, peerID)
 			s.router.removeViewer(roomID, peerID)
 		}
@@ -180,8 +188,16 @@ func (s *Server) handleDisconnect(sess *session) {
 // The share generation deliberately survives.
 func (s *Server) stopSharing(roomID string) {
 	if current, ok := s.shares[roomID]; ok {
+		if host, connected := s.store.GetConnectedHost(roomID); connected {
+			if sess := s.sessionsByID[host.SessionID]; sess != nil && sess.authenticated != nil &&
+				sess.authenticated.shareGeneration == current.generation {
+				sess.authenticated.shareGeneration = ""
+			}
+		}
 		s.shares[roomID] = roomShare{generation: current.generation}
 	}
+	s.broadcastAudioPresence(roomID)
+	s.broadcastCoPlayPresence(roomID)
 	s.clearRoomViewerEvidence(roomID)
 	s.router.stopRoom(roomID)
 	for _, viewer := range s.store.GetConnectedViewers(roomID) {
@@ -210,6 +226,7 @@ func (s *Server) abandonRoom(roomID string) error {
 // closeRoom closes the host session first, then
 // viewers in store order, each told room-closed then closed with 1000.
 func (s *Server) closeRoom(closed room.ClosedRoom) {
+	s.closeRoomVoice(closed.RoomID)
 	s.clearRoomGraceTimers(closed.RoomID)
 	s.clearRoomViewerEvidence(closed.RoomID)
 	s.router.deleteRoom(closed.RoomID)
@@ -230,6 +247,9 @@ func (s *Server) revokeGrantViewers(roomID string, update room.ViewerGrantUpdate
 	if len(update.RevokedViewers) == 0 {
 		return
 	}
+	// The store has already removed their admission. Retire input identity as
+	// well; a shared relay's media connection may survive this Viewer leaving.
+	s.refreshRemoteInputMembers(roomID)
 	s.deferredViewerPresenceRooms[roomID] = struct{}{}
 	func() {
 		defer delete(s.deferredViewerPresenceRooms, roomID)
@@ -249,11 +269,15 @@ func (s *Server) revokeGrantViewers(roomID string, update room.ViewerGrantUpdate
 		}
 
 		for _, viewer := range update.RevokedViewers {
-			if viewer.SessionID == "" {
-				continue
+			if viewer.SessionID != "" {
+				s.closeRevokedViewerSession(viewer.SessionID)
 			}
-			s.closeRevokedViewerSession(viewer.SessionID)
+			if voice := s.voices[roomID]; voice != nil {
+				delete(voice.members, viewer.PeerID)
+			}
 		}
+		s.syncVoiceDemand(roomID)
+		s.syncRoomVoice(roomID)
 	}()
 	s.sendViewerPresence(roomID)
 }

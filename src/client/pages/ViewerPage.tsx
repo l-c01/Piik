@@ -1,4 +1,4 @@
-import { PawnSvg } from "../components/living/Pawn";
+import type { VideoFit } from "../media/video-geometry";
 import {
   useEffect,
   useMemo,
@@ -10,6 +10,7 @@ import {
   DEFAULT_QUALITY_SETTINGS,
   DEFAULT_ROUTE_POLICY,
   MAX_VIEWER_PASSWORD_LENGTH,
+  MAX_VIEWERS_PER_ROOM_LIMIT,
   viewerPasswordSchema,
   type IceConfig,
   type ParticipantPresenceEntry,
@@ -17,6 +18,8 @@ import {
   type PreparedRouteCandidate,
   type ServerMessage,
   type RoutePolicy,
+  type ViewerRoutePreference,
+  type CoPlayParticipant,
 } from "../../shared/protocol";
 import {
   viewerReconnectRoute,
@@ -25,12 +28,16 @@ import {
 import { AppHeader, LedStrip } from "../components/living/Header";
 import type { CouchEntry } from "../components/living/Couch";
 import { RoomInteractions } from "../components/living/RoomInteractions";
-import { RoomChatOverlay, RoomChatToggle } from "../components/living/RoomChatOverlay";
+import { RoomChatOverlay, RoomChatOverlaySettings, RoomChatToggle } from "../components/living/RoomChatOverlay";
 import type { RoomInteractionSession } from "../lib/room-interactions";
+import type { RoomVoiceSession } from "../room-voice/session";
+import { useRoomVoiceMetrics, useRoomVoiceSnapshot } from "../room-voice/use-room-voice-state";
+import { participantConnection } from "../lib/participant-connection";
+import { describeVoiceConnection, voiceConnectionDetails } from "../room-voice/VoiceConnectionDetails";
+import { RoomVoicePanel, RoomVoiceControls, RoomVoiceSettings } from "../room-voice/RoomVoicePanel";
 import { getRuntimeCapabilities } from "../lib/api";
-import { participantColor } from "../components/living/participant-color";
-import { MetricCells } from "../components/living/Metrics";
-import { PawnDetail, RouteGlyph } from "../components/living/PawnDetail";
+import { ConnectionDetails } from "../components/living/ConnectionDetails";
+import { PawnDetail } from "../components/living/PawnDetail";
 import { Lcd } from "../components/living/RoomChip";
 import { RouteTree } from "../components/living/RouteTree";
 import { Comic, type ComicKind } from "../components/living/Comic";
@@ -41,6 +48,8 @@ import {
 import { StatusIndicator } from "../components/living/StatusIndicator";
 import { Tooltip } from "../components/living/Tooltip";
 import { PlaybackControls } from "../components/living/PlaybackControls";
+import { RemoteControl } from "../components/living/RemoteControl";
+import { InputRoute } from "../remote-control/input-route";
 import { useTheaterMode } from "../components/living/use-theater-mode";
 import { LoadingStatus } from "../components/living/WaitingStatus";
 import {
@@ -50,7 +59,7 @@ import {
   Pill,
   Row,
 } from "../components/living/primitives";
-import { Glyph, type GlyphName } from "../ui/icons";
+import { Glyph } from "../ui/icons";
 import { useCopy, type CopyKey } from "../ui/copy";
 import {
   defaultViewerDisplayName,
@@ -63,13 +72,14 @@ import { deriveViewerStatus, deriveParticipantStatus } from "../ui/media-status"
 import { clearViewerGrant, getStableClientId } from "../lib/session";
 import { createOpaqueId } from "../lib/opaque-id";
 import { SignalingClient } from "../lib/signaling";
+import { readRoomPreferences, saveRoomPreferences } from "../lib/room-preferences";
 import { labelParticipantSnapshot } from "../lib/viewer-presence";
 import {
   P2pQualityProbe,
   type CandidateQualityProbeResult,
 } from "../media/candidate-quality-probe";
 import type { QualitySettings } from "../media/quality";
-import { relayCapacityMessageForBrowser } from "../media/relay-capability";
+import { relayCapacityMessageForBrowser, relayPhysicalCapacity, relaySettingsLimit, relayVolunteerLimit } from "../media/relay-capability";
 import {
   invalidateSenderQualityEvidence,
   senderQualityEvidenceFromSnapshot,
@@ -120,10 +130,12 @@ import {
   type ViewerRelayPeerFactory,
 } from "../webrtc/viewer-relay";
 import { NativeClient } from "../native/client";
+import { NativeClientConnection } from "../native/client-connection";
 import {
   NativeCapableViewerPeer,
 } from "../native/native-viewer-peer";
 import { NativeSenderPeer } from "../native/native-sender-peer";
+import { nativeRelayCapacity } from "../native/wire";
 
 interface ViewerPageProps {
   roomId: string;
@@ -154,16 +166,6 @@ interface PendingPeerRoute {
   qualityResult: CandidateQualityProbeResult;
 }
 
-function MeterTag({ icon, label }: { icon: GlyphName; label: string }) {
-  const { vis } = useCopy();
-  return (
-    <span className="lr-meter-tag" role="img" aria-label={label}>
-      <Glyph name={icon} size={17} />
-      {vis ? null : <span className="lr-cap">{label}</span>}
-    </span>
-  );
-}
-
 export function ViewerPage({
   roomId,
   viewerGrant,
@@ -188,6 +190,8 @@ export function ViewerPage({
     null,
   );
   const [peerSnapshot, setPeerSnapshot] = useState<PeerSnapshot | null>(null);
+  const [, refreshInput] = useState(0);
+  const inputRoute = useMemo(() => new InputRoute(() => refreshInput(value => value + 1)), []);
   const [sfuUpstream, setSfuUpstream] = useState<SfuUpstreamState | null>(null);
   const [assignedRoute, setAssignedRoute] = useState<{
     revision: number;
@@ -202,6 +206,7 @@ export function ViewerPage({
   const [showConnectionDetails, setShowConnectionDetails] = useState(false);
   const [showTopology, setShowTopology] = useState(false);
   const [theaterMode, setTheaterMode] = useTheaterMode();
+  const [audioAvailable, setAudioAvailable] = useState<boolean | null>(null);
   const [hasCustomDisplayName, setHasCustomDisplayName] = useState(
     () => readStoredDisplayName() !== null,
   );
@@ -230,11 +235,7 @@ export function ViewerPage({
   // own peer id (mirrors the authenticated message for couch/route-tree).
   const [selectedPawn, setSelectedPawn] = useState<string | null>(null);
   const [selfPeerId, setSelfPeerId] = useState<string | null>(null);
-  const [routeMetricsExpanded, setRouteMetricsExpanded] = useState(false);
-  const [relayMetricsExpanded, setRelayMetricsExpanded] = useState(false);
-  const [downstreamMetricsExpanded, setDownstreamMetricsExpanded] =
-    useState(false);
-  const [pawnMetricsExpanded, setPawnMetricsExpanded] = useState(false);
+  const [coPlayParticipants, setCoPlayParticipants] = useState<CoPlayParticipant[]>([]);
 
   const mediaProofGeneration = presentationState.media?.generation ?? null;
   const mediaProofEpoch = presentationState.media?.proofEpoch ?? null;
@@ -264,6 +265,31 @@ export function ViewerPage({
   const viewerSfuRouteRef = useRef<ViewerSfuRoute | null>(null);
   const signalRef = useRef<SignalingClient | null>(null);
   const [interactionSession, setInteractionSession] = useState<RoomInteractionSession | null>(null);
+  const [roomVoiceSession, setRoomVoiceSession] = useState<RoomVoiceSession | null>(null);
+  const roomVoiceSnapshot = useRoomVoiceSnapshot(roomVoiceSession);
+  const roomVoice = roomVoiceSnapshot?.connected ? roomVoiceSnapshot.room : null;
+  const ownVoiceConnection = describeVoiceConnection(roomVoiceSnapshot);
+  const voiceMetrics = useRoomVoiceMetrics(roomVoiceSession, showConnectionDetails || selectedPawn !== null, roomVoice);
+  const [pictureFit, setPictureFit] = useState<VideoFit>(() => readRoomPreferences().pictureFit);
+  const [pictureRotation, setPictureRotation] = useState(() => readRoomPreferences().pictureRotation);
+  const [remoteTouchMode, setRemoteTouchMode] = useState(() => readRoomPreferences().remoteTouchMode);
+  const [routeOptions, setRouteOptions] = useState<{ sfu: boolean; sfuOnly: boolean } | null>(null);
+  const [routePreference, setRoutePreference] = useState<ViewerRoutePreference>("auto");
+  const [routePreferencePending, setRoutePreferencePending] = useState(false);
+  const [routePreferenceRejected, setRoutePreferenceRejected] = useState(false);
+  const [relayVolunteerSupported, setRelayVolunteerSupported] = useState(false);
+  const [relayVolunteerEnabled, setRelayVolunteerEnabled] = useState(false);
+  const [relayVolunteerPending, setRelayVolunteerPending] = useState(false);
+  const [relayCapacityCustomizable, setRelayCapacityCustomizable] = useState(false);
+  const [relayVolunteerLimits, setRelayVolunteerLimits] = useState(() => relayVolunteerLimit(null, MAX_ENDPOINT_MEDIA_CHILDREN, MAX_VIEWERS_PER_ROOM_LIMIT));
+  const requestRelayVolunteerRef = useRef<((enabled: boolean, capacity?: number) => void) | null>(null);
+  const [peerOnly, setPeerOnly] = useState(false);
+  useEffect(() => {
+    if (signalStatus !== "connected") {
+      setRoutePreferencePending(false);
+      setRelayVolunteerPending(false);
+    }
+  }, [signalStatus]);
   const presentationStateRef = useRef(presentationState);
   presentationStateRef.current = presentationState;
   function dispatchPresentation(action: ViewerPresentationAction): void {
@@ -446,7 +472,6 @@ export function ViewerPage({
   useEffect(() => {
     let active = true;
     let currentIceConfig: IceConfig | null = null;
-    let currentHostOnline = false;
     let currentHostPaused = false;
     let currentPeerId: string | null = null;
     let currentRouteRevision = 0;
@@ -458,6 +483,11 @@ export function ViewerPage({
       connectionId: string;
     } | null = null;
     let endpointMediaCopyCapacity = MAX_ENDPOINT_MEDIA_CHILDREN;
+    let relayBackendCapacity: number | null = null;
+    let ordinaryRelayCapacity = MAX_ENDPOINT_MEDIA_CHILDREN;
+    let requestedRelayCapacity: number | null = null;
+    let relayVolunteerAvailable = false;
+    let relaySettingsAvailable = false;
     let viewerAuthorizationGeneration: string | null = null;
     let currentQualitySettings: QualitySettings = DEFAULT_QUALITY_SETTINGS;
     let currentRoutePolicy: RoutePolicy = DEFAULT_ROUTE_POLICY;
@@ -480,38 +510,19 @@ export function ViewerPage({
     });
     setRelayChildEvidence(relayChildEvidenceStore.getSnapshot());
     let sfuTransportConnected = false;
-    let nativeClientConnection: { promise: Promise<NativeClient | null>; controller: AbortController } | null = null;
+    const nativeConnection = new NativeClientConnection(signal =>
+      NativeClient.connect({ waitForPermission: false, signal }).catch(() => null));
     let nativeViewerAvailable = true;
     const nativeViewerSessionId = createOpaqueId();
 
     const releaseNativeClient = (): void => {
-      const connecting = nativeClientConnection;
-      nativeClientConnection = null;
-      connecting?.controller.abort();
-      void connecting?.promise.then((client) => client?.close());
+      nativeConnection.release();
     };
 
     const acquireNativeClient = async (): Promise<NativeClient | null> => {
       if (!active || !clientActivationRef.current || !nativeViewerAvailable) return null;
-      if (!nativeClientConnection) {
-        const controller = new AbortController();
-        const promise = NativeClient.connect({ waitForPermission: false, signal: controller.signal }).catch(() => null).then((client) => {
-          if (!client || !active || nativeClientConnection !== connecting) {
-            if (nativeClientConnection === connecting) nativeClientConnection = null;
-            client?.close();
-            return null;
-          }
-          client.onClose(() => {
-            if (nativeClientConnection === connecting) nativeClientConnection = null;
-          });
-          return client;
-        });
-        const connecting = { promise, controller };
-        nativeClientConnection = connecting;
-      }
-      const connecting = nativeClientConnection;
-      const client = await connecting.promise;
-      return active && nativeViewerAvailable && nativeClientConnection === connecting ? client : null;
+      const client = await nativeConnection.acquire();
+      return active && nativeViewerAvailable && nativeConnection.current === client ? client : null;
     };
 
     function createViewerMediaPeer(
@@ -529,7 +540,7 @@ export function ViewerPage({
         acquireNativeClient,
         () => { nativeViewerAvailable = false; },
         nativeViewerSessionId,
-        MAX_ENDPOINT_MEDIA_CHILDREN,
+        MAX_VIEWERS_PER_ROOM_LIMIT,
       );
     }
 
@@ -583,6 +594,7 @@ export function ViewerPage({
       {
         onStatus: (status) => {
           if (active) {
+            if (status !== "connected") setCoPlayParticipants([]);
             dispatchPresentation({ type: "signal", signal: status });
           }
         },
@@ -606,8 +618,62 @@ export function ViewerPage({
       },
     );
     setInteractionSession(null);
+    setRouteOptions(null);
+    setRelayVolunteerSupported(false);
+    setRelayVolunteerEnabled(false);
+    setRelayVolunteerPending(false);
+    setRelayCapacityCustomizable(false);
+    function updateRelayVolunteer(enabled = signal.relayVolunteerRequest?.enabled ?? false, capacity?: number, send = true): void {
+      if (capacity !== undefined) requestedRelayCapacity = capacity;
+      // Keep consent in the signaling owner before asynchronous App discovery.
+      // Until its backend is known, an App gets only the legacy physical bound.
+      const backend = relayBackendCapacity ?? (clientActivationRef.current ? MAX_ENDPOINT_MEDIA_CHILDREN : MAX_VIEWERS_PER_ROOM_LIMIT);
+      if (relaySettingsAvailable && enabled && requestedRelayCapacity === null) {
+        requestedRelayCapacity = Math.min(ordinaryRelayCapacity, backend);
+      }
+      const limits = relaySettingsAvailable
+        ? relaySettingsLimit(requestedRelayCapacity, ordinaryRelayCapacity, backend, enabled)
+        : relayVolunteerLimit(requestedRelayCapacity, ordinaryRelayCapacity, backend);
+      setRelayVolunteerLimits({ ...limits, available: relayBackendCapacity === null || limits.available });
+      if (!send || !relayVolunteerAvailable) return;
+      const effective = enabled
+        ? relaySettingsAvailable ? requestedRelayCapacity ?? ordinaryRelayCapacity : limits.capacity
+        : backend;
+      const intent = signal.relayVolunteerRequest;
+      if (intent?.enabled === enabled && intent.capacity === effective &&
+        intent.physicalCapacity === (relaySettingsAvailable ? backend : undefined)) return;
+      setRelayVolunteerPending(true);
+      if (!signal.setRelayVolunteer(enabled, effective, relaySettingsAvailable ? backend : undefined)) setRelayVolunteerPending(false);
+    }
+    requestRelayVolunteerRef.current = (enabled, capacity) => {
+      updateRelayVolunteer(enabled, capacity);
+      void acquireNativeClient().then(client => {
+        if (!active || relayBackendCapacity !== null) return;
+        relayBackendCapacity = client
+          ? nativeRelayCapacity(MAX_VIEWERS_PER_ROOM_LIMIT, client.health) : MAX_VIEWERS_PER_ROOM_LIMIT;
+        updateRelayVolunteer();
+      });
+    };
+    setAudioAvailable(null);
     void getRuntimeCapabilities().then(capabilities => {
-      if (active && capabilities.roomInteractions) setInteractionSession(signal.enableRoomInteractions());
+      if (active && capabilities.audioPresence) signal.enableAudioPresence();
+      if (active && capabilities.coPlayPresence) signal.enableCoPlayPresence();
+      if (active && capabilities.roomInteractions) setInteractionSession(signal.enableRoomInteractions(capabilities.roomReactionIds));
+      if (active && capabilities.roomVoice) setRoomVoiceSession(signal.enableRoomVoice({ listeningPresence: capabilities.roomVoiceListeningPresence, bitrate: capabilities.roomVoiceBitrate }));
+      if (active) {
+        relaySettingsAvailable = capabilities.roomRelayCapacity === true && !capabilities.sfuOnly;
+        setRelayCapacityCustomizable(relaySettingsAvailable);
+        relayVolunteerAvailable = (relaySettingsAvailable || capabilities.relayVolunteer) && !capabilities.sfuOnly;
+        setRelayVolunteerSupported(relayVolunteerAvailable);
+        updateRelayVolunteer(undefined, undefined, relaySettingsAvailable || relayBackendCapacity !== null);
+      }
+      if (active && capabilities.remoteInput) inputRoute.enable(identity => signal.send({ type: "subscribe-remote-input", ...identity }));
+      if (active && capabilities.viewerRouteSelection) {
+        const saved = readRoomPreferences().routePreference;
+        const allowed = saved === "sfu" ? capabilities.sfu : saved !== "p2p" || !capabilities.sfuOnly;
+        signal.enableViewerRouteSelection(allowed ? saved : "auto");
+        setRouteOptions({ sfu: capabilities.sfu, sfuOnly: capabilities.sfuOnly === true });
+      }
     }).catch(() => { /* Optional room data never blocks viewing. */ });
     signalRef.current = signal;
     const qualityEvidenceReporter = new ViewerQualityEvidenceReporter(
@@ -719,6 +785,12 @@ export function ViewerPage({
       if (!remoteMediaRef.current?.stream) {
         return null;
       }
+      const capacity = source
+        ? nativeRelayCapacity(MAX_VIEWERS_PER_ROOM_LIMIT, source.client.health) : MAX_VIEWERS_PER_ROOM_LIMIT;
+      if (relayBackendCapacity !== capacity) {
+        relayBackendCapacity = capacity;
+        updateRelayVolunteer();
+      }
       const sourceKey = source
         ? `native:${source.sessionId}:${source.connectionId}:${source.generation}`
         : "browser";
@@ -772,6 +844,7 @@ export function ViewerPage({
         currentIceConfig,
         currentQualitySettings,
         {
+          onInputChannel: (channel, connection) => inputRoute.attachChild(channel, connection),
           sendSignal: (targetPeerId, payload) =>
             active
               ? signal.send({
@@ -898,6 +971,7 @@ export function ViewerPage({
         snapshot !== null &&
         snapshot.peerId === probe.parentPeerId &&
         probe.peer?.hasConnectionId(snapshot.connectionId) === true &&
+        probe.peer.isConnected() &&
         probe.decodedFrame
       );
     }
@@ -939,6 +1013,7 @@ export function ViewerPage({
       }
       let route: ViewerSfuRoute;
       route = new ViewerSfuRoute(currentPeerId!, {
+        onInputChanged: () => refreshInput(value => value + 1),
         activatePeer: async (assignment, revision) => {
           if (!active || viewerSfuRoute !== route) {
             return;
@@ -958,6 +1033,7 @@ export function ViewerPage({
               discardPendingPeer();
               return false;
             }
+            if (!probe.peer.isConnected()) return "waiting";
             const previousPeer = peerRef.current;
             const activatedPeer = probe.peer;
             activatedPeer.stopDecodedFrameProof();
@@ -1131,7 +1207,7 @@ export function ViewerPage({
         },
         onSfuStream: (
           nextStream,
-          assignment,
+          _assignment,
           initialVideoStream,
           revision,
         ) => {
@@ -1140,7 +1216,7 @@ export function ViewerPage({
           }
           const previousChildPeerIds = currentAssignment.childPeerIds;
           currentAssignment = limitMediaAssignment(
-            { parentPeerId: null, childPeerIds: assignment.childPeerIds },
+            { parentPeerId: null, childPeerIds: currentAssignment.childPeerIds },
             endpointMediaCopyCapacity,
           );
           reconcileRelayChildren(previousChildPeerIds);
@@ -1297,7 +1373,7 @@ export function ViewerPage({
               if (snapshot.connectionId !== probe.candidateConnectionId) return;
               probe.snapshot = snapshot;
               noteReceiveFailure(snapshot, probe.revision);
-              if (probe.qualityProbe) {
+              if (probe.qualityProbe && !probe.readySent) {
                 if (
                   pageSuspended ||
                   currentHostPaused ||
@@ -1312,21 +1388,10 @@ export function ViewerPage({
                     activePeerMetrics,
                     snapshot.metrics,
                   );
-                  if (
-                    probe.qualityResult === "rejected" &&
-                    signal.send({
-                      type: "route-failed",
-                      revision: probe.revision,
-                      phase: "prepare",
-                      connectionId: probe.candidateConnectionId,
-                    })
-                  ) {
-                    discardPendingPeer();
-                    return;
-                  }
                 }
               }
               provePendingPeer();
+              if (peer.isConnected()) viewerSfuRoute?.retryPeerActivation(snapshot.connectionId);
             } else if (active && peerRef.current === peer) {
               noteReceiveFailure(snapshot, currentRouteRevision);
               activePeerMetrics = snapshot.metrics;
@@ -1354,12 +1419,6 @@ export function ViewerPage({
           },
           onRecoveryExhausted: (parentPeerId, connectionId): boolean => {
             if (pendingPeer === probe && peer.hasConnectionId(connectionId)) {
-              signal.send({
-                type: "route-failed",
-                revision: probe.revision,
-                phase: "prepare",
-                connectionId,
-              });
               probe.peer = null;
               probe.stream = null;
               probe.snapshot = null;
@@ -1367,6 +1426,14 @@ export function ViewerPage({
               probe.connectedSent = false;
               probe.readySent = false;
               peer.dispose();
+              if (!viewerSfuRoute?.retryPeerActivation(connectionId)) {
+                signal.send({
+                  type: "route-failed",
+                  revision: probe.revision,
+                  phase: "prepare",
+                  connectionId,
+                });
+              }
               return true;
             }
             return peerRef.current === peer
@@ -1420,15 +1487,8 @@ export function ViewerPage({
               noteReceiveFailure(snapshot, currentRouteRevision);
               activePeerMetrics = snapshot.metrics;
               offerPeerQualityEvidence(snapshot, peer);
-              if (
-                !currentHostOnline &&
-                (snapshot.connectionState === "failed" ||
-                  snapshot.connectionState === "closed")
-              ) {
-                clearPeerState();
-                invalidatePresentedMedia();
-                return;
-              }
+              // Host signaling presence does not retire this edge's recovery
+              // or the relay's downstream connections.
               setPeerSnapshot(snapshot);
               dispatchPresentation({
                 type: "connection",
@@ -1474,14 +1534,39 @@ export function ViewerPage({
       message: ServerMessage,
       authorityToken: number,
     ): Promise<void> {
+      if (message.type === "relay-volunteer") {
+        setRelayVolunteerEnabled(message.enabled);
+        if (message.roomCapacity !== undefined) {
+          ordinaryRelayCapacity = message.roomCapacity;
+          updateRelayVolunteer(undefined, undefined, false);
+        }
+        const intent = signal.relayVolunteerRequest;
+        const applied = intent?.settings ? Math.min(intent.capacity, intent.physicalCapacity!) : intent?.capacity;
+        setRelayVolunteerPending(intent !== null && (intent.enabled !== message.enabled ||
+          message.enabled && applied !== message.capacity));
+        // Withdrawal is a controller handoff. Retain physical room for old
+        // children until its assignments retire them, including on reauth.
+        endpointMediaCopyCapacity = Math.max(endpointMediaCopyCapacity, relayPhysicalCapacity(message.capacity));
+        viewerRelay?.updateCapacity(endpointMediaCopyCapacity);
+        return;
+      }
+      if (message.type === "viewer-route-preference") {
+        setRoutePreference(message.preference);
+        setRoutePreferencePending(false);
+        setRoutePreferenceRejected(!message.accepted);
+        return;
+      }
       if (message.type === "authenticated") {
+        inputRoute.reauthenticate();
         dispatchPresentation({ type: "access", access: "ready" });
         setViewerPasswordDraft("");
         setViewerPasswordError(null);
         relayChildEvidenceStore.clear();
+        if (!relaySettingsAvailable) ordinaryRelayCapacity = message.endpointMediaCopyCapacity;
+        endpointMediaCopyCapacity = Math.max(endpointMediaCopyCapacity, relayPhysicalCapacity(message.endpointMediaCopyCapacity));
         currentPeerId = message.peerId;
         setSelfPeerId(message.peerId);
-        endpointMediaCopyCapacity = message.endpointMediaCopyCapacity;
+        setRelayVolunteerPending(signal.relayVolunteerRequest !== null);
         currentAssignment = limitMediaAssignment(
           currentAssignment,
           endpointMediaCopyCapacity,
@@ -1490,6 +1575,7 @@ export function ViewerPage({
         viewerAuthorizationGeneration =
           message.viewerAuthorizationGeneration;
         currentRoutePolicy = message.routePolicy;
+        setPeerOnly(message.routePolicy.peerOnly);
         const nextRouteRevision = message.routeRevision;
         if (nextRouteRevision !== currentRouteRevision) {
           relayChildEvidenceStore.clear();
@@ -1507,9 +1593,10 @@ export function ViewerPage({
           undefined,
           true,
         );
-        signal.send(relayCapacityMessageForBrowser());
+        if (!relaySettingsAvailable) signal.send(relayCapacityMessageForBrowser());
+        // Normalize this visit's limit before signaling replays its intent.
+        updateRelayVolunteer();
         currentIceConfig = message.iceConfig;
-        currentHostOnline = message.hostOnline;
         const sharingPaused = message.hostPaused ?? false;
         if (currentHostPaused !== sharingPaused && sharingPaused) {
           invalidatePresentedMedia();
@@ -1660,6 +1747,7 @@ export function ViewerPage({
         ) {
           currentShareGeneration = message.shareGeneration;
           currentRoutePolicy = message.routePolicy;
+          setPeerOnly(message.routePolicy.peerOnly);
         }
         return;
       }
@@ -1729,8 +1817,16 @@ export function ViewerPage({
         );
         return;
       }
+      if (message.type === "audio-presence") {
+        setAudioAvailable(message.available);
+        return;
+      }
+      if (message.type === "co-play-presence") {
+        setCoPlayParticipants(message.participants);
+        return;
+      }
       if (message.type === "host-status") {
-        currentHostOnline = message.online;
+        if (!message.online) setCoPlayParticipants([]);
         if (currentHostPaused !== message.paused && message.paused) {
           invalidatePresentedMedia();
         }
@@ -1755,6 +1851,7 @@ export function ViewerPage({
         return;
       }
       if (message.type === "sharing-stopped") {
+        setAudioAvailable(null);
         invalidatePresentedMedia();
         currentRouteAssignment = null;
         currentRouteConnectionId = null;
@@ -1762,7 +1859,6 @@ export function ViewerPage({
         currentShareGeneration = null;
         currentRoutePolicy = DEFAULT_ROUTE_POLICY;
         setAssignedRoute(null);
-        currentHostOnline = false;
         currentHostPaused = false;
         clearViewerSfuRoute();
         clearPeerState(true);
@@ -1816,6 +1912,7 @@ export function ViewerPage({
     signal.start();
     return () => {
       active = false;
+      requestRelayVolunteerRef.current = null;
       document.removeEventListener("freeze", suspendForPageLifecycle);
       document.removeEventListener("resume", recoverFromPageLifecycle);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
@@ -1828,6 +1925,7 @@ export function ViewerPage({
       }
       relayChildEvidenceStore.clear();
       signal.stop();
+      inputRoute.dispose();
       clearParticipantPresence();
       if (signalRef.current === signal) {
         signalRef.current = null;
@@ -1848,6 +1946,10 @@ export function ViewerPage({
       releaseNativeClient();
     };
   }, [roomId, viewerGrant, viewerPasswordAttempt]);
+
+  useEffect(() => {
+    inputRoute.setUpstream(peerRef.current?.getRemoteInput?.() ?? viewerSfuRouteRef.current?.getRemoteInput() ?? null);
+  });
 
   useEffect(() => {
     const video = videoRef.current;
@@ -2032,7 +2134,7 @@ export function ViewerPage({
             <div className="lr-join-panel">
               <Comic kind={deniedComic} theme="paper" tone={viewerStatus.activity.tone} />
               <span className="visually-hidden" role="alert">
-                {t(deniedMessageKey)} · {t(deniedHintKey, { site: window.location.host })}
+                {t(deniedMessageKey)}{"\n"}{t(deniedHintKey, { site: window.location.host })}
               </span>
               {vis ? null : (
                 <div className="lr-access-text">
@@ -2144,29 +2246,33 @@ export function ViewerPage({
       (entry): entry is { viewer: typeof entry.viewer; evidence: ViewerQualityEvidence } =>
         entry.evidence !== null,
     );
+  const pictureActive = presentationState.host === "online" || presentationState.host === "paused";
   const couchEntries: CouchEntry[] = viewers.map((viewer) => {
     const isSelf = selfPeerId !== null && viewer.peerId === selfPeerId;
+    const upstream = participantConnection(viewer, pictureActive, roomVoice).upstream;
     const isChild =
       !isSelf &&
       selfPeerId !== null &&
-      viewer.upstream.kind === "peer" &&
-      viewer.upstream.peerId === selfPeerId;
+      upstream.kind === "peer" &&
+      upstream.peerId === selfPeerId;
     return {
       key: viewer.peerId,
       name: viewer.label,
-      status: deriveParticipantStatus(viewer, presentationState.host === "online" || presentationState.host === "paused"),
+      status: deriveParticipantStatus(viewer, pictureActive, undefined, roomVoice),
+      collaboration: coPlayParticipants.some(participant => participant.peerId === viewer.peerId),
       you: isSelf,
       selectable: isChild ? undefined : false,
     };
   });
   const selectableRelayChildren = viewers
     .filter(
-      (viewer) =>
-        selfPeerId !== null &&
-        viewer.upstream.kind === "peer" &&
-        viewer.upstream.peerId === selfPeerId,
+      (viewer) => {
+        const upstream = participantConnection(viewer, pictureActive, roomVoice).upstream;
+        return selfPeerId !== null && upstream.kind === "peer" && upstream.peerId === selfPeerId;
+      },
     )
     .map((viewer) => viewer.peerId);
+  const selectedRelayChild = viewers.find(viewer => viewer.peerId === selectedPawn && selectableRelayChildren.includes(viewer.peerId));
 
   return (
     <div className="lr-app">
@@ -2194,6 +2300,7 @@ export function ViewerPage({
           >
             <video
               ref={videoRef}
+              style={{ objectFit: pictureFit }}
               autoPlay
               tabIndex={0}
               inert={!remoteMedia}
@@ -2214,10 +2321,45 @@ export function ViewerPage({
               onEnded={invalidateQualityPresentation}
             />
             <PlaybackControls
-              extraActions={<RoomChatToggle session={interactionSession} />}
+              overlayAction={<RoomChatToggle session={interactionSession} />}
+              overlaySettings={interactionSession && <RoomChatOverlaySettings session={interactionSession} />}
+              remoteActions={<RemoteControl channel={inputRoute.current} videoRef={videoRef}
+                  pictureFit={pictureFit} pictureRotation={pictureRotation} touchMode={remoteTouchMode}
+                  available={presentation.overlay === "none" && presentation.hasCurrentFrame} />}
+              settings={{ pictureFit, pictureRotation, setPictureRotation: rotation => {
+                setPictureRotation(rotation); saveRoomPreferences({ pictureRotation: rotation });
+              }, setPictureFit: fit => {
+                setPictureFit(fit); saveRoomPreferences({ pictureFit: fit });
+              },
+                remoteTouch: inputRoute.current ? {
+                  mode: remoteTouchMode,
+                  onChange: mode => { setRemoteTouchMode(mode); saveRoomPreferences({ remoteTouchMode: mode }); },
+                } : undefined,
+                route: routeOptions ? {
+                  preference: routePreference, sfuAvailable: routeOptions.sfu && !peerOnly,
+                  sfuOnly: routeOptions.sfuOnly, peerOnly,
+                  disabled: signalStatus !== "connected" || routePreferencePending,
+                  rejected: routePreferenceRejected,
+                  onChange: preference => {
+                    if (signalRef.current?.setViewerRoutePreference(preference)) {
+                      saveRoomPreferences({ routePreference: preference });
+                      setRoutePreferencePending(true); setRoutePreferenceRejected(false);
+                    }
+                  },
+                } : undefined,
+                relayVolunteer: relayVolunteerSupported ? {
+                  customizable: relayCapacityCustomizable,
+                  enabled: relayVolunteerEnabled, pending: relayVolunteerPending,
+                  ...relayVolunteerLimits,
+                  disabled: signalStatus !== "connected" || relayVolunteerPending || (!relayVolunteerLimits.available && !relayVolunteerEnabled),
+                  onChange: enabled => requestRelayVolunteerRef.current?.(enabled),
+                  onCapacityChange: capacity => requestRelayVolunteerRef.current?.(true, capacity),
+                } : undefined,
+              }}
               videoRef={videoRef}
               stream={remoteMedia?.stream ?? null}
               audioTrackKey={remoteMedia?.audioTrackKey}
+              audioAvailable={audioAvailable}
               theaterMode={theaterMode}
               onToggleTheater={() => setTheaterMode((current) => !current)}
               onReconnect={retryConnection}
@@ -2283,6 +2425,13 @@ export function ViewerPage({
             )}
           </div>
           <RoomInteractions session={interactionSession}
+            voiceState={roomVoice}
+            voice={roomVoiceSession ? {
+              content: onSelect => <RoomVoicePanel session={roomVoiceSession} onSelectParticipant={onSelect}
+                names={new Map((participantPresence ?? []).map(person => [person.peerId, person.displayName]))} />,
+              settings: <RoomVoiceSettings session={roomVoiceSession} />,
+              controls: <RoomVoiceControls session={roomVoiceSession} />,
+            } : undefined}
             view="viewer"
             host={
               labeledHostPresence
@@ -2368,6 +2517,7 @@ export function ViewerPage({
                       key="edit-name"
                       icon="pencil"
                       cap="common.edit"
+                      collapsibleCaption
                       title="host.nameEdit"
                       hint="hint-rename"
                       onClick={() => {
@@ -2398,14 +2548,16 @@ export function ViewerPage({
                     icon="gauge"
                     cap="host.details"
                     title={
-                      showConnectionDetails ? "host.details.hide" : "host.details"
+                      showConnectionDetails ? "host.details.hide" : "host.details.show"
                     }
                     hint={showConnectionDetails ? "hint-collapse" : "hint-details"}
                     tone={showConnectionDetails ? "on" : undefined}
                     expanded={showConnectionDetails}
                     controls="viewer-details-panel"
                     disabled={
+                      !showConnectionDetails &&
                       !routePresentation.route &&
+                      !ownVoiceConnection &&
                       !relaySnapshot &&
                       freshRelayChildEvidence.length === 0
                     }
@@ -2436,70 +2588,43 @@ export function ViewerPage({
               </div>
             </div>
           </div>
-          {showConnectionDetails && routePresentation.route ? (
+          {showConnectionDetails && (routePresentation.route || ownVoiceConnection || relaySnapshot || freshRelayChildEvidence.length > 0) ? (
             <Row sub>
-              <div id="viewer-details-panel" style={{ display: "contents" }}>
-                <MeterTag icon="arrowDown" label={t("stats.title")} />
-                <RouteGlyph route={routePresentation.route} />
-                {routeMetrics ? (
-                  <MetricCells
-                    metrics={routeMetrics}
-                    direction="receive"
-                    expanded={routeMetricsExpanded}
-                    onToggle={setRouteMetricsExpanded}
-                  />
-                ) : null}
-              </div>
+              <ConnectionDetails id="viewer-details-panel" rows={[
+                ...(routePresentation.route ? [{ key: "picture", media: "video" as const, label: t("stats.sharedMedia"),
+                  icon: "arrowDown" as const, route: routePresentation.route, metrics: routeMetrics, direction: "receive" as const,
+                }] : []),
+                ...(relaySnapshot ? [{ key: "relay", media: "video" as const, label: t("stats.relay"),
+                  icon: "arrowUp" as const, metrics: relaySnapshot.metrics, direction: "send" as const,
+                }] : []),
+                ...freshRelayChildEvidence.map(({ viewer, evidence }) => ({ key: `downstream/${viewer.peerId}`, media: "video" as const,
+                  label: `${t("stats.downstream")} · ${viewer.label}`, icon: "arrowUp" as const,
+                  metrics: metricsFromQualityEvidence(evidence), direction: "receive" as const, detailOnly: true,
+                })),
+                ...voiceConnectionDetails({ voice: roomVoiceSnapshot, metrics: voiceMetrics, t,
+                  peerName: id => id === labeledHostPresence?.peerId ? labeledHostPresence.label : viewers.find(viewer => viewer.peerId === id)?.label ?? t("common.name.viewerDefault") }),
+              ]} />
             </Row>
           ) : null}
-          {showConnectionDetails && relaySnapshot ? (
-            <Row sub>
-              <MeterTag icon="arrowUp" label={t("stats.relay")} />
-              <MetricCells
-                metrics={relaySnapshot.metrics}
-                direction="send"
-                expanded={relayMetricsExpanded}
-                onToggle={setRelayMetricsExpanded}
-              />
-            </Row>
-          ) : null}
-          {showConnectionDetails
-            ? freshRelayChildEvidence.map(({ viewer, evidence }) => (
-                <Row sub key={viewer.peerId} label={viewer.label}>
-                  <MeterTag icon="arrowUp" label={t("stats.downstream")} />
-                  <span className="lr-pawn-mini">
-                    <PawnSvg color={participantColor(viewer.peerId)} identity={viewer.peerId} />
-                  </span>
-                  <span className="lr-pawn-detail-name">{viewer.label}</span>
-                  <MetricCells
-                    metrics={metricsFromQualityEvidence(evidence)}
-                    direction="receive"
-                    expanded={downstreamMetricsExpanded}
-                    onToggle={setDownstreamMetricsExpanded}
-                  />
-                </Row>
-              ))
-            : null}
-          {selectedPawn !== null && selectedChildEvidence ? (
+          {selectedRelayChild ? (
             <PawnDetail
-              pawnKey={selectedPawn}
-              name={
-                viewers.find((viewer) => viewer.peerId === selectedPawn)
-                  ?.label ?? selectedPawn
-              }
+              pawnKey={selectedRelayChild.peerId}
+              name={selectedRelayChild.label}
               route={null}
-              metrics={metricsFromQualityEvidence(selectedChildEvidence)}
+              metrics={selectedChildEvidence ? metricsFromQualityEvidence(selectedChildEvidence) : null}
               direction="receive"
-              tag={{ icon: "arrowUp", label: t("stats.downstream") }}
-              expanded={pawnMetricsExpanded}
-              onToggleMetrics={setPawnMetricsExpanded}
+              tag={selectedChildEvidence ? { icon: "arrowUp", label: t("stats.downstream") } : undefined}
               onClose={() => setSelectedPawn(null)}
+              voiceDetails={voiceConnectionDetails({ voice: roomVoiceSnapshot, peerId: selectedRelayChild.peerId, metrics: voiceMetrics, t,
+                peerName: id => id === labeledHostPresence?.peerId ? labeledHostPresence.label : viewers.find(viewer => viewer.peerId === id)?.label ?? t("common.name.viewerDefault") })}
             />
           ) : null}
           {showTopology && labeledHostPresence ? (
             <Row sub>
               <RouteTree
                 hostPeerId={labeledHostPresence.peerId}
+                pictureActive={pictureActive}
+                voice={roomVoice}
                 hostLabel={labeledHostPresence.label}
                 viewers={viewers}
                 selfPeerId={selfPeerId}

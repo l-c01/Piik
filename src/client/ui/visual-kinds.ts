@@ -62,6 +62,7 @@ export type Set1Kind =
 export type Set2Kind =
   | "hint-copy-code"
   | "hint-shuffle-code"
+  | "hint-create-room"
   | "hint-copy-invite"
   | "hint-invite-link"
   | "hint-client-link"
@@ -89,6 +90,7 @@ export type AdmissionHintKind =
   | "hint-admission-invite";
 
 export type Set4Kind =
+  | "hint-help"
   | "hint-topology"
   | "hint-close"
   | "hint-rename"
@@ -97,16 +99,20 @@ export type Set4Kind =
   | "hint-join-go"
   | "hint-theater"
   | "hint-theater-exit"
+  | "hint-route-auto"
   | "hint-route-p2p"
   | "hint-route-p2p-required"
+  | "hint-route-sfu-required"
   | "hint-route-sfu"
-  | "hint-nat-prediction"
-  | "hint-nat-unavailable"
   | "hint-client-local"
   | "hint-app-ready"
   | "hint-client-site";
 
 export type PlaybackHintKind =
+  | "hint-fit-contain"
+  | "hint-fit-cover"
+  | "hint-fit-fill"
+  | "hint-picture-rotation"
   | "hint-local-play"
   | "hint-local-pause"
   | "hint-volume"
@@ -146,13 +152,39 @@ export type MetricHintKind = `hint-metric-${
 }`;
 
 export type InteractionHintKind =
+  | "hint-reaction-picker"
   | "hint-chat-open"
   | "hint-chat-send"
   | "hint-chat-settings"
   | "hint-chat-export"
-  | "hint-chat-detach"
+  | "hint-window-detach"
   | "hint-chat-overlay-show"
   | "hint-chat-overlay-hide";
+
+export type RemoteHintKind =
+  | "hint-remote-keyboard"
+  | "hint-key-combination"
+  | "hint-remote-control"
+  | "hint-remote-stop"
+  | "hint-remote-mouse-lock"
+  | "hint-remote-mouse-release";
+
+export type RelayHintKind = "hint-relay-volunteer";
+
+export type VoiceHintKind =
+  | "hint-voice-open"
+  | "hint-voice-close"
+  | "hint-voice-closed"
+  | "hint-voice-join"
+  | "hint-voice-leave"
+  | "hint-voice-microphone-on"
+  | "hint-voice-microphone-off"
+  | "hint-voice-host-microphone-unavailable"
+  | "hint-voice-microphone-unavailable"
+  | "hint-voice-microphone-volume"
+  | "hint-voice-microphone-processing"
+  | "hint-voice-deafen"
+  | "hint-voice-undeafen";
 
 export type HintKind =
   | Set1Kind
@@ -163,6 +195,9 @@ export type HintKind =
   | PlaybackHintKind
   | MetricHintKind
   | InteractionHintKind
+  | RemoteHintKind
+  | RelayHintKind
+  | VoiceHintKind
   | ControlHintKind;
 
 export type ComicTheme = "stage" | "paper";

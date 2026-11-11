@@ -1,4 +1,5 @@
 import type { SfuSignalMessage } from "../../shared/protocol";
+import { RemoteInputChannel } from "../webrtc/remote-input-channel";
 import type { ConnectionMetrics } from "../types";
 import { debugRtcFailure, debugRtcStats } from "../lib/debug-webrtc";
 import {
@@ -6,12 +7,13 @@ import {
   createStatsAccumulator,
   decodedVideoFrames,
 } from "../webrtc/stats";
-import { preferScreenAudioStereo } from "../webrtc/screen-audio-sdp";
+import { preferScreenAudioStereo } from "../webrtc/opus-receive-sdp";
 import { requireReceivingVideo, VideoReceiveRejectedError } from "../webrtc/video-codec";
 import { observeDecodedFrameProof } from "../media/decoded-frame-proof";
 import { SfuPeer, type SfuConnectionConfig } from "./peer";
 
 interface SubscriberEvents {
+  onInputChanged?: () => void;
   send: (message: SfuSignalMessage) => boolean;
   onStream: (stream: MediaStream | null) => void;
   onVideoAvailability?: (available: boolean) => void;
@@ -28,6 +30,8 @@ interface SubscribedTrack {
 }
 
 export class SfuSubscriber {
+  private readonly remoteInput = new RemoteInputChannel(() => this.events.onInputChanged?.());
+  getRemoteInput(): RTCDataChannel | null { return this.remoteInput.current; }
   private peer: SfuPeer | null = null;
   private video: SubscribedTrack | null = null;
   private audio: SubscribedTrack | null = null;
@@ -59,12 +63,15 @@ export class SfuSubscriber {
         } else if (state === "disconnected") this.reconnect();
       },
     });
+    this.remoteInput.attach(this.peer.pc);
     return true;
   }
 
   updateConfig(config: SfuConnectionConfig): void {
     this.peer?.updateConfig(config);
   }
+
+  isConnected(): boolean { return this.peer?.pc.connectionState === "connected"; }
 
   // Reauthentication cannot establish whether a lost offer/answer was applied.
   // Retire that exact subscription through the route owner; do not replay SDP.
@@ -112,9 +119,14 @@ export class SfuSubscriber {
       this.restartPending || !this.peer
     )
       return false;
-    this.restartPending = true;
-    this.events.onState?.("reconnecting");
-    return this.peer.send({ kind: "subscribe" });
+    const sent = this.peer.send({ kind: "subscribe" });
+    // An unsent manual request cannot retire media that is still connected.
+    // A disconnected transport still needs reconciliation after signaling returns.
+    if (sent || this.peer.pc.connectionState !== "connected") {
+      this.restartPending = true;
+      this.events.onState?.("reconnecting");
+    }
+    return sent;
   }
 
   armDecodedFrameProof(requireProgress = false): void {
@@ -131,6 +143,7 @@ export class SfuSubscriber {
   async disconnect(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.remoteInput.dispose();
     this.active = false;
     const peer = this.peer;
     this.peer = null;
@@ -218,6 +231,7 @@ export class SfuSubscriber {
         this.proofMode === mode,
       requireProgress: mode === "progress",
       onProof: () => {
+        if (!this.isConnected()) return false;
         const accepted = this.events.onFirstDecodedFrame?.() ?? true;
         if (accepted) {
           this.proofMode = null;

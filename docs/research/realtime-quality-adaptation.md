@@ -1,12 +1,18 @@
 # Realtime Screen-Share Quality Evidence
 
-- Reviewed: 2026-08-30
+- Initial review: 2026-08-30; dated follow-ups record subsequent evidence
 - Scope: Browser game capture, codecs, startup adaptation, relay, and LiveKit
-- Status: current evidence; product behavior is owned by
+- Status: historical Browser/LiveKit SDK measurements and subsequent implementation evidence; current product behavior is owned by
   [media quality](../standards/media-quality.md) and
   [ADR-0007](../adr/0007-path-isolated-representation-quality.md)
 
 ## Findings
+
+The initial findings below describe the August Browser and external LiveKit
+composition. [ADR-0013](../adr/0013-embedded-node-local-media.md) replaced that
+service/SDK boundary with embedded media components. The later
+[recovery ownership](#recovery-ownership) section distinguishes current paths;
+SDK options below are retained measurement inputs.
 
 - Browser settings are ceilings and content intent, not delivered floors.
   WebRTC owns each direct/relay edge's congestion adaptation; LiveKit owns SFU
@@ -295,7 +301,7 @@ not justify removing protection for H.264, other browsers or cold recovery.
 The [WebRTC statistics model](https://www.w3.org/TR/webrtc-stats/#dom-rtcoutboundrtpstreamstats-framesencoded)
 defines this counter per RTP stream, independently of a capture-track lifetime.
 
-## LiveKit Representation Evidence
+## Historical LiveKit SDK Representation Evidence
 
 Pinned LiveKit client 2.22.0, server 1.13.5, and Chrome 151/153 showed that
 default screen-share publication can expose original and lower representations,
@@ -320,7 +326,7 @@ connections. This is an A/B input, not evidence to raise video priority.
 
 Forcing a lower encoding permanently consumed the same Host-to-SFU congestion
 budget and reduced HIGH performance. Publishing only HIGH abandoned constrained
-subscribers. Current ownership is therefore:
+subscribers. The measured SDK composition used:
 
 - one Host publication for all SFU subscribers;
 - no custom `screenShareSimulcastLayers` and no backup codec;
@@ -332,7 +338,7 @@ A LiveKit H.264 publication may use more than one hardware encoder for its
 representations. Reducing Host network copies to one publication does not by
 itself prove lower Host encode cost.
 
-Production room 8489 separated an SFU delivery problem from route churn. SFU
+An August SFU study separated an SFU delivery problem from route churn. SFU
 roots showed synchronized freeze windows and frequent 1920-to-960 representation
 changes before any quality-convergence operation existed, while a brief direct
 Peer Viewer remained near 1080p and full cadence. Later, the Host publication
@@ -400,13 +406,10 @@ in [background capture research](./browser-background-capture.md), not Web
 keepalive features.
 
 The Media Capture specification copies a track's constraints when it is cloned,
-then lets each clone change constraints independently. Current Host Peer senders
-trust those copied constraints when constructed, while the SFU publisher applies
-the same profile again immediately after creating an equivalent clone. Removing
-only that initial duplicate application should preserve constraints; clearing
-clone constraints altogether would change the source/sink contract and requires
-an A/B across live profile changes, sibling pressure, source replacement and
-same-edge regeneration.
+then lets each clone change constraints independently. At the initial review,
+Host Peer senders trusted those copied constraints while the SDK SFU publisher
+applied the same profile again. That observation did not establish a safe
+constraint-removal change; the later embedded publisher owns its current path.
 
 Web content has no supported API for raising capture, encoder, renderer-process,
 GPU, or operating-system scheduling priority. WebRTC sender `priority` allocates
@@ -417,8 +420,8 @@ does not change page visibility. Silent audio, animation loops, or command-line
 throttling flags are therefore not product keepalive mechanisms.
 
 The mature resource choices remain bounded Browser P2P copies, one bounded SFU
-publication when its accepted route condition applies, or a future native/shared
-encoder. LiveKit Dynacast can stop unused SFU representations; it cannot combine
+publication when its accepted route condition applies, or native/shared
+encoding. LiveKit Dynacast can stop unused SFU representations; it cannot combine
 independent P2P encoders.
 
 ### Current Pipeline Screening
@@ -497,44 +500,67 @@ Viewer then load only their own page plus the shared codec chunk; Join adds a
 and decoded-frame checks. This changes download, parse and retained module work,
 not media behavior or settings.
 
-The current stage decisions are therefore deliberately narrow:
+### Recovery Ownership
 
-| Stage | Current owner and decision |
+The earlier Browser measurements above do not describe the current Native or
+pooled implementation. A 2026-10-15 producer-to-consumer review distinguishes
+these recovery owners; the [media-quality standard](../standards/media-quality.md)
+owns their required behavior.
+
+| Path | Demand and recovery boundary |
 | --- | --- |
-| Capture | Keep native `getDisplayMedia`, profile constraints and `motion`; no JS video preprocessing or synthetic keepalive. |
-| Codec startup | Keep the real full-profile cadence gate; use local Trickle ICE, but do not shorten its proof or cache a device-wide verdict. |
-| Peer and relay encode | Keep one isolated clone and stock WebRTC adaptation per sender under the existing endpoint cap. Browser relay still decodes and re-encodes. |
-| SFU publication | Keep pinned LiveKit's two representations, Dynacast and send-side BWE. Observe total/active encoding counts before changing layer policy. |
-| Receive latency | Keep the Browser jitter buffer and A/V synchronizer; no fixed `jitterBufferTarget` without a loss/latency A/B. |
-| Presentation | Coalesce only Host diagnostic React commits. Media evidence, freshness and route control stay immediate. |
-| Application loading | Prefetch and execute only the current Host, Viewer or Join page; retain the same loading and access behavior. |
-| Native boundary | OS capture fallback, virtual display, shared/zero-copy encode and driver-specific capability caching require a separately accepted native product surface. |
+| Ordinary Browser P2P / relay | Host ceilings remain sender limits. WebRTC owns probing and encoder adaptation. A Browser relay cannot restore detail already removed upstream. |
+| Browser shared encoding | The outgoing carrier retains Host ceilings; its native video allocation updates the existing local producer. Actual encoded byte rate is not the producer's requested ceiling. |
+| Browser SFU publication | WebRTC budgets the aggregate simulcast upload. Fenced SFU demand controls the active prefix; profile changes retain that demand. This does not use the Native publication allocator. |
+| Native P2P / derived relay | The shared forwarding adapter retains unmet local encoder demand within the current layer and declared demand for dormant higher outputs. Group budget changes keep the transport; accepted recovery frames own group changes. |
+| Native SFU publication | Explicit unmet local encoder demand keeps the existing allocator probing even when the sole active RID fits at its reduced rate. Desired demand remains separate from measured output/capacity; see the [controlled comparison](./node-local-media-design.md#send-queue-recovery). |
+| SFU subscriber | Raw forwarding selects existing media. Declared higher-output demand can trigger probing and wake the publisher through direct-subscriber demand; the SFU does not encode missing detail. |
 
-### Mature Product Boundaries
+Follow requested quality -> committed network allocation -> source frames ->
+encoded output -> delivered/decoded output when locating persistent degradation.
+Restored bandwidth with reduced source frames, restored full-size source with
+reduced encoder output, and an allocator that stopped probing are different
+failures. A quiet scene can legitimately use fewer bytes than its budget;
+receiving packets or regaining one low layer does not prove full recovery.
+Refresh replaces several of these owners at once and cannot identify the cause.
 
-Discord documents a multi-process capture/encode/transport/decode pipeline,
-OS-specific capture fallback, hardware codec selection, WebRTC bandwidth
-estimation, and joint monitoring of cadence, latency, visual quality, network,
-CPU and memory. Its desktop client uses native capture and codec integration;
-that result is evidence for a future native boundary, not a Browser API recipe.
-Discord also reported a real frame-drop ratchet where reconfiguring an encoder
-to its already-reduced cadence increased bits per frame and compounded drops.
+This separation also exists in upstream WebRTC: its
+[probe controller](https://webrtc.googlesource.com/src/+/refs/heads/main/modules/congestion_controller/goog_cc/probe_controller.cc)
+keeps maximum allocation separate from estimated bandwidth, while encoder
+resource adaptation has its own conditions. The current-main inspection does
+not identify a particular Browser's build. Piik's
+[Browser controls](./browser-local-encoding-pool.md#sustained-h264-recovery)
+include both successful recovery and content-dependent encoder hysteresis after
+allocation recovered. Native controls separately cover budget restoration,
+dormant outputs, source replacement and retirement. Neither set establishes a
+single cause for unmatched field reports; no reset loop, minimum quality or
+second congestion controller follows from the shared symptom.
 
-A signed local NetEase UU Remote 4.38.3 installation separates UI, service,
-streamer, codec detector, virtual-display and audio components. Its non-sensitive
-capability caches contain 41 encoder and 74 decoder entries keyed by codec,
-adapter/device, dimensions, frame rate, implementation, chroma sampling and bit
-depth. This supports profile-scoped capability caching and process isolation as
-mature native practices; enum meanings and proprietary algorithms were not
-inferred, and the detector was not executed.
+The [Native encoder control](./webrtc-encoder-pool.md#budget-restoration) also
+separates restored allocation from later resolution recovery; that delay is not
+specific to Browser capture or proof that a network estimate is still low.
 
-KOOK's official 1080p60 guidance requires substantial CPU/GPU headroom and its
-troubleshooting explicitly notes that hardware acceleration can worsen some
-systems. Oopz treats VPN/accelerator changes as an independent network-path
-diagnostic. Together these support measured fallback and stage-specific
-diagnosis rather than a universal hardware, codec or transport switch.
+### Media Adaptation Boundaries
 
-Production room 4521 supplied a separate network/source boundary. It used one
+Capability checks must cover the actual codec, adapter/device, dimensions,
+frame rate, implementation, chroma sampling and bit depth. Native capture and
+codec work should retain clear process and resource owners. Encoder cadence,
+network congestion response and recovery demand are separate responsibilities.
+
+WebRTC's pinned [probe controller](https://webrtc.googlesource.com/src/+/6f37672d358475cd17544121a12494da454d85fb/modules/congestion_controller/goog_cc/probe_controller.cc)
+already distinguishes a large bandwidth drop, a bounded recovery-probe window,
+ALR and maximum allocation. Its [quality scaler](https://webrtc.googlesource.com/src/+/6f37672d358475cd17544121a12494da454d85fb/modules/video_coding/utility/quality_scaler.cc)
+separately requires samples and smoothed QP evidence. Piik's Native encoder uses
+that encoder owner but receives transport budgets from Pion/LiveKit; copying a
+GCC field trial into the encoder would not repair publication allocation.
+The [publication demand repair](./node-local-media-design.md#send-queue-recovery)
+restores this input without changing congestion thresholds. Any later policy
+experiment must compare brief/repeated pulses with sustained congestion and
+low-cadence sources, measuring latency, loss, recovery and retained dimensions.
+The [Native QP comparison](./webrtc-encoder-pool.md#budget-restoration) tunes
+that existing encoder owner; Browser internals expose a different API boundary.
+
+A P2P study isolated a separate network/source boundary. It used one
 stable Host-to-Viewer P2P edge with no reparent or SFU activity, yet Chromium
 reported `bandwidth` for 112 consecutive sender windows, estimated only
 0.42-1.78 Mbps available outgoing bandwidth, and adapted through 960p, 640p and
@@ -542,6 +568,120 @@ reported `bandwidth` for 112 consecutive sender windows, estimated only
 track settings remained 30 fps, and Viewer freeze intervals followed those
 lows. The event therefore contained both native BWE degradation and source
 cadence loss; topology churn and CSS presentation were not required causes.
+
+### Native Encoder Policy Experiments
+
+Piik evaluated the encoder controls below in its existing Native pipeline.
+The congestion-window setting illustrates a separate transport boundary; it
+cannot configure Piik's Pion/LiveKit transport through encoder configuration.
+The dropper and bitrate-adjuster experiments below measure the current Piik
+pipeline, not another application's complete implementation.
+
+| Native setting | Meaning and transfer boundary |
+| --- | --- |
+| `WebRTC-CongestionWindow/QueueSize:350,MinBitrate:300000,DropFrame:false/` | Configure GCC congestion-window pushback. The 350 ms queue allowance and 300 kbps pushback floor are not a guaranteed media bitrate; disabling drop-frame-only pushback does not disable congestion control. Piik's Native transport is Pion/LiveKit, so this encoder-side field trial cannot configure that transport. |
+| `WebRTC-VideoRateControl/bitrate_adjuster:false/` | Disable WebRTC's encoder overshoot bitrate adjuster. This does not disable the codec's own rate control. |
+| `WebRTC-FrameDropper/Disabled/` | Disable the external encoder frame dropper; other codec, queue and transport drop paths remain. |
+
+The [upstream parser](https://webrtc.googlesource.com/src/+/6f37672d358475cd17544121a12494da454d85fb/rtc_base/experiments/rate_control_settings.cc)
+and [encoder contract](https://webrtc.googlesource.com/src/+/6f37672d358475cd17544121a12494da454d85fb/api/video_codecs/video_encoder.h)
+explain these independent controls. Encoder backend options are not portable
+merely because they have similar names. Media Foundation does not expose every
+NVENC quality/cost control; Piik's limited
+[profile comparison](./native-client-media.md#native-h264-motion-quality)
+does not establish parity with another native pipeline.
+
+Shared encoding needs independent per-receiver rate and dependency state.
+Piik separates incompatible consumer budgets into
+[output groups](./webrtc-encoder-pool.md#compatible-output-groups) and uses
+LiveKit's per-output forwarding state. Replacing that partition with one rate
+aggregate changes its semantics.
+
+The useful boundary is
+request versus actual output: [Chromium's Media Foundation adapter](https://chromium.googlesource.com/chromium/src/+/d5070a6099ade2fe3c953d3b3677843e1a43e87e/media/gpu/windows/media_foundation_video_encode_accelerator_win.cc)
+records whether a keyframe request was fulfilled and delivers the actual frame
+type rather than failing solely because it was not fulfilled.
+
+A Windows inconsistency in Piik required a repair: every forced live
+request required immediate SPS/PPS/IDR output or failed that codec output.
+Windows now retains recovery intent until actual independent output, matching
+the existing macOS/Linux behavior. First-output admission, bitstream validation
+and real driver failures retain their existing handling. No new timer or recovery
+owner is added. A synthetic codec regression checks that a delayed response
+neither loses the request nor mislabels a delta frame. A separate 720p30 physical
+MFT encode/decode control suppressed one force command after one second:
+the previous implementation failed at `bitstream-recovery-unit`; the repair
+decoded all 75 incumbent frames, supplied a new viewer's recovery on the next
+frame and decoded its remaining 45 frames. This establishes controlled behavior,
+not a diagnosis of an untraced user's driver failure.
+
+Color conversion already has an explicit matrix/range owner and fidelity checks;
+Piik retains its tagged BT.601 WebRTC SDR contract. Individual talker loss also
+belongs to a different audio-feedback model than Piik's shared screen-audio
+output; it does not justify a per-viewer audio encoder.
+
+The two encoder field trials were applied, together and separately, to the
+existing Windows NV12/MFT H264 lab. The control retained Piik's selected
+[QP settings](./webrtc-encoder-pool.md#budget-restoration). Input was the same
+1080p30 synthetic motion, a 5 Mbps ceiling and a 12 Mbps Pion link with 20 ms
+router delay. Impairments limited that link to 400 kbps. Recovery below requires
+five consecutive samples at 1080p and at least 27 received complete AUs/s;
+these counters include parameter-set-only units. Receive gaps measure complete
+AU delivery, not decoded pictures or Browser-rendered freezes.
+
+| Encoder experiment | Three one-second limits: recovery / longest receive gap | Fifteen-second limit: recovery / longest receive gap |
+| --- | --- | --- |
+| Current Piik settings | 1.9 s / 1.48 s | 22.2 s / 6.43 s |
+| Both encoder trials | 17.3 s / 2.84 s | 16.2 s / 14.96 s |
+| Only disable frame dropper | 8.1 s / 2.83 s | Not run |
+| Only disable bitrate adjuster | 15.2 s / 1.97 s | Not run |
+
+Direct-budget controls initially looked better: both trials retained 1080p
+through brief pulses and shortened sustained-limit recovery from 11 to 9 seconds.
+However, sustained 400 kbps output averaged about 746 kbps instead of 380 kbps
+over the settled low-budget interval. Coupling actual transport feedback exposed
+the delivery tradeoff above. These single runs reject a blanket transplant;
+they do not estimate another application's performance or field failure rates.
+Production retains the existing dropper and adjuster. No new controller,
+FFmpeg dependency or periodic connection reset follows from this comparison.
+
+A separate control applied bitrate-update thresholds at Piik's
+existing Native encoder demand input, without changing the transport estimator.
+At fixed 30 fps, updates passed only when their difference exceeded 10% or
+200 kbps. Four 120-second runs used the same link impairments above. Recovery
+here requires five consecutive one-second samples containing at least 27
+1080p picture AUs; parameter-set-only units are excluded.
+
+| Demand input | One-second pulses: recovery / longest picture-AU gap | Fifteen-second limit: recovery / longest picture-AU gap |
+| --- | --- | --- |
+| Current | 14.1 s / 2.39 s | 19.1 s / 6.99 s |
+| Filter small changes | 16.2 s / 1.96 s | 23.3 s / 5.22 s |
+
+Filtering reduced demand updates from 1,829 to 17 and from 1,706 to 6,
+respectively, but delayed recovery and delivered fewer picture AUs overall.
+The shorter worst gaps are a tradeoff, not an established overall improvement;
+no filter is retained. The control also varies from the earlier runs, so their
+1.9-second recovery is not a guaranteed recovery time. These remain Piik
+experiments with the current Piik pipeline.
+
+A follow-up tested whether tighter native rate control could make the two
+trials useful together. NVIDIA recommends small VBV for low-latency encoding;
+Piik's lab set the MFT
+[H264 HRD buffer in bytes](https://learn.microsoft.com/en-us/windows/win32/codecapi/avenccommonbuffersize-property)
+to one or four frames at each rate change. On the RTX 4070 SUPER / driver 617.42,
+initial values read back correctly, but live writes returned success while
+retaining the previous value until encoder recreation. At a direct 400 kbps
+budget, four-frame buffering reduced settled output to 427 kbps, with 13 s
+recovery; one-frame buffering produced 465 kbps but was still at 360p 69 s after
+the budget returned. The four-frame variant was then exercised through the
+same periodic Pion impairment: recovery was 13.3 s, with a longest picture-AU
+delivery gap of 2.88 s, versus the existing control's 1.9 s and 1.50 s. These
+gap counts exclude parameter-set-only units but are not rendered-frame timings.
+The buffer variant therefore remains lab-only; no encoder recreation on bitrate
+updates is added to force this property to work.
+
+[ICE recovery boundaries](./nat-traversal.md#ice-recovery-boundaries) own
+connection establishment separately.
 
 ## Quality Shadow
 
@@ -610,7 +750,7 @@ into a scalar score or infer unconnected path quality. The single SFU
 publication does not imply one quality node: Host ingress is generation-scoped,
 and every Viewer subscription needs its own candidate proof.
 
-The 2026-08-27 room-6020 canary observed 21 successful Peer candidates, all
+The 2026-08-27 canary observed 21 successful Peer candidates, all
 within two seconds, and 19 failed candidates with a 15-second median. Reusing the
 existing five-second no-progress window for each background Peer candidate
 therefore removes measured queue tail without adding a new threshold; candidates
@@ -638,7 +778,7 @@ not copied. Overcast and End System Multicast demonstrate gradual measured
 overlay parent changes; their periodic probes, scalar metrics, published
 percentages, and tuning loops are not adopted for this Browser product.
 
-## Open Evidence
+## Evidence Limits
 
 - Real games and sustained CPU/GPU contention across weaker Hosts and operating
   systems.
@@ -656,10 +796,10 @@ percentages, and tuning loops are not adopted for this Browser product.
 - Controlled and production correlation of Host SFU active representations,
   subscribed-quality changes, keyframe reacquisition, and Viewer freezes before
   changing Dynacast policy or its delay.
-- Current-Browser A/B of the duplicate initial SFU clone constraint application,
-  source-only versus independently constrained clones across live profile
-  changes, and default two-layer screen-share publication versus any proposed
-  representation or priority change.
+
+The earlier SDK clone-constraint and representation comparisons belong to that
+retired composition. Current pending work is owned by [TODO](../todo.md), and
+[verification status](../verification-status.md) owns acceptance limits.
 
 ## Primary Sources
 
@@ -684,11 +824,8 @@ percentages, and tuning loops are not adopted for this Browser product.
 - [Picture-in-Picture](https://www.w3.org/TR/picture-in-picture/)
 - [Chrome timer throttling](https://developer.chrome.com/blog/timer-throttling-in-chrome-88)
 - [Chrome Page Lifecycle](https://developer.chrome.com/docs/web-platform/page-lifecycle-api)
-- [Discord Go Live pipeline](https://discord.com/blog/how-it-all-goes-live-an-overview-of-discords-streaming-technology)
-- [Discord AMD encoder ratchet](https://discord.com/blog/from-blocky-to-brilliant-improving-video-quality-on-discord-go-live-on-amd-gpus)
-- [KOOK screen-share requirements](https://support.kookapp.cn/7ff3/b671)
-- [KOOK resource troubleshooting](https://help.kookapp.cn/6a2f/8525)
-- [Oopz network-path troubleshooting](https://help.oopz.cn/fa71/694b)
+- [Agora degradation preferences](https://api-ref.agora.io/en/video-sdk/android/4.x/API/enum_degradationpreference.html)
+- [TRTC encoding and QoS parameters](https://trtc.io/document/50775)
 - [LiveKit server forwarder](https://github.com/livekit/livekit/blob/v1.13.5/pkg/sfu/forwarder.go)
 - [LiveKit server defaults](https://github.com/livekit/livekit/blob/v1.13.5/pkg/config/config.go)
 - [LiveKit Dynacast manager](https://github.com/livekit/livekit/blob/v1.13.5/pkg/rtc/dynacast/dynacastmanagervideo.go)

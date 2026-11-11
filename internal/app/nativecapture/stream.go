@@ -23,6 +23,7 @@ const (
 	captureStopTimeout  = time.Second
 	maxPreviewBytes     = 192 * 1024
 	maxOutputs          = 6
+	MaxOutputGroups     = maxOutputs - 2
 	minOutputBitrate    = 1_000       // Codec rate APIs use whole kbps.
 	MaxVideoBitrate     = 240_000_000 // H.264 Level 5.2 Constrained Baseline video bitrate.
 	maxSources          = 1024
@@ -39,6 +40,33 @@ var (
 	captureHRESULT   = regexp.MustCompile(`^0x[0-9a-fA-F]{8}$`)
 )
 
+// Failure contains only validated helper codes, never stderr detail or identity.
+type Failure struct {
+	Stage    string `json:"stage,omitempty"`
+	HRESULT  string `json:"hresult,omitempty"`
+	ExitCode int    `json:"exitCode"`
+}
+
+type processFailure struct {
+	details Failure
+	cause   error
+}
+
+func (failure *processFailure) Error() string {
+	return fmt.Sprintf("native capture failed (stage=%s, hresult=%s): %v", failure.details.Stage, failure.details.HRESULT, failure.cause)
+}
+
+func (failure *processFailure) Unwrap() error { return failure.cause }
+
+func FailureDetails(err error) *Failure {
+	var failure *processFailure
+	if !errors.As(err, &failure) {
+		return nil
+	}
+	details := failure.details
+	return &details
+}
+
 type audioCaptureState struct {
 	State string `json:"state"`
 	Audio bool   `json:"audio"`
@@ -53,6 +81,7 @@ type CaptureTarget struct {
 }
 
 type VideoOptions struct {
+	RemoteInput       bool
 	Target            CaptureTarget
 	Codec             string
 	AdapterIndex      uint32
@@ -120,10 +149,11 @@ func validVideoPreference(preference string) bool {
 }
 
 type Stream struct {
-	cancel context.CancelFunc
-	input  io.ReadCloser
-	key    io.WriteCloser
-	done   chan error
+	remoteInput bool
+	cancel      context.CancelFunc
+	input       io.ReadCloser
+	key         io.WriteCloser
+	done        chan error
 
 	outputs   []OutputProfile
 	active    [maxOutputs]bool
@@ -131,6 +161,7 @@ type Stream struct {
 	controlMu sync.Mutex
 	closed    bool
 	closeOnce sync.Once
+	failure   error // Published before done; read only after process retirement.
 	readMu    sync.Mutex
 	readEnd   sync.Once
 	logger    *slog.Logger
@@ -242,7 +273,7 @@ func PreviewSource(parent context.Context, executable string, target CaptureTarg
 func StartVideo(parent context.Context, executable string, options VideoOptions) (*Stream, error) {
 	if !options.Target.Valid() || !options.Profile.Valid() ||
 		(options.Codec != "auto" && options.Codec != "h264" && options.Codec != "vp8") ||
-		options.OutputGroups < 0 || options.OutputGroups > maxOutputs-2 ||
+		options.OutputGroups < 0 || options.OutputGroups > MaxOutputGroups ||
 		len(options.RestoreToken) > 4096 || !utf8.ValidString(options.RestoreToken) ||
 		strings.ContainsRune(options.RestoreToken, 0) {
 		return nil, errors.New("native video target is invalid")
@@ -250,6 +281,9 @@ func StartVideo(parent context.Context, executable string, options VideoOptions)
 	environment := []string(nil)
 	if options.RestoreToken != "" {
 		environment = []string{"PIIK_XDP_RESTORE_TOKEN=" + options.RestoreToken}
+	}
+	if options.RemoteInput {
+		environment = append(environment, "PIIK_CAPTURE_REMOTE_INPUT=1")
 	}
 	arguments := []string{
 		"--capture-video",
@@ -291,6 +325,7 @@ func StartVideo(parent context.Context, executable string, options VideoOptions)
 		return nil, err
 	}
 	stream.outputs = outputs
+	stream.remoteInput = options.RemoteInput
 	stream.active[0], stream.active[1] = true, true
 	return stream, nil
 }
@@ -523,6 +558,12 @@ func startStreamWithEnvironment(
 		waitErr := command.Wait()
 		stopParent()
 		_ = trace.Close()
+		stage, hresult := captureFailureCodes(stderr.Bytes())
+		if waitErr != nil && (stage != "" || hresult != "" || ctx.Err() == nil) {
+			// Preserve validated failure codes and the exit cause for diagnostics
+			// and errors.Is/As, never the helper's raw detail.
+			stream.failure = &processFailure{details: Failure{Stage: stage, HRESULT: hresult, ExitCode: command.ProcessState.ExitCode()}, cause: waitErr}
+		}
 		logCaptureFailure(ctx, waitErr, command.ProcessState.ExitCode(), stderr.Bytes())
 		logger.DebugContext(ctx, "piik-client", "event", "capture-process-ended", "mode", mode,
 			"durationMs", time.Since(started).Milliseconds(), "exitCode", command.ProcessState.ExitCode(),
@@ -537,7 +578,18 @@ func logCaptureFailure(ctx context.Context, err error, exitCode int, stderr []by
 	if err == nil || !slog.Default().Enabled(ctx, slog.LevelDebug) {
 		return
 	}
-	stage, hresult := "", ""
+	stage, hresult := captureFailureCodes(stderr)
+	canceled := ctx.Err() != nil
+	// A real child failure may race owner cancellation. Keep its fixed codes,
+	// while ordinary cancellation without a reported failure stays silent.
+	if canceled && stage == "" && hresult == "" {
+		return
+	}
+	slog.DebugContext(ctx, "piik-client", "event", "capture-process-failed",
+		"exitCode", exitCode, "stage", stage, "hresult", hresult, "canceled", canceled)
+}
+
+func captureFailureCodes(stderr []byte) (stage, hresult string) {
 	for _, line := range strings.Split(string(stderr), "\n") {
 		key, value, _ := strings.Cut(strings.TrimSuffix(line, "\r"), "=")
 		switch {
@@ -547,14 +599,7 @@ func logCaptureFailure(ctx context.Context, err error, exitCode int, stderr []by
 			hresult = strings.ToLower(value)
 		}
 	}
-	canceled := ctx.Err() != nil
-	// A real child failure may race owner cancellation. Keep its fixed codes,
-	// while ordinary cancellation without a reported failure stays silent.
-	if canceled && stage == "" && hresult == "" {
-		return
-	}
-	slog.DebugContext(ctx, "piik-client", "event", "capture-process-failed",
-		"exitCode", exitCode, "stage", stage, "hresult", hresult, "canceled", canceled)
+	return
 }
 
 func (stream *Stream) Read() (Frame, error) {
@@ -643,6 +688,32 @@ func (stream *Stream) writeControl(command string) error {
 	return stream.writeControlLocked(command)
 }
 
+// Remote input uses the selected Portal capture's inherited control pipe; it
+// never opens a separate OS session, listener or network route.
+func (stream *Stream) RemoteInput() bool {
+	// Availability cannot wait behind a blocked media-control write: the input
+	// owner must remain able to reach its bounded write/retirement path.
+	return stream != nil && stream.remoteInput && stream.ctx.Err() == nil
+}
+
+func (stream *Stream) SendRemoteInput(command string) error {
+	if stream == nil {
+		return errors.New("capture input is unavailable")
+	}
+	// A stalled helper must not hold the input grant lock indefinitely. Retire
+	// that same capture if even a small control command cannot make progress.
+	timer := time.AfterFunc(captureStopTimeout, stream.cancel)
+	defer timer.Stop()
+	if !stream.RemoteInput() {
+		return errors.New("capture input is unavailable")
+	}
+	err := stream.writeControl("I " + command)
+	if err != nil {
+		stream.cancel()
+	}
+	return err
+}
+
 func (stream *Stream) writeControlLocked(command string) error {
 	if stream.closed {
 		return io.ErrClosedPipe
@@ -677,5 +748,5 @@ func (stream *Stream) Close() error {
 		stream.cancel()
 		<-drained
 	})
-	return nil
+	return stream.failure
 }

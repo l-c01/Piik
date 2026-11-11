@@ -8,6 +8,17 @@
 
 ## Windows Audio Exclusion
 
+Default display capture reads the current default render endpoint; process
+inclusion/exclusion uses Windows'
+[endpoint-independent loopback](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/).
+For [#534](https://github.com/TNTcraftHIM/Piik/issues/534), an isolated API control
+sent two tones only to an existing virtual endpoint without changing the default
+headset. Default capture returned no packets; excluding a silent test process
+received both tones. The real Go session also retained video and audio-output
+ownership through repeated exclusion/clear/off/on changes. The reporter's actual
+playback endpoint and first failing transition remain the next discriminator;
+these controls do not identify an exclusion-state leak.
+
 A Windows 11 build 26200 check used two independent WinMM processes emitting
 500 Hz and 1500 Hz tones, through the production capture helper and Go PCM
 reader. Default-device loopback captured both at approximately 1799 amplitude;
@@ -15,6 +26,15 @@ process inclusion retained the first with under 0.3 amplitude of the other,
 and exclusion retained the second with under 0.04 of the excluded tone. Target
 exit retired capture in about 42 ms; attempting the stale identity failed.
 No raw audio was saved. The extended capability probe completed in 300 ms.
+
+On 2026-10-24, a held optional audio query reproduced the helper exceeding Go's
+three-second discovery deadline and losing otherwise available video capability.
+Windows now runs optional audio queries independently alongside video
+and adapter discovery, with a shared one-second wait budget starting at probe
+entry. Each worker owns its COM apartment and results inside the one-shot
+probe process; live audio startup keeps its existing budget. Held-query controls
+retain video output, and a real helper through Go discovery completed in 163 ms
+with video and all three audio capabilities available.
 
 A parent/child follow-up used a silent selected parent with a 1900 Hz child,
 plus an independent 2900 Hz process. Process-scoped reference amplitudes were
@@ -121,6 +141,56 @@ encodes into a caller-owned Opus buffer, and can be replaced without changing
 the media edge or control wire. The dependency is BSD-3-Clause licensed;
 App CI follows the toolchain declared in [go.mod](../../go.mod).
 
+## macOS Audio Startup
+
+[Issue #486](https://github.com/TNTcraftHIM/Piik/issues/486) reports successful
+video-only startup but audio and then video timeouts with source audio enabled.
+Darwin previously confirmed audio readiness only after collecting 20 ms of PCM.
+The local correction instead confirms successful ScreenCaptureKit/AVAudioEngine
+startup on the existing sample queue, before admitting PCM. A silent input can
+therefore become ready without samples; failed or cancelled startup still cannot.
+This follows [Apple's startup contract](https://developer.apple.com/documentation/screencapturekit/scstream/startcapture%28completionhandler%3A%29)
+and the [upstream audio-capture lifecycle](https://github.com/obsproject/obs-studio/blob/master/plugins/mac-capture/mac-sck-audio-capture.m).
+
+Existing Go pipe fixtures now cover ready-but-silent audio, audio that never
+becomes ready, video startup in both cases and cancellation of blocked readers.
+Both controls pass without changing Go startup deadlines or adding retries.
+The native audio self-test is part of the Mac capture check; both Darwin
+architectures compiled and passed it in candidate CI on 2026-10-19.
+
+The 2026-10-20 pipe reproduction establishes a second startup defect: waiting
+for audio readiness before reading video can fill the video pipe and block a
+capture service that audio initialization also needs. The session now waits for
+video readiness while draining video, then initializes optional source audio.
+The 2026-10-26 gated-helper check found that the `starting` progress status
+still admitted audio before platform video initialization finished. Source audio
+now waits for the existing `active` status. Mixed-audio pages can receive their
+stable output first; source changes and shutdown cancel the pending input.
+The full-pipe/silent/no-ready controls and native Host lifecycle tests pass
+without longer deadlines. This also removes the overlapping initial source
+enumeration described in an [Apple Developer Forums report](https://developer.apple.com/forums/thread/772365)
+(FB16310901); that report does not establish the cause of every #486 timeout.
+
+The window-audio filter now selects the owning application on a display, matching
+its process-audio responsibility, rather than constructing a video-window filter.
+The helper initializes CoreGraphics through its public display API before asking
+ScreenCaptureKit for content. This addresses the initialization dependency shown
+by the reported SkyLight filter crash and the [primary implementation](https://github.com/indutny/mac-screen-share/blob/main/addon.mm).
+These Darwin changes passed Mac SDK compilation and packaged startup on both
+architectures in candidate CI on 2026-10-20. Physical source/audio capture remains
+unverified here.
+Terminal launch and App launch remain distinct permission contexts under
+[Apple's TCC attribution](https://developer.apple.com/forums/thread/125438).
+
+The subsequent Mac report also identified an App-side geometry mismatch:
+ScreenCaptureKit correctly reports the source's fitted size, but startup required
+exact equality with the selected ceiling. The shared status decoder now admits
+legal even dimensions within the original output ceiling, while retaining the
+codec, frame-rate and output-plan checks. Preparation uses that same validation.
+The process fixture reproduces the previous rejection of a 640x480 source under
+a 1280x720 ceiling and passes with the correction; this does not substitute for
+physical Mac capture.
+
 ## Current Boundary
 
 Windows supports hardware H264 and software VP8 behind the same capture,
@@ -149,6 +219,47 @@ shutdown cannot be preempted by that deadline. Slow-output rejection has fixture
 coverage; native AMD/Intel physical acceptance and game-load behavior remain
 open. This evidence does not establish the cause of reported system-wide lag.
 
+Auto's cadence probe borrows the selected hardware codec through a temporary
+WebRTC pipeline. That pipeline is destroyed before the same hardware instance
+moves into the ordinary live output, avoiding a second driver activation while
+keeping synthetic frame-dropper and adaptation history out of live capture.
+An October 19 comparison on the local NVIDIA device reduced hardware creation
+from two instances to one. Single real inputs at 1 and 30 fps produced decodable
+IDRs about 34–39 ms after selection; 30/60 fps output and explicit H264/VP8 also
+passed. Total healthy Auto startup remained around 1.8 seconds, so this proves
+less initialization and a valid handoff, not a material speedup or a repair for
+an uninterruptible driver call. Concurrent cadence benchmarks are not adopted:
+shared-device contention would change the capability being measured.
+
+The earlier v2.2.1 report in [#437](https://github.com/TNTcraftHIM/Piik/issues/437)
+records device loss after about 3.25 seconds, before the Auto selection finishes.
+The selector could then enter another candidate despite lacking time for its
+required cadence measurement. Admission now uses that same measurement schedule
+before synchronous setup, preserving the existing VP8 fallback. A 750 ms
+remaining-budget control rejects Auto at 30 fps but retains manual H264 and the
+immediate 1 fps probe. This fixes budget admission, not the physical
+`DEVICE_HUNG`; the later blocked API and reporter-device outcome remain unknown.
+
+The [October 20 follow-up](https://github.com/TNTcraftHIM/Piik/issues/437#issuecomment-6284470067)
+contains v2.2.2 App evidence: all six Auto attempts report device loss during
+probe texture creation, with removal reason `DEVICE_HUNG`, then select VP8.
+Four reach active capture; two later hit local-edge preparation deadlines.
+The reporter's separate manual-H264 success is not in this trace. The failing
+API locates detection, not necessarily the GPU operation that caused the hang.
+
+The local candidate now prepares synthetic BGRA through the existing capture
+converter, supplying the same GPU-produced NV12 surface contract as live capture.
+It retains eight distinct frames outside the cadence measurement, and keeps
+deadlines, genuine failures, fallback and the proven encoder instance unchanged.
+[Microsoft permits initialized textures](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11device-createtexture2d);
+this is not a claim that every direct NV12 allocation is invalid.
+[Chromium's MF input handling](https://chromium.googlesource.com/chromium/src/+/main/media/gpu/windows/media_foundation_video_encode_accelerator_win.cc)
+also distinguishes initialized CPU uploads from video-processor output and
+preserves consistent encoder inputs. Local NVIDIA/AMD conversion checks and
+retained-frame checks pass. Single Auto controls selected H264 in 1.7–1.8 seconds,
+with explicit H264 around 0.2 seconds; these are neither a benchmark nor a
+reproduction of the reporter's driver hang. The affected-device retest remains open.
+
 The `input-texture-create / 0x887a0005` report identifies a lost D3D device during
 candidate preparation, not a failed room route or proof that every candidate
 failed. Following Microsoft's [device-loss guidance](https://learn.microsoft.com/en-us/windows/uwp/gaming/handling-device-lost-scenarios),
@@ -173,8 +284,8 @@ across those adapter entries and all five resolutions. Forty activation/retireme
 cycles included cancellation and shutdown with an input still in flight; the
 device remained healthy. Five selections, including AMD rejection, also
 succeeded while another process continued H264 encoding.
-The reported stage creates probe textures before actual WGC capture; Auto's
-cadence textures are prepared before MFT activation. These results narrow the
+The reported stage creates probe textures before actual WGC capture; texture
+synthesis remains outside the measured cadence. These results narrow the
 tested mechanisms but do not cover the failing device, driver reset or exhaustion.
 
 Repeated NVIDIA MFT activation retained about two process handles per cycle.
@@ -361,7 +472,7 @@ bottleneck.
 
 On 2026-10-07, the local Native H.264 SFU gate initially passed its two-room
 check, then missed its unchanged 300-frame/30-second requirement. The repeat
-environment exposed only a GameViewer virtual display. Current main reproduced
+environment exposed only a third-party virtual display. Current main reproduced
 the failure with its own App and capture binary: video/audio arrived, but video
 was roughly 4–7 fps without receiver loss or decode drops. A source-window draw
 counter advanced about 133 times per second; that counts drawing attempts, not
@@ -401,6 +512,21 @@ gate-threshold change was needed to clear this local acceptance failure; the
 intermittent platform cause and physical-device limits remain unproven.
 
 ## Native H.264 Motion Quality
+
+Windows hardware initialization requests a single temporal layer where supported
+and low-latency mode where writable. Microsoft's
+[hardware encoder requirements](https://learn.microsoft.com/en-us/windows/win32/medfound/h-264-video-encoder#certified-hardware-encoder)
+classify these properties as optional. Chromium's
+[Media Foundation encoder](https://chromium.googlesource.com/chromium/src/+/main/media/gpu/windows/media_foundation_video_encode_accelerator_win.cc)
+explicitly sets even one temporal layer for Intel and conditionally sets low-latency
+mode. Piik uses the property capabilities without a vendor or version branch;
+an absent optional property or readback no longer rejects an otherwise usable
+encoder. Required CBR, bitrate and GOP checks, Constrained Baseline bitstream
+admission, actual H.264 output and Auto's measured frame cadence retain their owners.
+
+The [H264 burst and recovery assessment](./webrtc-encoder-pool.md#h264-burst-and-recovery)
+records the measured scene-change queue delay and the rejected one-frame HRD
+override. Average bitrate and optional low-latency mode do not bound each AU.
 
 Issue [#432](https://github.com/TNTcraftHIM/Piik/issues/432) reports more visible
 blocking with native H.264 than VP8 on v1.6.7. Review of its attached Browser
@@ -512,6 +638,14 @@ a source. Capture and receive admission share the RFC profile predicate. This
 repairs the encoded-source contract without changing routing or adding encoding
 paths; it is not evidence for the reported D3D device loss.
 
+An October 29 mixed-codec control exposed the remaining equivalent-profile
+case: `42c01f` plus VP8 still selected VP8 against the local `42e0` registration.
+The fixed Pion dependency now compares RFC-equivalent subprofiles at the matcher,
+preserving H.264 preference without rewriting remote SDP. Actual receiver
+negotiation, retained-receiver renegotiation and encoded forwarding pass with
+the repair. [Dependency provenance](../../internal/thirdparty/README.md#pion-h264-profile-matching)
+owns its upstream submission and removal boundary.
+
 Firefox-generated SDP also reproduced audio omission for a valid `bundle-only`
 section with port zero. The receiver had treated every zero port as rejection;
 it now follows [RFC 9143](https://www.rfc-editor.org/rfc/rfc9143.html#section-6),
@@ -521,14 +655,13 @@ a corrected SDP interpretation, not evidence that all Firefox sharing lost audio
 
 ## Media Capability Extension Assessment
 
-Planning direction reviewed 2026-10-09 for 2.0; the design below is a proposal,
-not a replacement for the current contract or profile decision above. The owner
-reopened numeric media requests and capability negotiation as one coherent
-extension. The published resolution enums are enforced
-by both signaling readers and Native control, while capture admission separately
-bounds dimensions. Native capture, forwarding and SFU declarations also admit
-specific encoded formats. Removing one validator would leave these consumers
-inconsistent.
+The October 9 review developed the numeric media extension later published in
+2.0. The rationale and dated implementation checks below retain that transition;
+[media quality](../standards/media-quality.md) and [versioning](../standards/versioning.md)
+own the current contract. The preceding 1.x resolution enums were enforced by
+both signaling readers and Native control, while capture admission separately
+bounded dimensions. Coordinating those consumers preserved resource admission
+when the public request became numeric.
 
 Source review also distinguishes output geometry from a quality limit. The
 published Windows path fits content into the selected landscape raster with a
@@ -604,11 +737,11 @@ App discovery advertises size, pixel-count, macroblock-rate, frame-rate and bitr
 size/rate combinations as operation failures without retiring the control
 session. Removing an enum is not permission to allocate arbitrary media resources.
 
-The Windows H.264 UI gate switches from 1080p60 to the 4K ceiling, then applies
-a non-preset 960x600 ceiling during the live share. Its earlier 30 fps run
-observed fitted output without replacing the Viewer media object. The gate now
-expects the 60 fps control and needs rerunning. The captured window is smaller
-than 4K, so this verifies settings/lifecycle, not physical 4K capture.
+The initial Windows H.264 UI gate switched from 1080p60 to the 4K ceiling, then
+applied a non-preset 960x600 ceiling during the live share. Its 30 fps run
+observed fitted output without replacing the Viewer media object. The later
+60 fps acceptance is recorded below. The captured window was smaller than 4K,
+so this verified settings/lifecycle, not physical 4K capture.
 Preset changes, paused updates, source recovery/replacement and subsequent
 sharing still pass. Value-based comparison prevents an identical deserialized
 size from turning an audio-only edit into a video update. Numeric preference
@@ -810,6 +943,16 @@ This uses GStreamer 1.28.3 and libportal 0.9.1 on an isolated Alpine runner;
 its probe correctly reports no capture without a desktop session. Actual
 Portal capture and platform packaging remain separate checks.
 
+The square-pixel correction from [#488](https://github.com/TNTcraftHIM/Piik/pull/488)
+constrains the raw desktop source before downstream scaling. This follows
+[GStreamer negotiation](https://gstreamer.freedesktop.org/documentation/plugin-development/advanced/negotiation.html):
+the source selects from downstream caps, so an output-only constraint can leave
+PipeWire choosing an extreme pixel aspect ratio. The headless regression checks
+source fixation and real 3840x2160 to 1920x1080 conversion. The contributor reports
+restored KDE Wayland capture on AMD hardware; that is separate from our build
+checks and does not establish all desktop/driver combinations. Encoded-input
+transcoding keeps its existing path and source-aspect handling.
+
 A uniform-noise 4K1/50 Mbps stress input reached the retained 4 MiB access-unit
 guard in both Native codecs; VP8 produced a 6,199,837-byte frame. The output was
 rejected rather than expanding allocation limits. Large bitrate/low-cadence
@@ -905,20 +1048,20 @@ inherently require a major; breaking an existing public contract does. Evaluate
 the Browser/App/Server and mixed-peer flows before freezing a replacement
 contract; avoid a general compatibility framework.
 
-### Audio And UI Proposal
+### Numeric Audio And UI Rationale
 
 [#462](https://github.com/TNTcraftHIM/Piik/pull/462) requests 256/320 kbps Opus.
 The values are permitted by [RFC 7587](https://www.rfc-editor.org/rfc/rfc7587.html#section-6.1),
 whose receive-rate parameter spans 6,000..510,000 bit/s. This is a codec boundary,
-not a recommended default or proof of audible benefit. The current preset names
-also travel in authentication and Native commands: adding its two enum values
-causes the actual v1.9.2 readers to terminate those sessions. The PR's compatible
-release claim is therefore incorrect even though its audio use case is valid.
+not a recommended default or proof of audible benefit. The v1.9.2 preset names
+also traveled in authentication and Native commands: adding its two enum values
+caused those readers to terminate their sessions. That extension therefore
+required the later contract change despite its valid audio use case.
 
-The 2.0 candidate uses one numeric audio-bitrate ceiling through capture, sender,
-receiver and SFU; derive existing preset labels locally. Align receive admission
-with codec support instead of the largest UI shortcut. Keep the existing default
-while comparing actual Opus output and listening results for higher ceilings.
+The published 2.0 extension uses one numeric audio-bitrate ceiling through
+capture, sender, receiver and SFU, with preset labels derived locally. Receive
+admission follows codec support separately from UI shortcuts. The default was
+retained; actual Opus output and listening quality remain distinct evidence.
 The [numeric audio controls](./browser-screen-audio-quality.md#numeric-bitrate-assessment)
 establish local 256/320 kbps encoding and Browser reception, with separate
 receive-limit enforcement and a 320 kbps implementation ceiling. Full-range
@@ -940,14 +1083,12 @@ supports a simple/default entry with further controls; Piik need not reproduce
 OBS's full output configuration. Existing visual/tooltip owners still apply,
 including narrow screens, both themes and visual mode.
 
-Start with numeric audio through the existing pipeline, then portrait/ultrawide
-geometry and 4K as a second concrete use case. A 4K path must review all platform
-capture/decoder bounds, encoded-frame limits and SFU admission. Admission and output must be tested
-at the actual profile, not inferred from a codec list. Check live changes,
-late/limited Viewers and relays, failure cleanup and resource rejection before
-freezing the 2.0 contract. Prefer a clear 1.x mismatch over a general legacy
-adapter. Future presets inside supported numeric semantics need no new enum;
-new formats still require actual implementation and an advertised capability.
+The implementation proceeded through numeric audio, aspect-preserving geometry
+and larger picture ceilings. The controls above record live changes, mixed
+receivers, cleanup and bounded rejection at their measured profiles. The 2.0
+contract retained an explicit 1.x mismatch. Future presets within its numeric
+semantics need no new enum; new formats still require an implementation and
+advertised capability under the current versioning owner.
 
 ## Implementation Boundary
 

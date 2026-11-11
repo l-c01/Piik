@@ -598,6 +598,7 @@ async function main(): Promise<void> {
       ? remoteOptions() : null;
   const chromePath = process.env.CHROME_PATH?.trim();
   if (!chromePath) throw new Error("CHROME_PATH is required");
+  const lanAddress = process.env.PIIK_CLIENT_GATE_LAN_ADDRESS?.trim();
   const go = process.env.PIIK_GO?.trim() || "go";
   const tunnel = process.env.PIIK_CLOUDFLARED?.trim() || join(
     BUILD_ROOT,
@@ -712,7 +713,7 @@ async function main(): Promise<void> {
       mode === "one-link" ? "--link" : "--local",
       ...(mode === "one-link"
         ? ["--tunnel-process", tunnel]
-        : []),
+        : lanAddress ? ["--lan-address", lanAddress] : []),
       "--capture-process", captureBinary,
       "--config", appConfig,
       "--port", String(appPort),
@@ -781,6 +782,9 @@ async function main(): Promise<void> {
       `document.querySelector('button[aria-controls="host-advanced-door"]')?.click()`,
       Date.now() + 5_000,
     );
+    await clickHostControl(cdp, host,
+      `document.querySelector('#host-advanced-door .lr-sharing-picture-details > summary')`,
+    );
     result.preSharePreferenceEnabled = await waitForValue(
       (deadline) => evaluate<boolean>(
         cdp!,
@@ -799,10 +803,8 @@ async function main(): Promise<void> {
     // ceilings. Native capture no longer pads/upscales every source to 16:9.
     await clickHostControl(cdp, host, `document.querySelector('button.lr-chip[aria-label="1440p"]')`);
     await clickHostControl(cdp, host, `document.querySelector('button[name="degradationPreference"][value="maintain-resolution"]')`);
-    await clickHostControl(cdp, host, `document.querySelector('.lr-sharing-technical > summary')`);
     await clickHostControl(cdp, host,
-      `([...document.querySelectorAll('button.lr-chip')].find((button) =>
-        button.textContent?.trim() === ${JSON.stringify(requestedCodec.toUpperCase())}))`,
+      `document.querySelector('button[name="videoCodec"][value="${requestedCodec}"]')`,
     );
     await evaluate<void>(
       cdp,
@@ -892,7 +894,11 @@ async function main(): Promise<void> {
       }
     } else {
       const viewerURL = new URL(hostState.invite);
-      if (mode === "local") viewerURL.hostname = "localhost";
+      if (mode === "local") {
+        // Local invitations use LAN HTTPS; this gate joins through App's HTTP loopback entry.
+        viewerURL.protocol = "http:";
+        viewerURL.hostname = "localhost";
+      }
       else {
         if (viewerURL.protocol !== "https:" || viewerURL.origin !== appInfo.publicOrigin) {
           throw new Error("One-link invitation does not use the actual public origin");
@@ -972,6 +978,9 @@ async function main(): Promise<void> {
         result.livePresetChanges += 1;
       }
       stage = "native-quality-controls";
+      await clickHostControl(cdp, host,
+        `document.querySelector('#host-advanced-door .lr-sharing-picture-details > summary')`,
+      );
       await waitForValue(
         (deadline) => evaluate<boolean>(
           cdp!,
@@ -1034,7 +1043,7 @@ async function main(): Promise<void> {
       const framesBefore4K = await evaluate<number>(cdp, viewer,
         `document.querySelector('video')?.getVideoPlaybackQuality().totalVideoFrames ?? 0`, Date.now() + 5_000);
       await evaluate<void>(cdp, host,
-        `document.querySelector('button.lr-chip[aria-label="4K"]')?.click()`, Date.now() + 5_000);
+        `document.querySelector('button.lr-chip[aria-label="2160p"]')?.click()`, Date.now() + 5_000);
       await waitForValue(deadline => evaluate<boolean>(cdp!, host, `(() => {
         const fps = document.querySelector('input[name="maxFramerate"]');
         const width = document.querySelector('.lr-video-size input[name="width"]');

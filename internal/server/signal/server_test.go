@@ -45,6 +45,31 @@ const (
 	defaultWait      = 2 * time.Second
 )
 
+func TestSenderQualityBudgetAdmitsRoomProducerCadence(t *testing.T) {
+	s := &Server{endpointMediaCopyCapacity: 2, senderQualityRateBySession: map[string]*senderQualityRateWindow{}}
+	// Browser and Native producers report each physical sender every two
+	// seconds. A room may retain all Viewer senders plus one serial preparation.
+	const senders = protocol.MaxViewersPerRoomLimit + 1
+	for window := range 4 {
+		now := int64(window * protocol.ViewerQualityEvidenceIntervalMs)
+		for range senders {
+			if !s.consumeSenderQualityBudget("producer-session", now) {
+				t.Fatal("legal per-connection producer burst was rate limited")
+			}
+		}
+		// Keep the existing double allowance for boundary timing, then reject
+		// further traffic until the next observation window.
+		for range senders {
+			if !s.consumeSenderQualityBudget("producer-session", now) {
+				t.Fatal("producer boundary allowance was lost")
+			}
+		}
+		if s.consumeSenderQualityBudget("producer-session", now) {
+			t.Fatal("sender evidence above the room budget was accepted")
+		}
+	}
+}
+
 func TestCreateRoomReleasesLockWhenDerivationOrCommitPanics(t *testing.T) {
 	for _, password := range []string{"", "room-password"} {
 		t.Run(password, func(t *testing.T) {
@@ -242,7 +267,10 @@ func TestRejectedPublicationRetainsHostRoomSession(t *testing.T) {
 	host.ignore("viewer-presence")
 	subscribeInteractions(t, host)
 	// Inject the existing route-construction failure, after room admission.
-	h.locked(func() { h.server.router.capacity = 0 })
+	h.locked(func() {
+		h.server.router.room(h.room.RoomID) // Retain the valid room default before injecting an invalid constructor option.
+		h.server.router.capacity = 0
+	})
 	host.sendJSON(map[string]any{"type": "start-sharing", "shareGeneration": "rejected_publication_generation",
 		"routePolicy": protocol.DefaultRoutePolicy})
 	expectMatch(t, host.next("sharing-start-failed").raw,
@@ -304,6 +332,67 @@ func TestPersistentRoomSessionReconnectStaysMediaIdle(t *testing.T) {
 	}
 	h.closeClient(lateViewer)
 	h.closeClient(resumed)
+}
+
+func TestStoppedPublicationReauthenticationPreservesRoomSessionFence(t *testing.T) {
+	for _, persistent := range []bool{true, false} {
+		t.Run(map[bool]string{true: "room-session", false: "legacy"}[persistent], func(t *testing.T) {
+			h := startHarness(t, harnessOptions{})
+			host := openClient(t, h)
+			const clientID, stoppedGeneration = "stopped-reconnect-host", "stopped_reconnect_generation"
+			authenticate(t, host, h.room, protocol.RoleHost, clientID, 1, stoppedGeneration,
+				presenceOptions{roomSession: persistent})
+			viewer := openClient(t, h)
+			authenticate(t, viewer, h.room, protocol.RoleViewer, "stopped-reconnect-viewer", 1, "", presenceOptions{})
+			host.ignore("route-update")
+			viewer.ignore("route-update")
+			host.sendJSON(map[string]any{"type": "stop-sharing", "shareGeneration": stoppedGeneration})
+			viewer.next("sharing-stopped")
+			viewer.next("host-status")
+			h.locked(func() {
+				if h.server.activeHostShareGeneration(h.room.RoomID) != "" {
+					t.Fatal("stopped publication remained active")
+				}
+			})
+			// A delayed authenticate still carries the generation that was valid
+			// when sent. It must not need a compensating client stop to stay idle.
+			resumed := openClient(t, h)
+			auth := authenticate(t, resumed, h.room, protocol.RoleHost, clientID, 1, stoppedGeneration,
+				presenceOptions{roomSession: persistent})
+			if !persistent {
+				if auth.ShareGeneration == nil || *auth.ShareGeneration != stoppedGeneration {
+					t.Fatal("legacy authenticate-to-publish behavior changed")
+				}
+				return
+			}
+			if auth.ShareGeneration != nil || auth.RouteAssignment.Upstream.Kind != "none" {
+				t.Fatal("delayed authentication restored a stopped publication")
+			}
+			h.locked(func() {
+				if h.server.activeHostShareGeneration(h.room.RoomID) != "" {
+					t.Fatal("delayed authentication reacquired media authority")
+				}
+				if rm, _ := h.server.router.rooms.Get(h.room.RoomID); rm != nil && rm.controller != nil {
+					t.Fatal("delayed authentication rebuilt source-less routes")
+				}
+			})
+			const freshGeneration = "fresh_reconnect_generation"
+			resumed.sendJSON(map[string]any{"type": "start-sharing", "shareGeneration": freshGeneration,
+				"routePolicy": protocol.DefaultRoutePolicy})
+			resumed.next("sharing-started")
+			h.locked(func() {
+				if h.server.activeHostShareGeneration(h.room.RoomID) != freshGeneration {
+					t.Fatal("fresh publication could not start after idle reauthentication")
+				}
+			})
+			active := openClient(t, h)
+			activeAuth := authenticate(t, active, h.room, protocol.RoleHost, clientID, 1, freshGeneration,
+				presenceOptions{roomSession: true})
+			if activeAuth.ShareGeneration == nil || *activeAuth.ShareGeneration != freshGeneration {
+				t.Fatal("active publication did not survive reauthentication")
+			}
+		})
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1011,6 +1100,7 @@ func isMediaReady(entry presenceEntry) bool {
 // ---------------------------------------------------------------------------
 
 type presenceOptions struct {
+	routePreference *protocol.ViewerRoutePreference
 	displayName     string
 	viewerPresence  bool
 	viewerPassword  string
@@ -1079,6 +1169,9 @@ func authenticate(
 		}
 		if presence.viewerPresence {
 			message["viewerPresence"] = true
+		}
+		if presence.routePreference != nil {
+			message["routePreference"] = *presence.routePreference
 		}
 	}
 	client.sendJSON(message)
@@ -2633,7 +2726,7 @@ func TestSignalKeepsMediaIdentityThroughGraceWhilePresenceReturnsOnce(t *testing
 	firstViewer := openClient(t, h)
 	firstViewerAuth := authenticate(t, firstViewer, h.room, protocol.RoleViewer, "viewer-client-grace-roster", 1, "",
 		presenceOptions{displayName: "短线重连"})
-	commitPreparedRoute(t, firstViewer)
+	activeRoute := commitPreparedRoute(t, firstViewer)
 	expectMatch(t, viewerEntriesJSON(t, nextViewerPresenceMatching(t, firstHost, func(message presenceMessage) bool {
 		return slices.ContainsFunc(viewerPresenceEntries(message), func(entry presenceEntry) bool {
 			return entry.Upstream.Kind == "peer"
@@ -2643,6 +2736,17 @@ func TestSignalKeepsMediaIdentityThroughGraceWhilePresenceReturnsOnce(t *testing
 		firstViewerAuth.PeerID, firstHostAuth.PeerID))
 	firstHost.sendJSON(signalDescription(firstViewerAuth.PeerID, "connection-during-grace", "offer"))
 	firstViewer.next("signal")
+	nextViewerPresenceMatching(t, firstHost, func(message presenceMessage) bool {
+		return slices.ContainsFunc(viewerPresenceEntries(message), func(entry presenceEntry) bool {
+			return entry.PeerID == firstViewerAuth.PeerID && entry.Upstream.Kind == "peer" && !isMediaReady(entry)
+		})
+	})
+	firstViewer.sendJSON(viewerQualityEvidenceMessage("connection-during-grace", activeRoute.Revision, 0, 0))
+	nextViewerPresenceMatching(t, firstHost, func(message presenceMessage) bool {
+		return slices.ContainsFunc(viewerPresenceEntries(message), func(entry presenceEntry) bool {
+			return entry.PeerID == firstViewerAuth.PeerID && isMediaReady(entry)
+		})
+	})
 
 	h.closeClient(firstViewer)
 	if entries := viewerPresenceEntries(parsePresence(t, firstHost.next("viewer-presence").raw)); len(entries) != 0 {
@@ -2688,6 +2792,77 @@ func TestSignalKeepsMediaIdentityThroughGraceWhilePresenceReturnsOnce(t *testing
 	})
 	expectMatch(t, secondHost.next("restart-request").raw, fmt.Sprintf(
 		`{"fromPeerId":%q,"connectionId":"connection-during-grace","rebuild":false}`, firstViewerAuth.PeerID))
+}
+
+func TestSignalAllowsRetainedChildRestartWhileRelayRepairsIngress(t *testing.T) {
+	h := startHarness(t, harnessOptions{endpointMediaCopyCapacity: 1})
+	host := openClient(t, h)
+	hostAuth := authenticate(t, host, h.room, protocol.RoleHost, "restart-host-client", 0, "", presenceOptions{})
+	relay := openClient(t, h)
+	relayAuth := authenticate(t, relay, h.room, protocol.RoleViewer, "restart-relay-client", 1, "", presenceOptions{})
+	commitPreparedRoute(t, relay)
+	child := openClient(t, h)
+	childAuth := authenticate(t, child, h.room, protocol.RoleViewer, "restart-child-client", 0, "", presenceOptions{})
+	active := commitPreparedRoute(t, child)
+	if active.Assignment.Upstream != protocol.PeerUpstream(relayAuth.PeerID) {
+		t.Fatalf("child upstream = %v, want the relay", active.Assignment.Upstream)
+	}
+	var relayEdge, childEdge activeViewerMediaEdge
+	h.locked(func() {
+		var ok bool
+		relayEdge, ok = h.server.router.resolveActiveViewerMediaEdge(h.room.RoomID, relayAuth.PeerID)
+		if !ok {
+			t.Fatal("relay ingress must be active")
+		}
+		childEdge, ok = h.server.router.resolveActiveViewerMediaEdge(h.room.RoomID, childAuth.PeerID)
+		if !ok {
+			t.Fatal("child ingress must be active")
+		}
+	})
+	relay.sendJSON(map[string]any{
+		"type": "route-failed", "phase": "active", "revision": relayEdge.revision,
+		"connectionId": relayEdge.connectionID,
+	})
+	repair := nextPreparedRoute(t, relay)
+	h.locked(func() {
+		rm, _ := h.server.router.rooms.Get(h.room.RoomID)
+		snapshot := rm.controller.Snapshot()
+		edge, ok := snapshot.UpstreamByViewer.Get(childAuth.PeerID)
+		if !ok || !edge.PhysicalActive || !edge.Usable || videoConnectionID(snapshot, edge) != childEdge.connectionID {
+			t.Fatal("relay repair must retain its child's physical connection")
+		}
+		if _, ok := h.server.router.resolveActiveViewerMediaEdge(h.room.RoomID, childAuth.PeerID); ok {
+			t.Fatal("a retained subtree must not claim the repairing source path is ready")
+		}
+	})
+	child.sendJSON(map[string]any{
+		"type": "restart-request", "targetPeerId": relayAuth.PeerID,
+		"connectionId": childEdge.connectionID, "rebuild": false,
+	})
+	forwarded, ok := relay.tryNext("restart-request", defaultWait)
+	if !ok {
+		denial, _ := child.tryNext("error", 0)
+		t.Fatalf("retained child restart was not forwarded: %s", denial.raw)
+	}
+	expectMatch(t, forwarded.raw, fmt.Sprintf(
+		`{"fromPeerId":%q,"connectionId":%q,"rebuild":false}`, childAuth.PeerID, childEdge.connectionID))
+	for _, request := range []map[string]any{
+		{"type": "restart-request", "targetPeerId": hostAuth.PeerID, "connectionId": childEdge.connectionID, "rebuild": true},
+		{"type": "restart-request", "targetPeerId": relayAuth.PeerID, "connectionId": "retired_connection_12345678", "rebuild": true},
+	} {
+		child.sendJSON(request)
+		expectMatch(t, child.next("error").raw, `{"code":"FORBIDDEN"}`)
+	}
+	relay.sendJSON(map[string]any{
+		"type": "restart-request", "targetPeerId": childAuth.PeerID,
+		"connectionId": childEdge.connectionID, "rebuild": true,
+	})
+	expectMatch(t, relay.next("error").raw, `{"code":"FORBIDDEN"}`)
+	relay.sendJSON(map[string]any{
+		"type": "restart-request", "targetPeerId": repair.Assignment.Upstream.PeerID,
+		"connectionId": repair.Candidate.ConnectionID, "rebuild": true,
+	})
+	expectMatch(t, relay.next("error").raw, `{"code":"FORBIDDEN"}`)
 }
 
 // ---------------------------------------------------------------------------
@@ -2772,6 +2947,32 @@ func TestSignalRequiresAllowedOriginTimelyAuthenticationAndBoundedPayloads(t *te
 	oversized := openClient(t, h)
 	oversized.sendText(strings.Repeat("x", protocol.MaxSignalBytes+1))
 	expectCloseCode(t, oversized, 1009)
+}
+
+func TestClosingSignalSessionDoesNotReserveLateViewerAdmission(t *testing.T) {
+	h := startHarness(t, harnessOptions{})
+	client := openClient(t, h)
+	if !waitFor(t, defaultWait, func() bool { return h.sessionCount() == 1 }) {
+		t.Fatal("signaling session was not registered")
+	}
+	message, err := json.Marshal(map[string]any{
+		"type": "authenticate", "protocol": protocol.SignalingProtocol,
+		"roomId": h.room.RoomID, "role": protocol.RoleViewer, "clientId": "late-viewer",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.locked(func() {
+		sess := h.server.sessions.Keys()[0]
+		// An authentication deadline can queue close before a frame already
+		// read from the socket acquires the signaling lock.
+		sess.close(websocket.StatusCode(protocol.SignalCloseAuthenticationFailed), "Authentication required")
+		h.server.handleMessage(sess, message)
+		if peers := h.store.GetViewerPeerIDs(h.room.RoomID); len(peers) != 0 {
+			t.Fatalf("closing session left room capacity reserved: %v", peers)
+		}
+	})
+	expectCloseCode(t, client, int(protocol.SignalCloseAuthenticationFailed))
 }
 
 func TestSignalTerminatesStaleV12BeforeAuthentication(t *testing.T) {

@@ -10,7 +10,8 @@ import {
   needsStartupVideoProfile, startupVideoProfile, STARTUP_VIDEO_ENCODED_FRAMES,
   videoQualitySettingsEqual, type QualityProfile,
 } from "./quality";
-import { cloneSenderVideoTrack, stopSenderVideoTrack } from "./sender-video-track";
+import { cloneSenderVideoTrack, senderCaptureTrack, stopSenderVideoTrack } from "./sender-video-track";
+import { waitForConnectionOperation } from "../webrtc/connection-operation";
 
 // Leave time for ordinary encoding before the outer Viewer/route deadline.
 // Bound local transport setup, not frame production from a quiet source.
@@ -20,6 +21,7 @@ export class BrowserEncodingProducer {
   readonly id = createOpaqueId();
   private send: RTCPeerConnection | null = null;
   private receive: RTCPeerConnection | null = null;
+  private readonly releaseDebug: Array<() => void> = [];
   private input: MediaStreamTrack | null = null;
   private videoSender: RTCRtpSender | null = null;
   private video: HTMLVideoElement | null = null;
@@ -56,14 +58,14 @@ export class BrowserEncodingProducer {
     this.budget = initialBudget;
     try {
       if (this.source.readyState !== "live") throw new Error("Browser encoding source ended");
-      const track = this.input = cloneSenderVideoTrack(this.source, () => this.fail());
+      const track = this.input = cloneSenderVideoTrack(this.source, () => this.fail(), { normalizeOrientation: true });
       track.enabled = !this.paused;
       this.source.addEventListener("ended", this.fail);
       track.addEventListener("ended", this.fail);
       const send = this.send = new RTCPeerConnection({ iceServers: [], encodedInsertableStreams: true } as RTCConfiguration);
       const receive = this.receive = new RTCPeerConnection({ iceServers: [] });
-      observeDebugConnection(send, { producerId: this.id, role: "pool-producer" });
-      observeDebugConnection(receive, { producerId: this.id, role: "pool-local-receiver" });
+      this.releaseDebug.push(observeDebugConnection(send, { producerId: this.id, role: "pool-producer" }));
+      this.releaseDebug.push(observeDebugConnection(receive, { producerId: this.id, role: "pool-local-receiver" }));
       const transceiver = send.addTransceiver(track, { direction: "sendonly", streams: [new MediaStream([track])] });
       this.videoSender = transceiver.sender;
       const streams = encodedStreams(transceiver.sender), writer = streams.writable.getWriter();
@@ -121,7 +123,7 @@ export class BrowserEncodingProducer {
       await receive.setRemoteDescription({ type: "offer", sdp: normalizeVideoOfferSdp(send.localDescription!.sdp) });
       await flushReceive();
       this.checkAlive();
-      await receive.setLocalDescription(this.seedLocalAnswer(await receive.createAnswer()));
+      await receive.setLocalDescription(this.prepareLocalAnswer(await receive.createAnswer()));
       this.checkAlive();
       await send.setRemoteDescription(receive.localDescription!);
       await flushSend();
@@ -162,9 +164,16 @@ export class BrowserEncodingProducer {
   async report(): Promise<RTCStatsReport> {
     this.requireSender();
     const connection = this.send!;
-    const report = await connection.getStats().catch((error) => { debugRtcFailure(connection, error); throw error; });
+    const input = this.input!;
+    const report = await waitForConnectionOperation(this.streamAbort.signal, () => connection.getStats()).catch((error) => {
+      if (!this.disposed) debugRtcFailure(connection, error);
+      throw error;
+    });
+    if (this.disposed) return report;
     debugRtcStats(connection, report);
-    if (!this.disposed && this.startupPending &&
+    debugTrack(this.source, { producerId: this.id, role: "source", senderTrackId: input.id });
+    debugTrack(senderCaptureTrack(input), { producerId: this.id, role: "sender-input", senderTrackId: input.id });
+    if (this.startupPending &&
       (this.startupFrames ?? 0) >= STARTUP_VIDEO_ENCODED_FRAMES) {
       this.startupPending = false;
       void this.serialize(() => this.applyCurrent()).catch(this.fail);
@@ -180,6 +189,8 @@ export class BrowserEncodingProducer {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    for (const release of this.releaseDebug) release();
+    this.releaseDebug.length = 0;
     this.clearStartupTimer();
     debugEvent("encoding-pool", "producer-retired", { producerId: this.id });
     this.source.removeEventListener("ended", this.fail);
@@ -219,13 +230,18 @@ export class BrowserEncodingProducer {
     return this.videoSender;
   }
 
-  private seedLocalAnswer(answer: RTCSessionDescriptionInit): RTCSessionDescriptionInit {
+  private prepareLocalAnswer(answer: RTCSessionDescriptionInit): RTCSessionDescriptionInit {
     const kbps = Math.floor(Math.min(this.budget, this.desiredProfile.maxBitrate) / 1_000);
-    if (!Number.isFinite(kbps) || kbps <= 0 || !answer.sdp) return answer;
+    if (!answer.sdp) return answer;
     const session = parse(answer.sdp);
     const media = session.media.find((section) => section.type === "video" && section.port !== 0);
-    const codec = media?.rtp.find((entry) => `video/${entry.codec}`.toLowerCase() === this.codec.mimeType.toLowerCase());
-    if (!media || !codec) return answer;
+    if (!media) return answer;
+    // Shared frames already have normalized pixels and also feed peers without
+    // CVO; do not leave orientation in a local-only RTP extension.
+    const cvo = media.ext?.some(extension => extension.uri === "urn:3gpp:video-orientation");
+    if (cvo) media.ext = media.ext?.filter(extension => extension.uri !== "urn:3gpp:video-orientation");
+    const codec = media.rtp.find((entry) => `video/${entry.codec}`.toLowerCase() === this.codec.mimeType.toLowerCase());
+    if (!Number.isFinite(kbps) || kbps <= 0 || !codec) return cvo ? { ...answer, sdp: write(session) } : answer;
     const format = media.fmtp.find((entry) => entry.payload === codec.payload);
     const parameters = (format?.config ?? "").split(";").map((part) => part.trim())
       .filter((part) => part && !/^x-google-start-bitrate\s*=/i.test(part));

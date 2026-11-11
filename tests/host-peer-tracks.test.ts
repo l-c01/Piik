@@ -5,6 +5,10 @@ import {
   type QualityProfile,
 } from "../src/client/media/quality.ts";
 import { HostProvisionalChild } from "../src/client/media/host-provisional-child.ts";
+import { relayPhysicalCapacity } from "../src/client/media/relay-capability.ts";
+import { NativeSenderPeer } from "../src/client/native/native-sender-peer";
+import { ViewerSfuRoute } from "../src/client/media/viewer-sfu-route.ts";
+import { senderQualityEvidenceFromSnapshot } from "../src/client/media/sender-quality-evidence.ts";
 import { EMPTY_METRICS, type PeerSnapshot } from "../src/client/types.ts";
 import { HostPeer, RENEGOTIATION_ANSWER_TIMEOUT_MS, type HostMediaPeer } from "../src/client/webrtc/host-peer.ts";
 import {
@@ -560,6 +564,47 @@ function encodedPeerFixture() {
 }
 
 describe("HostPeer sender-frame lifetime", () => {
+  it("retires sender evidence with its connection", () => {
+    const peer = createPeer(createStream(createTrack("video", "source"), null));
+    const snapshot = peer.getSnapshot();
+    expect(senderQualityEvidenceFromSnapshot(snapshot, 1)?.state).toBe("unknown");
+    expect(senderQualityEvidenceFromSnapshot(snapshot, 1)).toBeNull();
+    peer.dispose();
+    expect(senderQualityEvidenceFromSnapshot(snapshot, 1)?.state).toBe("unknown");
+  });
+
+  // Channel setup can fail before the peer reaches its disposal owner.
+  it.each(["allocation", "binding"] as const)(
+    "closes the allocated connection when input channel %s fails",
+    (failure) => {
+      const video = createTrack("video", "input-setup");
+      const error = new DOMException("Input setup failed", "OperationError");
+      class InputConnection extends FakePeerConnection {
+        createDataChannel(): RTCDataChannel {
+          if (failure === "allocation") throw error;
+          return {} as RTCDataChannel;
+        }
+      }
+      vi.stubGlobal("RTCPeerConnection", InputConnection);
+      expect(() => new HostPeer(
+        "viewer-peer",
+        { iceServers: [] },
+        createStream(video, null),
+        QUALITY_PROFILES["720p30"],
+        {
+          sendSignal: () => true,
+          onUpdate: () => {},
+          onInputChannel: () => { throw error; },
+        },
+      )).toThrow(error);
+      expect(FakePeerConnection.latest?.connectionState).toBe("closed");
+      expect(FakePeerConnection.activeCount).toBe(0);
+      const clone = vi.mocked(video.clone).mock.results[0]!.value;
+      expect(clone.stop).toHaveBeenCalledOnce();
+      expect(video.stop).not.toHaveBeenCalled();
+    },
+  );
+
   it.each(["current", "replaced", "pending"])("handles a %s frame input ending in its owning operation", async (phase) => {
     const endings: Array<{ track: MediaStreamTrack; end: () => void }> = [];
     vi.spyOn(senderTracks, "cloneSenderVideoTrack").mockImplementation((source, onEnded) => {
@@ -1003,8 +1048,8 @@ describe("HostPeer source replacement", () => {
         signal.candidate?.candidate.startsWith("candidate:base"),
       ),
     ).toHaveLength(3);
-    expect(candidateSignals.at(-1)?.candidate).toBeNull();
-    expect(candidateSignals.filter((signal) => signal.candidate === null)).toHaveLength(1);
+    expect(candidateSignals.at(-1)?.candidate).toMatchObject({ candidate: "", usernameFragment: "test" });
+    expect(candidateSignals.filter((signal) => signal.candidate?.candidate === "")).toHaveLength(1);
     peer.dispose();
   });
 
@@ -1249,6 +1294,40 @@ describe("HostPeer source replacement", () => {
       requestedMaxBitrate: 320_000, appliedMaxBitrate: 192_000, mismatch: true,
     });
     peer.dispose();
+  });
+
+  it("keeps the negotiated edge after an audio ceiling rejection and retries the same explicit profile", async () => {
+    const video = createTrack("video", "video"), sourceAudio = createTrack("audio", "audio");
+    const profile = { ...QUALITY_PROFILES["720p30"], maxAudioBitrate: 320_000 };
+    const peer = createPeer(createStream(video, sourceAudio), undefined, undefined, profile);
+    try {
+      await peer.start();
+      const connection = FakePeerConnection.latest!;
+      const videoCalls = connection.senders[0]!.setParameters.mock.calls.length;
+      const audio = connection.senders[1]!;
+      const previous = peer.getSnapshot().audioSenderParameters;
+      audio.getParameters().codecs = [{ mimeType: "audio/opus", clockRate: 48000, payloadType: 111,
+        sdpFmtpLine: "stereo=1;maxaveragebitrate=192000" }];
+      audio.failNextSetParameters = true;
+      await peer.acceptSignal({ kind: "description", connectionId: peer.connectionId,
+        description: { type: "answer", sdp: "test-answer" } });
+      await vi.waitFor(() => expect(audio.setParameters).toHaveBeenCalledTimes(2));
+      expect(connection.connectionState).not.toBe("closed");
+      expect(connection.senders[0]!.setParameters).toHaveBeenCalledTimes(videoCalls);
+      expect(audio.getParameters().encodings[0]?.maxBitrate).toBe(320_000);
+      expect(peer.getSnapshot().audioSenderParameters).toEqual(previous);
+      expect(video.stop).not.toHaveBeenCalled();
+      expect(sourceAudio.stop).not.toHaveBeenCalled();
+      expect(connection.senders[0]!.track!.stop).not.toHaveBeenCalled();
+
+      connection.connectionState = "connected";
+      await expect(peer.updateProfile(profile)).resolves.toBe(true);
+      expect(audio.getParameters().encodings[0]?.maxBitrate).toBe(192_000);
+      expect(peer.getSnapshot().audioSenderParameters).toMatchObject({
+        requestedMaxBitrate: 320_000, appliedMaxBitrate: 192_000, mismatch: true,
+      });
+      expect(connection.connectionState).toBe("connected");
+    } finally { peer.dispose(); }
   });
 
   it("updates quality parameters without replacing media tracks", async () => {
@@ -2213,6 +2292,35 @@ function hostProvisionalInput(
 }
 
 describe("Host provisional child runtime ownership", () => {
+  it.each([2, 8])("admits the single overlap above a steady capacity of %s including SFU", capacity => {
+    const stream = createStream(createTrack("video", "preview"), null);
+    const activeChildPeerIds = Array.from({ length: capacity - 1 }, (_, i) => `child-${i}`);
+    const input = hostProvisionalInput(7, [...activeChildPeerIds, "candidate"], stream,
+      { activeChildPeerIds, publicationGeneration: "publication" });
+    input.maxMediaEdges = relayPhysicalCapacity(capacity);
+    const owner = new HostProvisionalChild({ sendSignal: () => true });
+    expect(owner.prepare(input)).toBe(true);
+    owner.discard();
+  });
+  it("preview loss fails its prepared Browser child but preserves a Native child", () => {
+    const failed = vi.fn();
+    const stream = createStream(createTrack("video", "preview"), null);
+    const input = hostProvisionalInput(7, ["child"], stream);
+    const browser = new HostProvisionalChild({ sendSignal: () => true, onPreparedChildFailed: failed });
+    browser.prepare(input);
+    browser.failBrowserStream();
+    expect(failed).toHaveBeenCalledExactlyOnceWith(7, input.candidate.connectionId);
+    browser.discard();
+
+    const sink = Object.assign(Object.create(NativeSenderPeer.prototype), { start: vi.fn(async () => true), dispose: vi.fn() });
+    const native = new HostProvisionalChild({ sendSignal: () => true, createPeer: () => sink, onPreparedChildFailed: failed });
+    native.prepare(input);
+    native.failBrowserStream();
+    expect(sink.dispose).not.toHaveBeenCalled();
+    expect(failed).toHaveBeenCalledOnce();
+    native.discard();
+  });
+
   it("reports a lost prepared audio answer to its existing route owner", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const failed = vi.fn();
@@ -2482,6 +2590,53 @@ describe("ViewerRelay downstream ownership", () => {
     connectionId: `relay-candidate-${revision}`,
     transport: "direct" as const,
     qualityProbe: false,
+  });
+
+  it("admits a relay replacement after retirement while upstream activation is awaiting SDP", async () => {
+    const relay = new ViewerRelay({ iceServers: [] }, QUALITY_PROFILES["720p30"], {
+      sendSignal: () => true,
+    });
+    relay.setStream(createStream(createTrack("video", "standing-source"), null));
+    let finishActivation!: () => void;
+    const upstreamSdp = new Promise<void>((resolve) => { finishActivation = resolve; });
+    let waitForSdp = false;
+    const activating = vi.fn();
+    const admissions: boolean[] = [];
+    const children = vi.fn((ids: readonly string[], revision: number) => relay.activateChildren(revision, ids));
+    const route = new ViewerSfuRoute("parent-viewer", {
+      activatePeer: () => {
+        if (waitForSdp) { activating(); return upstreamSdp; }
+      },
+      activateChildren: children,
+      prepareChild: (candidate, planned, revision) => {
+        if (candidate && planned && revision !== undefined) admissions.push(relay.prepareChild(revision, candidate, planned));
+        else relay.discardPreparedChild();
+      },
+      onSfuStream: () => undefined,
+      send: () => true,
+    });
+    const assignment = (childPeerIds: string[]): ParticipantRouteAssignment => ({
+      upstream: { kind: "peer", peerId: "upstream" }, childPeerIds, sfuPublicationGeneration: null,
+    });
+    try {
+      route.accept({ revision: 1, phase: "active", assignment: assignment(["retired-child"]) });
+      await vi.waitFor(() => expect(children).toHaveBeenCalledWith(["retired-child"], 1));
+      waitForSdp = true;
+      route.accept({ revision: 2, phase: "active", assignment: assignment([]) });
+      await vi.waitFor(() => expect(activating).toHaveBeenCalledOnce());
+      route.accept({ revision: 3, phase: "prepare", assignment: assignment(["replacement-child"]),
+        candidate: routeCandidate(3, "replacement-child") });
+      expect(admissions).toEqual([true]);
+      finishActivation();
+      await upstreamSdp;
+      await vi.waitFor(() => expect(relay.getSignalRouteRevision(
+        "replacement-child", routeCandidate(3, "replacement-child").connectionId, 2,
+      )).toBe(3));
+    } finally {
+      finishActivation();
+      await route.disconnect();
+      relay.dispose();
+    }
   });
 
   it("prepares against the current source and codec after an in-flight probe is replaced", async () => {
@@ -2955,6 +3110,41 @@ describe("ViewerRelay downstream ownership", () => {
     );
     expect(FakePeerConnection.instances).toHaveLength(instanceCount);
     relay.dispose();
+  });
+
+  it("keeps a prepared child when a superseded stream replacement fails", async () => {
+    const onPreparedChildFailed = vi.fn();
+    const signals: Array<{ connectionId: string }> = [];
+    const relay = new ViewerRelay(
+      { iceServers: [] },
+      QUALITY_PROFILES["720p30"],
+      { sendSignal: (_peerId, payload) => { signals.push(payload); return true; }, onPreparedChildFailed },
+    );
+    let finish!: () => void;
+    const paused = new Promise<void>(resolve => { finish = resolve; });
+    try {
+      relay.setStream(createStream(createTrack("video", "initial-video"), null));
+      expect(relay.prepareChild(7, routeCandidate(7, "prepared-child"), ["prepared-child"])).toBe(true);
+      await vi.waitFor(() => expect(signals).toHaveLength(1));
+      const prepared = FakePeerConnection.latest!;
+      const sender = prepared.senders[0]!;
+      const replace = vi.spyOn(sender, "replaceTrack").mockImplementationOnce(async () => {
+        await paused;
+        throw new Error("superseded stream was rejected");
+      });
+      relay.setStream(createStream(createTrack("video", "superseded-video"), null));
+      await vi.waitFor(() => expect(replace).toHaveBeenCalledOnce());
+      const finalVideo = createTrack("video", "current-video");
+      relay.setStream(createStream(finalVideo, null));
+      finish();
+      await vi.waitFor(() => expect(sender.track?.id).toBe(finalVideo.id));
+      expect(onPreparedChildFailed).not.toHaveBeenCalled();
+      expect(prepared.connectionState).not.toBe("closed");
+      expect(FakePeerConnection.instances).toHaveLength(1);
+      prepared.connectionState = "connected";
+      relay.activateChildren(7, ["prepared-child"]);
+      expect(relay.getSnapshot("prepared-child")?.connectionId).toBe(signals[0]!.connectionId);
+    } finally { finish(); relay.dispose(); }
   });
 
   it("syncs same-stream audio changes into the prepared connection", async () => {

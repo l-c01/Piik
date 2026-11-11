@@ -7,6 +7,7 @@ import { StatusIndicator } from "../components/living/StatusIndicator";
 import { ShareFailureHelp } from "../components/living/ShareFailureHelp";
 import { hostFailureChecks } from "./host-page-notices";
 import { LoadingStatus } from "../components/living/WaitingStatus";
+import { StartupFailure } from "../components/living/StartupFailure";
 import { Pill } from "../components/living/primitives";
 import { deriveViewerPresentation } from "../media/viewer-presentation";
 import {
@@ -19,6 +20,19 @@ import { locales, type TitleFrameKey } from "../locales";
 import { composeDocumentTitle, useDocumentTitle } from "../ui/document-title";
 import { HOST_STATUS_SCENARIOS, STATUS_SCENARIOS } from "./status-preview-scenarios";
 import "./status-preview.css";
+import { usePreviewAnchor } from "./use-preview-anchor";
+import { usePreviewReducedMotion } from "./use-preview-reduced-motion";
+
+const SHARING_FAILURES = [
+  ["native.fail.captureStart", "app/start-share/rejected", "source-failed"],
+  ["native.fail.requestTimeout", "app/start-share/timeout", "source-failed"],
+  ["native.fail.controlDisconnected", "app/start-share/disconnected", "route-failed"],
+  ["native.fail.edge", "app/browser-media/connection", "route-failed"],
+  ["api.originNotAllowed", "site/http-403", "warning"],
+  ["host.capture.cancelled", "browser/NotAllowedError", "hint-capture-browser"],
+  ["host.camera.denied", "camera/NotAllowedError", "source-failed"],
+  ["host.roomInvalid", "status/unknown", "room-not-found"],
+] as const;
 
 function StatusMark({ status }: { status: StatusDescriptor }) {
   const { t, vis } = useCopy();
@@ -31,11 +45,21 @@ function StatusMark({ status }: { status: StatusDescriptor }) {
 }
 
 export function StatusPreviewPage() {
+  return new URLSearchParams(location.search).has("startup-failure")
+    ? <StartupFailure /> : <StatusCatalog />;
+}
+
+function StatusCatalog() {
+  usePreviewAnchor();
   const { lang, vis, t, titleFrames } = useCopy();
   const [selected, setSelected] = useState("playing");
   const [reducedMotion, setReducedMotion] = useState(false);
+  usePreviewReducedMotion(reducedMotion);
   const [couchView, setCouchView] = useState<"host" | "viewer">("viewer");
   const [loadingLabel, setLoadingLabel] = useState<CopyKey | "">("client.launch.starting");
+  const [failureIndex, setFailureIndex] = useState(0);
+  const [failureKey, failureCode, failureHint] = SHARING_FAILURES[failureIndex]!;
+  const failureTone = failureCode.endsWith("NotAllowedError") ? "warn" : "bad";
   const scenario = STATUS_SCENARIOS.find((item) => item.id === selected)!;
   const presentation = deriveViewerPresentation(scenario.state);
   const status = deriveViewerStatus(presentation, scenario.state.signal,
@@ -59,21 +83,18 @@ export function StatusPreviewPage() {
       <AppHeader homeHref="/__status-preview" />
       <main className="sp-main">
         <section className="sp-catalog" id="sharing-troubleshooting">
-          <header><h2>分享失败排查</h2><p>悬停看原因，点击状态图标打开排查；不会自动重试或更改设置。</p></header>
-          <div className="sp-catalog-grid">
-            {([
-              ["native.fail.captureStart", "app/start-share/rejected", "source-failed"],
-              ["native.fail.requestTimeout", "app/start-share/timeout", "source-failed"],
-              ["native.fail.controlDisconnected", "app/start-share/disconnected", "route-failed"],
-              ["native.fail.edge", "app/browser-media/connection", "route-failed"],
-              ["api.originNotAllowed", "site/http-403", "warning"],
-              ["host.capture.cancelled", "browser/NotAllowedError", "hint-capture-browser"],
-              ["host.camera.denied", "camera/NotAllowedError", "source-failed"],
-              ["host.roomInvalid", "status/unknown", "room-not-found"],
-            ] as const).map(([key, code, tooltip]) => <article key={code}>
-              <ShareFailureHelp status={{ icon: "alert", tone: code.endsWith("NotAllowedError") ? "warn" : "bad", tooltip, labelKey: key }} label={t(key)} code={code} checks={hostFailureChecks(code)} />
-              <span>{t(key)}</span>
-            </article>)}
+          <header><h2>分享失败排查</h2><p>出错时，电视下沿的状态灯会主动展开图示提示。点按状态灯查看排查方法。</p></header>
+          <label className="sp-failure-choice">错误示例
+            <select className="lr-input" value={failureIndex} onChange={event => setFailureIndex(Number(event.target.value))}>
+              {SHARING_FAILURES.map(([key, code], index) => <option key={code} value={index}>{t(key)}</option>)}
+            </select>
+          </label>
+          <div className="sp-failure-stage">
+            <StageTv label={t("host.stageAria")} indicator={<ShareFailureHelp key={failureCode}
+              status={{ icon: "alert", tone: failureTone, tooltip: failureHint, labelKey: failureKey }}
+              label={t(failureKey)} code={failureCode} checks={hostFailureChecks(failureCode)} />}>
+              <StageOverlay icon="alert" message={t(failureKey)} />
+            </StageTv>
           </div>
         </section>
         <header className="sp-heading">
@@ -188,6 +209,7 @@ export function StatusPreviewPage() {
           <header><h2>加载与等待</h2>
             <p>页面加载与站点检查只显示真实状态。App 启动与媒体等待保留一句次要短句，每 15 秒轮换，隐藏时暂停；连续等待中的状态变化不会重新抽句。</p>
           </header>
+          <p><a href="/__status-preview?startup-failure">{t("startup.failed")}</a></p>
           <label>入口状态 <select value={loadingLabel} onChange={event => setLoadingLabel(event.target.value as CopyKey | "")}>
             <option value="common.loading">页面加载</option>
             <option value="gate.checking">站点检查</option>

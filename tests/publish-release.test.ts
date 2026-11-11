@@ -14,20 +14,28 @@ vi.mock("node:timers/promises", () => ({ setTimeout: async () => undefined }));
 const directory = mkdtempSync(join(tmpdir(), "piik-publisher-"));
 const version = "v1.0.1", revision = "a".repeat(40);
 const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
-for (const target of ["server", "server-linux-arm64", "windows-amd64", "linux-amd64", "linux-arm64", "darwin-arm64", "darwin-amd64"]) {
+for (const target of ["server", "server-linux-arm64", "server-windows-amd64", "windows-amd64", "linux-amd64", "linux-arm64", "darwin-arm64", "darwin-amd64", "android-universal"]) {
   const server = target.startsWith("server");
-  const artifact = `${target}.${server ? "tar.gz" : "zip"}`;
+  // The Windows Server package ships a ZIP; the Linux Server packages keep tar.gz.
+  const archive = target === "android-universal" ? "apk" : target === "server-windows-amd64" ? "zip" : server ? "tar.gz" : "zip";
+  const artifact = `${target}.${archive}`;
+  const mirrorArtifact = target === "android-universal" ? "piik-app-android-universal.zip" : undefined;
+  if (mirrorArtifact) {
+    writeFileSync(join(directory, mirrorArtifact), "wrapped APK");
+    writeFileSync(join(directory, `${mirrorArtifact}.sha256`), `${hash("wrapped APK")}  ${mirrorArtifact}\n`);
+  }
   writeFileSync(join(directory, artifact), target);
   writeFileSync(join(directory, `${target}.release.json`), JSON.stringify({
     schema: 2, version, revision, artifact, artifactSha256: hash(target),
     target, ...(server ? { manifest: `${target}.manifest.tsv`, manifestSha256: hash("manifest") } : {}),
+    ...(mirrorArtifact ? { mirrorArtifact, mirrorArtifactSha256: hash("wrapped APK") } : {}),
   }));
   if (server) writeFileSync(join(directory, `${target}.manifest.tsv`), "manifest");
   else writeFileSync(join(directory, `${artifact}.sha256`), `${hash(target)}  ${artifact}\n`);
 }
 afterAll(() => rmSync(directory, { recursive: true, force: true }));
 
-const packageNames = readdirSync(directory).filter((name) => /\.(zip|tar\.gz)$/.test(name));
+const packageNames = readdirSync(directory).filter((name) => /\.(apk|zip|tar\.gz)$/.test(name));
 const completeAssets = packageNames.map((name) => ({ name, state: "uploaded" }));
 type Release = { tag_name: string; target_commitish: string; draft: boolean;
   prerelease: boolean; body?: string; assets: typeof completeAssets };
@@ -35,21 +43,31 @@ const release = (draft: boolean): Release => ({
   tag_name: version, target_commitish: revision, draft, prerelease: false, assets: completeAssets,
 });
 
-describe("Gitee mirror publication", () => {
+describe("AtomGit mirror publication", () => {
   const marker = `<!-- piik-source: ${revision} -->`;
-  const api = "https://gitee.com/api/v5/repos/TNTcraftHIM/Piik";
-  const download = `https://gitee.com/TNTcraftHIM/Piik/releases/download/${version}/`;
+  const api = "https://api.atomgit.com/api/v5/repos/TNTcraftHIM/Piik";
+  const download = `https://atomgit.com/TNTcraftHIM/Piik/releases/download/${version}/`;
   const sourceAssets = packageNames.map((name) => {
     const bytes = readFileSync(join(directory, name));
     return { name, size: bytes.length, digest: `sha256:${hash(bytes)}`, state: "uploaded" };
   });
   async function mirror(options: { existing?: "pending" | "published" | "unknown"; corrupt?: boolean;
-    wrongSource?: boolean; wrongDigest?: boolean; missing?: boolean;
-    stale?: boolean; supersededDuringUpload?: boolean;
-    fault?: { method: string; remaining: number; status: number | "timeout" } } = {}) {
+    wrongSource?: boolean; wrongDigest?: boolean; missing?: boolean; uploadFailure?: boolean | number;
+    stale?: boolean; supersededDuringUpload?: boolean; mirrorSourceMissing?: boolean;
+    downloadFault?: { remaining: number; name: "TimeoutError" | "TypeError" };
+    fault?: { method: string; remaining: number; status: number | "timeout" | "body-timeout" } } = {}) {
+    const interrupted = (bytes: Uint8Array, error: Error) => {
+      let started = false;
+      return new Response(new ReadableStream({ pull(controller) {
+        if (started) controller.error(error);
+        else { started = true; controller.enqueue(bytes.slice(0, 2)); }
+      } }));
+    };
     const mutations: string[] = [];
-    const attachments = sourceAssets.map(({ name, size }) => ({ name, size, browser_download_url: download + name }));
-    const present = options.existing === "pending" ? attachments.slice(0, 1) : options.missing ? [] : attachments;
+    const attachments = sourceAssets
+      .map(({ name, size }) => ({ name, size, browser_download_url: download + name }));
+    const present = options.existing === "pending" ? attachments.slice(0, 1) : options.existing && !options.missing ? [...attachments] : [];
+    let pending = options.existing !== "published";
     const source = {
       ...release(false), html_url: `https://github.com/TNTcraftHIM/Piik/releases/tag/${version}`,
       target_commitish: options.wrongSource ? "b".repeat(40) : revision,
@@ -65,15 +83,35 @@ describe("Gitee mirror publication", () => {
       } else expect(args[1]).toBe(`repos/TNTcraftHIM/Piik/releases/tags/${version}`);
       return JSON.stringify(source);
     });
-    vi.stubEnv("GITEE_TOKEN", "fixture-mirror-token");
+    vi.stubEnv("ATOMGIT_TOKEN", "fixture-mirror-token");
     vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (input, init) => {
       const url = String(input);
       if (url.startsWith(download)) {
+
         expect(init?.headers).toBeUndefined();
         const file = url.slice(download.length);
+        if (options.downloadFault && options.downloadFault.remaining > 0) {
+          options.downloadFault.remaining--;
+          return interrupted(readFileSync(join(directory, file)), options.downloadFault.name === "TypeError"
+            ? new TypeError("terminated") : new DOMException("Timed out", "TimeoutError"));
+        }
         return new Response(options.corrupt ? "corrupt" : readFileSync(join(directory, file)));
       }
-      expect(init?.headers).toHaveProperty("Authorization", "Bearer fixture-mirror-token");
+      if (url.startsWith("https://upload.example/")) {
+        const name = url.slice("https://upload.example/".length);
+        expect(init?.method).toBe("PUT");
+        expect(init?.headers).not.toHaveProperty("PRIVATE-TOKEN");
+        if (options.uploadFailure) {
+          mutations.push("PUT " + name);
+          if (typeof options.uploadFailure === "number") return new Response("secret signed upload URL", { status: options.uploadFailure });
+          throw new Error("secret signed upload URL");
+        }
+        expect(hash(Buffer.from(await (init?.body as Blob).arrayBuffer()))).toBe(hash(readFileSync(join(directory, name))));
+        mutations.push("PUT " + name);
+        present.push(attachments.find(asset => asset.name === name)!);
+        return new Response(null);
+      }
+      expect(init?.headers).toHaveProperty("PRIVATE-TOKEN", "fixture-mirror-token");
       expect(init?.redirect).toBe("error");
       const path = url.slice(api.length);
       const method = init?.method ?? "GET";
@@ -81,28 +119,32 @@ describe("Gitee mirror publication", () => {
       if (options.fault?.method === method && options.fault.remaining > 0) {
         options.fault.remaining--;
         if (options.fault.status === "timeout") throw new DOMException("Timed out", "TimeoutError");
+        if (options.fault.status === "body-timeout") {
+          return interrupted(new TextEncoder().encode('{"id":42}'), new DOMException("Timed out", "TimeoutError"));
+        }
         return new Response(null, { status: options.fault.status });
       }
-      if (path.startsWith("/releases/tags/")) return options.existing
+      if (path.startsWith("/releases/tags/")) return options.existing || mutations.length
         ? Response.json({ id: 42, tag_name: version, body: options.existing === "unknown" ? "unknown" : marker,
-          prerelease: options.existing !== "published" }) : new Response(null, { status: 404 });
+          prerelease: pending, assets: [...present] }) : new Response(null, { status: 404 });
       if (path === "") return Response.json({ private: false, default_branch: "master" });
+      if (path === `/commits/${revision}`) return options.mirrorSourceMissing ? new Response(null, { status: 404 }) : Response.json({ sha: revision });
+      if (path === "/tags?per_page=100&page=1") return Response.json([{ name: version, commit: { sha: revision } }]);
       if (path === "/releases" && method === "POST") {
         const body = JSON.parse(String(init?.body));
-        expect(body.prerelease).toBe(true);
+        expect(body.release_status).toBe("pre");
         expect(body.body).toContain(marker);
-        return Response.json({ ...body, id: 42 });
+        return Response.json({ ...body, prerelease: true, assets: [] });
       }
-      if (path.includes("/attach_files?") && method === "GET") return Response.json(options.existing ? present : []);
-      if (path.endsWith("/attach_files") && method === "POST") {
-        const file = (init?.body as FormData).get("file") as File;
-        expect(hash(Buffer.from(await file.arrayBuffer()))).toBe(hash(readFileSync(join(directory, file.name))));
-        return Response.json(attachments.find((asset) => asset.name === file.name));
+      if (path.includes("/upload_url?") && method === "GET") {
+        const name = new URL(url).searchParams.get("file_name")!;
+        return Response.json({ url: "https://upload.example/" + name, headers: { "Content-Type": "application/octet-stream" } });
       }
-      if (path === "/releases/42" && method === "PATCH") {
+      if (path === `/releases/${version}` && method === "PATCH") {
         const body = JSON.parse(String(init?.body));
-        expect(body.prerelease).toBe(false);
-        return Response.json({ ...body, id: 42 });
+        expect(body.release_status).toBe("latest");
+        pending = false;
+        return Response.json({ ...body, prerelease: false, assets: present });
       }
       throw new Error(`Unexpected mirror request: ${method} ${path}`);
     }));
@@ -125,18 +167,24 @@ describe("Gitee mirror publication", () => {
     return { mutations, failure };
   }
 
+  it("waits for AtomGit Git synchronization without creating a release or tag", async () => {
+    const result = await mirror({ mirrorSourceMissing: true });
+    expect(result.failure).toContain("Git synchronization is pending");
+    expect(result.mutations).toEqual([]);
+  });
+
   it("copies the published bytes, verifies anonymous downloads and marks stable last", async () => {
     const result = await mirror();
     expect(result.failure).toBeUndefined();
     expect(result.mutations[0]).toBe("POST /releases");
-    expect(result.mutations.at(-1)).toBe("PATCH /releases/42");
-    expect(result.mutations.filter((value) => value.endsWith("/attach_files"))).toHaveLength(sourceAssets.length);
+    expect(result.mutations.at(-1)).toBe(`PATCH /releases/${version}`);
+    expect(result.mutations.filter((value) => value.startsWith("PUT "))).toHaveLength(sourceAssets.length);
   });
 
   it("resumes pending uploads and leaves complete stable releases unchanged", async () => {
     const pending = await mirror({ existing: "pending" });
     expect(pending.failure).toBeUndefined();
-    expect(pending.mutations.filter((value) => value.endsWith("/attach_files"))).toHaveLength(sourceAssets.length - 1);
+    expect(pending.mutations.filter((value) => value.startsWith("PUT "))).toHaveLength(sourceAssets.length - 1);
     expect(await mirror({ existing: "published" })).toEqual({ mutations: [], failure: undefined });
   });
 
@@ -148,11 +196,11 @@ describe("Gitee mirror publication", () => {
     }
     const superseded = await mirror({ existing: "pending", supersededDuringUpload: true });
     expect(superseded.failure).toContain("Only the latest GitHub release");
-    expect(superseded.mutations).not.toContain("PATCH /releases/42");
+    expect(superseded.mutations).not.toContain(`PATCH /releases/${version}`);
     expect(await mirror({ existing: "published", stale: true })).toEqual({ mutations: [], failure: undefined });
   });
 
-  it.each([503, "timeout"] as const)("retries transient read failures (%s) within a fixed bound", async (status) => {
+  it.each([503, "timeout", "body-timeout"] as const)("retries transient read failures (%s) within a fixed bound", async (status) => {
     const fault = { method: "GET", remaining: 2, status };
     expect((await mirror({ existing: "published", fault })).failure).toBeUndefined();
     expect(fault.remaining).toBe(0);
@@ -161,15 +209,27 @@ describe("Gitee mirror publication", () => {
     expect(fault.remaining).toBe(1);
   });
 
+  it.each(["TimeoutError", "TypeError"] as const)("restarts interrupted downloads from byte zero (%s)", async (name) => {
+    const downloadFault = { remaining: 2, name };
+    expect((await mirror({ existing: "published", downloadFault })).failure).toBeUndefined();
+    downloadFault.remaining = 4;
+    const failed = await mirror({ downloadFault });
+    expect(failed.failure).toBeDefined();
+    expect(downloadFault.remaining).toBe(1);
+    expect(failed.mutations).not.toContain(`PATCH /releases/${version}`);
+  });
+
   it("does not repeat forbidden reads or ambiguous writes", async () => {
     const denied = { method: "GET", remaining: 2, status: 403 };
     expect((await mirror({ fault: denied })).failure).toContain("HTTP 403");
     expect(denied.remaining).toBe(1);
-    const write = { method: "POST", remaining: 2, status: "timeout" as const };
-    const result = await mirror({ fault: write });
-    expect(result.failure).toBeDefined();
-    expect(result.mutations).toEqual(["POST /releases"]);
-    expect(write.remaining).toBe(1);
+    for (const status of ["timeout", "body-timeout"] as const) {
+      const write = { method: "POST", remaining: 2, status };
+      const result = await mirror({ fault: write });
+      expect(result.failure).toBeDefined();
+      expect(result.mutations).toEqual(["POST /releases"]);
+      expect(write.remaining).toBe(1);
+    }
   });
 
   it.each([{ wrongSource: true }, { wrongDigest: true }, { existing: "unknown" as const }])
@@ -179,10 +239,19 @@ describe("Gitee mirror publication", () => {
       expect(result.mutations).toEqual([]);
     });
 
+  it.each([true, 403, 413, 503])("reports safe upload diagnostics without retrying PUT (%s)", async (uploadFailure) => {
+    const result = await mirror({ uploadFailure });
+    expect(result.failure).toContain(typeof uploadFailure === "number" ? "HTTP " + uploadFailure : "network or response failure");
+    expect(result.mutations.filter(value => value.startsWith("PUT "))).toHaveLength(1);
+    expect(result.failure).toContain("rerun to inventory before retry");
+    expect(result.failure).not.toContain("secret signed");
+    expect(result.mutations).not.toContain(`PATCH /releases/${version}`);
+  });
+
   it("does not publish a corrupt upload or repair a published missing file", async () => {
     const corrupt = await mirror({ corrupt: true });
     expect(corrupt.failure).toMatch(/mismatch/);
-    expect(corrupt.mutations).not.toContain("PATCH /releases/42");
+    expect(corrupt.mutations).not.toContain(`PATCH /releases/${version}`);
     const incomplete = await mirror({ existing: "published", missing: true });
     expect(incomplete.failure).toContain("corrected new version");
     expect(incomplete.mutations).toEqual([]);

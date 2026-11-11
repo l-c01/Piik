@@ -21,6 +21,7 @@ import {
 import { preferredVideoCodecForTrack } from "./video-codec-preflight";
 
 export interface ViewerRelayEvents {
+  onInputChannel?: (channel: RTCDataChannel, connection: RTCPeerConnection) => void;
   sendSignal: (peerId: string, payload: SignalPayload) => boolean;
   onUpdate?: (snapshot: PeerSnapshot | null) => void;
   onSenderUpdate?: (snapshot: PeerSnapshot, revision: number | null) => void;
@@ -375,7 +376,11 @@ export class ViewerRelay {
         candidate,
       );
     } catch (error) {
-      debugError("webrtc", "relay-prepare-failed", error, { connectionId: candidate.connectionId });
+      debugError("webrtc", "relay-prepare-failed", error, {
+        revision,
+        connectionId: candidate.connectionId,
+        stage: "create",
+      });
       this.discardPreparedChild();
       this.events.onPreparedChildFailed?.(revision, candidate.connectionId);
       return;
@@ -392,7 +397,14 @@ export class ViewerRelay {
     };
     void peer
       .start()
-      .catch(() => false)
+      .catch((error) => {
+        debugError("webrtc", "relay-prepare-failed", error, {
+          revision,
+          connectionId: candidate.connectionId,
+          stage: "start",
+        });
+        return false;
+      })
       .then((started) => {
         if (!started && this.preparedChild?.peer === peer) {
           this.failPreparedChild(peer);
@@ -425,7 +437,8 @@ export class ViewerRelay {
     if (
       preparedPeer &&
       this.preparedChild?.peer === preparedPeer &&
-      !(await this.replacePeerStream(preparedPeer, stream))
+      !(await this.replacePeerStream(preparedPeer, stream)) &&
+      this.stream === stream
     ) {
       this.failPreparedChild(preparedPeer);
     }
@@ -540,6 +553,7 @@ export class ViewerRelay {
   ): HostMediaPeer {
     let peer: HostMediaPeer;
     const peerEvents: HostPeerEvents = {
+      onInputChannel: this.events.onInputChannel,
       sendSignal: (targetPeerId, payload) =>
         !this.disposed &&
         (this.peers.get(childPeerId) === peer ||

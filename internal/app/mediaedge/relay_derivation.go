@@ -68,7 +68,7 @@ type relayRun struct {
 }
 
 // Called with writeMu held. Declared ceilings are not measured input quality.
-func (source *Source) configureRelayFormats(reset bool) error {
+func (source *Source) configureRelayFormats() error {
 	source.mu.Lock()
 	defer source.mu.Unlock()
 	if source.closed {
@@ -85,14 +85,11 @@ func (source *Source) configureRelayFormats(reset bool) error {
 	if width > 0 && height > 0 {
 		lower.Width, lower.Height = min(width/4*2, lower.Width), min(height/4*2, lower.Height)
 	}
-	if len(source.outputBitrates) != 2+source.capacity {
-		source.outputBitrates = make([]uint32, 2+source.capacity)
-		reset = true
+	if len(source.outputBitrates) != 2+source.outputGroupCapacity() {
+		source.outputBitrates = make([]uint32, 2+source.outputGroupCapacity())
 	}
 	for slot := range source.outputBitrates {
-		if reset || source.outputBitrates[slot] != 0 {
-			source.outputBitrates[slot] = lower.Bitrate
-		}
+		source.outputBitrates[slot] = lower.Bitrate
 	}
 	source.outputBitrates[1] = source.relayProfile.Bitrate
 	formats := []forwarding.LayerFormat{
@@ -223,7 +220,7 @@ func (run *relayRun) serve() {
 	defer close(run.done)
 	defer func() {
 		if cause := context.Cause(run.ctx); cause != nil && !errors.Is(cause, context.Canceled) {
-			for slot := 0; slot < 2+run.owner.source.capacity; slot++ {
+			for slot := 0; slot < 2+run.owner.source.outputGroupCapacity(); slot++ {
 				if slot == 1 {
 					continue
 				}
@@ -236,7 +233,7 @@ func (run *relayRun) serve() {
 	}()
 	backend, _ := relayBackend(run.owner.source.codec, &run.owner.options)
 	backend.Preference = run.plan.profile.Preference
-	backend.Outputs = make([]nativecapture.OutputProfile, run.owner.source.capacity+1)
+	backend.Outputs = make([]nativecapture.OutputProfile, run.owner.source.outputGroupCapacity()+1)
 	for slot := range backend.Outputs {
 		backend.Outputs[slot] = run.plan.output
 	}
@@ -292,14 +289,12 @@ func (run *relayRun) write(stream *nativecapture.Stream) error {
 				if frame.Width == 0 || frame.Height == 0 {
 					continue
 				}
-				waitingRecovery = false
-				stamp := clock.Update(timestamp)
-				if stamp.IsUnhandled || stamp.ExtendedVal < clock.GetExtendedStart() {
+				var accepted bool
+				frame.Timestamp, frame.Duration, accepted = relayFrameTiming(clock, timestamp)
+				if !accepted {
 					continue
 				}
-				ticks := stamp.ExtendedVal - clock.GetExtendedStart()
-				frame.Timestamp = time.Duration(ticks/videoClockRate)*time.Second + time.Duration(ticks%videoClockRate)*time.Second/videoClockRate
-				frame.Duration = sample.Duration
+				waitingRecovery = false
 				if frame.Duration <= 0 {
 					frame.Duration = time.Second / time.Duration(run.plan.profile.Framerate)
 				}
@@ -313,6 +308,21 @@ func (run *relayRun) write(stream *nativecapture.Stream) error {
 			}
 		}
 	}
+}
+
+// The received RTP clock owns both decoder presentation and frame intervals.
+func relayFrameTiming(clock *utils.WrapAround[uint32, uint64], timestamp uint32) (time.Duration, time.Duration, bool) {
+	stamp := clock.Update(timestamp)
+	if stamp.IsUnhandled || stamp.ExtendedVal < clock.GetExtendedStart() {
+		return 0, 0, false
+	}
+	ticks := stamp.ExtendedVal - clock.GetExtendedStart()
+	pts := time.Duration(ticks/videoClockRate)*time.Second + time.Duration(ticks%videoClockRate)*time.Second/videoClockRate
+	var duration time.Duration
+	if stamp.PreExtendedHighest != clock.GetExtendedStart() && stamp.ExtendedVal > stamp.PreExtendedHighest {
+		duration = time.Duration(stamp.ExtendedVal-stamp.PreExtendedHighest) * time.Second / videoClockRate
+	}
+	return pts, duration, true
 }
 
 func (run *relayRun) read(stream *nativecapture.Stream) {
@@ -363,7 +373,7 @@ func (run *relayRun) read(stream *nativecapture.Stream) {
 				}
 			}
 		case nativecapture.FrameH264, nativecapture.FrameVP8:
-			if frame.Layer > source.capacity || (frame.Kind == nativecapture.FrameH264) != (source.codec == "h264") {
+			if frame.Layer > source.outputGroupCapacity() || (frame.Kind == nativecapture.FrameH264) != (source.codec == "h264") {
 				err = errors.New("native relay output does not match its source")
 				break
 			}

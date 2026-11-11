@@ -1,3 +1,4 @@
+import { retireSfuPublisherQualityEvidence } from "./sender-quality-evidence";
 import type { CopyKey } from "../ui/copy";
 import type { MediaFailure } from "../ui/media-failure";
 import type {
@@ -28,12 +29,12 @@ export interface HostPublisherTransport {
   updateConfig(config: SfuConnectionConfig): void;
   acceptSignal(message: SfuSignalMessage): Promise<void>;
   activate(
-    stream: MediaStream,
+    stream: MediaStream | null,
     profile: QualityProfile,
     videoCodec?: BrowserVideoCodec,
   ): Promise<boolean>;
   deactivate(): Promise<boolean>;
-  replaceStream(stream: MediaStream): Promise<boolean>;
+  replaceStream(stream: MediaStream | null): Promise<boolean>;
   updateProfile(profile: QualityProfile): Promise<boolean>;
   setPaused(paused: boolean): void;
   getQualityWarning?(): MediaFailure[] | null;
@@ -43,6 +44,7 @@ export interface HostPublisherTransport {
 
 interface HostPublisherSlot {
   revision: number;
+  activationToken: RouteOperationToken | null;
   connectionId: string;
   publicationGeneration: string;
   publisher: HostPublisherTransport;
@@ -55,7 +57,7 @@ interface HostSfuRouteEvents {
   getStream: () => MediaStream | null;
   getProfile: () => QualityProfile;
   getVideoCodec: () => BrowserVideoCodec;
-  reconcileChildren: (childPeerIds: string[]) => void;
+  reconcileChildren: (assignment: ParticipantRouteAssignment, revision: number) => void;
   send: (message: ClientMessage) => boolean;
   onSenderUpdate?: (
     metrics: ConnectionMetrics,
@@ -101,8 +103,8 @@ export class HostSfuRoute {
           update.assignment.sfuPublicationGeneration,
         )
       : null;
-    if (pausedActiveReconciliation) {
-      this.events.reconcileChildren(update.assignment.childPeerIds);
+    if (update.phase === "active" && result !== "duplicate") {
+      this.events.reconcileChildren(update.assignment, update.revision);
     }
     if (this.paused && update.phase === "prepare") {
       this.clearPending();
@@ -112,10 +114,19 @@ export class HostSfuRoute {
       this.recovery = null;
       this.lastFailureStage = null;
     }
+    if (
+      update.phase === "active" && this.pending &&
+      this.pending.publicationGeneration === update.assignment.sfuPublicationGeneration &&
+      (this.pending.revision === update.revision || this.pending.activationToken)
+    ) {
+      this.pending.activationToken = this.route.getActiveToken();
+      this.pending.revision = update.revision;
+      this.pending.publisher.updateConfig(this.pending);
+    }
     if (update.phase === "prepare") {
       if (
         this.pending &&
-        (this.pending.revision !== update.revision ||
+        ((!this.pending.activationToken && this.pending.revision !== update.revision) ||
           this.pending.publicationGeneration !==
             update.assignment.sfuPublicationGeneration)
       ) {
@@ -127,7 +138,7 @@ export class HostSfuRoute {
       return result;
     }
 
-    const token = this.route.token();
+    const token = this.route.getActiveToken();
     if (retiredActive) {
       void this.queueTransition(() =>
         this.disconnectRetiredPublisher(retiredActive),
@@ -162,8 +173,12 @@ export class HostSfuRoute {
     this.route.reset();
     this.recovery = null;
     const closing = this.retirePublishers();
-    const accepted = this.route.accept(update);
-    this.events.reconcileChildren([]);
+    this.events.reconcileChildren({
+      upstream: { kind: "none" },
+      childPeerIds: [],
+      sfuPublicationGeneration: null,
+    }, update.revision);
+    const accepted = this.accept(update);
 
     await this.queueTransition(() => closing);
 
@@ -171,8 +186,8 @@ export class HostSfuRoute {
       return "stale";
     }
     this.resyncing = false;
-    const token = this.route.token();
-    if (token && this.route.getPhase() === "active") {
+    const token = this.route.getActiveToken();
+    if (token) {
       await this.queueActivation(token);
     }
     return accepted;
@@ -214,7 +229,8 @@ export class HostSfuRoute {
       return;
     }
     if (
-      this.pending?.revision === message.revision &&
+      this.pending &&
+      (this.pending.revision === message.revision || this.pending.activationToken) &&
       this.pending.publicationGeneration === publicationGeneration &&
       this.pending.connectionId === message.connectionId &&
       !this.pending.failed
@@ -237,6 +253,7 @@ export class HostSfuRoute {
       });
     slot = {
       revision: message.revision,
+      activationToken: phase === "active" ? this.route.getActiveToken() : null,
       connectionId: message.connectionId,
       publicationGeneration,
       publisher,
@@ -248,7 +265,7 @@ export class HostSfuRoute {
     try {
       const connected = await publisher.connect(message);
       if (!connected) {
-        if (this.pending === slot && this.route.owns(token)) {
+        if (this.pending === slot && this.ownsPublisherSlot(slot)) {
           this.handleFailure(slot);
         } else {
           if (this.pending === slot) {
@@ -256,26 +273,26 @@ export class HostSfuRoute {
           }
           slot.failed = true;
         }
-        await disconnectPublisher(publisher);
+        await this.disconnectPublisher(slot);
         return;
       }
-      if (this.pending !== slot || !this.route.owns(token)) {
+      if (this.pending !== slot || !this.ownsPublisherSlot(slot)) {
         if (this.pending === slot) {
           this.pending = null;
         }
         slot.failed = true;
-        await disconnectPublisher(publisher);
+        await this.disconnectPublisher(slot);
         return;
       }
       slot.connected = true;
       let prepared = false;
       await this.queueTransition(async () => {
-        if (this.pending !== slot || !this.route.owns(token)) {
+        if (this.pending !== slot || !this.ownsPublisherSlot(slot)) {
           if (this.pending === slot) {
             this.pending = null;
           }
           slot.failed = true;
-          await disconnectPublisher(publisher);
+          await this.disconnectPublisher(slot);
           return;
         }
         prepared = await this.preparePublisher(slot);
@@ -283,12 +300,12 @@ export class HostSfuRoute {
       if (!prepared) {
         return;
       }
-      if (phase === "active" && !this.resyncing) {
-        await this.queueActivation(token);
+      if (slot.activationToken && !this.resyncing) {
+        await this.queueActivation(slot.activationToken);
       }
     } catch {
       this.failPublisherSlot(slot);
-      await disconnectPublisher(publisher);
+      await this.disconnectPublisher(slot);
     }
   }
 
@@ -307,7 +324,7 @@ export class HostSfuRoute {
       slot && !slot.failed && slot.connectionId === message.connectionId &&
       slot.publicationGeneration === message.publicationGeneration,
     );
-    if (slot === this.pending && slot?.revision !== message.revision) return;
+    if (slot === this.pending && !slot?.activationToken && slot?.revision !== message.revision) return;
     await slot?.publisher.acceptSignal(message);
   }
 
@@ -333,7 +350,16 @@ export class HostSfuRoute {
       : null;
   }
 
-  async replaceStream(stream: MediaStream): Promise<boolean> {
+  async replaceStream(stream: MediaStream | null, rebuildTransport = false): Promise<boolean> {
+    if (rebuildTransport) {
+      const slots = [...new Set([this.active, this.pending])].filter(
+        (slot): slot is HostPublisherSlot => slot !== null && !slot.failed,
+      );
+      for (const slot of slots) this.handleFailure(slot, false);
+      const closing = Promise.all(slots.map(slot => this.disconnectPublisher(slot))).then(() => undefined);
+      await this.queueTransition(() => closing);
+      return slots.length === 0;
+    }
     const slots = this.publishingSlots();
     const initialActive = this.active;
     if (slots.length === 0) {
@@ -361,7 +387,7 @@ export class HostSfuRoute {
       for (const [index, slot] of slots.entries()) {
         if (results[index] === false) {
           this.failPublisherSlot(slot);
-          await disconnectPublisher(slot.publisher);
+          await this.disconnectPublisher(slot);
         }
       }
     });
@@ -398,7 +424,7 @@ export class HostSfuRoute {
     // Cancel before joining the transition queue: its current operation may
     // itself be waiting for one of these publishers to finish preparation.
     await Promise.all([
-      pending ? disconnectPublisher(pending.publisher) : undefined,
+      pending ? this.disconnectPublisher(pending) : undefined,
       active && active !== pending ? this.disconnectRetiredPublisher(active) : undefined,
     ]);
   }
@@ -407,8 +433,12 @@ export class HostSfuRoute {
     token: RouteOperationToken,
     retireUnreferenced = false,
   ): Promise<void> {
+    const pending = this.pending;
     return this.queueTransition(async () => {
-      if (this.closed || this.resyncing || !this.route.owns(token, "active")) {
+      if (
+        this.closed || this.resyncing || !this.route.ownsActive(token) ||
+        (pending?.activationToken && this.pending !== pending && this.active !== pending)
+      ) {
         return;
       }
       const assignment = this.route.getActiveAssignment();
@@ -419,11 +449,11 @@ export class HostSfuRoute {
             assignment.sfuPublicationGeneration
         ) {
           await this.retireActive();
-          if (!this.route.owns(token, "active")) {
+          if (!this.route.ownsActive(token)) {
             return;
           }
         }
-        await this.activate(assignment, token);
+        await this.activate(assignment, token, pending);
       }
     });
   }
@@ -437,20 +467,19 @@ export class HostSfuRoute {
   private async activate(
     assignment: ParticipantRouteAssignment,
     token: RouteOperationToken,
+    pendingAtQueue: HostPublisherSlot | null,
   ): Promise<void> {
     const publicationGeneration = assignment.sfuPublicationGeneration;
     if (publicationGeneration === null) {
-      this.clearPending();
+      if (this.pending === pendingAtQueue) this.clearPending();
       await this.retireActive();
-      if (!this.route.owns(token, "active")) {
+      if (!this.route.ownsActive(token)) {
         return;
       }
-      this.events.reconcileChildren(assignment.childPeerIds);
       this.commitMedia(token);
       return;
     }
 
-    this.events.reconcileChildren(assignment.childPeerIds);
     if (
       this.active &&
       !this.active.failed &&
@@ -458,8 +487,9 @@ export class HostSfuRoute {
       this.pending?.publicationGeneration !== publicationGeneration
     ) {
       this.active.revision = token.revision;
+      this.active.activationToken = token;
       this.active.publisher.updateConfig(this.active);
-      this.clearPending();
+      if (this.pending === pendingAtQueue) this.clearPending();
       if (this.active.active) {
         this.commitMedia(token);
       }
@@ -474,7 +504,7 @@ export class HostSfuRoute {
       !pending.connected ||
       !pending.active
     ) {
-      if (this.route.owns(token, "active")) {
+      if (this.route.ownsActive(token)) {
         this.requestRecovery(token.revision);
       }
       return;
@@ -486,7 +516,7 @@ export class HostSfuRoute {
     if (!this.route.markMediaActive(token)) {
       this.active = previous;
       pending.failed = true;
-      await disconnectPublisher(pending.publisher);
+      await this.disconnectPublisher(pending);
       return;
     }
     this.lastFailureStage = null;
@@ -496,7 +526,7 @@ export class HostSfuRoute {
       if (previous.active) {
         await previous.publisher.deactivate().catch(() => false);
       }
-      await disconnectPublisher(previous.publisher);
+      await this.disconnectPublisher(previous);
     }
   }
 
@@ -504,30 +534,27 @@ export class HostSfuRoute {
     const stream = this.events.getStream();
     const profile = this.events.getProfile();
     const videoCodec = this.events.getVideoCodec();
-    if (!stream) {
-      this.failPublisherSlot(slot);
-      return false;
-    }
+    // A Native publisher owns its encoded source independently of local preview.
+    // The Browser publisher still requires a live stream in activate().
     try {
       if (!(await slot.publisher.activate(stream, profile, videoCodec))) {
         this.failPublisherSlot(slot);
-        await disconnectPublisher(slot.publisher);
+        await this.disconnectPublisher(slot);
         return false;
       }
       slot.publisher.setPaused(this.paused);
       if (this.pending !== slot || !this.ownsPublisherSlot(slot)) {
-        await disconnectPublisher(slot.publisher);
+        await this.disconnectPublisher(slot);
         return false;
       }
       slot.active = true;
       const latestStream = this.events.getStream();
       if (
-        latestStream &&
         latestStream !== stream &&
         !(await slot.publisher.replaceStream(latestStream))
       ) {
         this.failPublisherSlot(slot);
-        await disconnectPublisher(slot.publisher);
+        await this.disconnectPublisher(slot);
         return false;
       }
       const latestProfile = this.events.getProfile();
@@ -536,18 +563,19 @@ export class HostSfuRoute {
         !(await slot.publisher.updateProfile(latestProfile))
       ) {
         this.failPublisherSlot(slot);
-        await disconnectPublisher(slot.publisher);
+        await this.disconnectPublisher(slot);
         return false;
       }
       return this.pending === slot && this.ownsPublisherSlot(slot);
     } catch {
       this.failPublisherSlot(slot);
-      await disconnectPublisher(slot.publisher);
+      await this.disconnectPublisher(slot);
       return false;
     }
   }
 
   private ownsPublisherSlot(slot: HostPublisherSlot): boolean {
+    if (slot.activationToken) return this.route.ownsActive(slot.activationToken);
     return (
       this.route.getRevision() === slot.revision &&
       this.route.getPlannedAssignment()?.sfuPublicationGeneration ===
@@ -570,7 +598,7 @@ export class HostSfuRoute {
     const pending = this.pending;
     this.pending = null;
     pending.failed = true;
-    const closing = disconnectPublisher(pending.publisher);
+    const closing = this.disconnectPublisher(pending);
     void this.queueTransition(() => closing);
   }
 
@@ -605,15 +633,17 @@ export class HostSfuRoute {
     if (active.active) {
       await active.publisher.deactivate().catch(() => false);
     }
-    await disconnectPublisher(active.publisher);
+    await this.disconnectPublisher(active);
   }
 
-  private handleFailure(slot: HostPublisherSlot): void {
+  private handleFailure(slot: HostPublisherSlot, refreshConnection = true): void {
     if (this.closed || slot.failed) {
       return;
     }
     const wasActive = this.active === slot;
     const wasPending = this.pending === slot;
+    const wasCommitted = slot.activationToken !== null &&
+      this.route.ownsActive(slot.activationToken);
     if (!wasActive && !wasPending) {
       slot.failed = true;
       return;
@@ -632,13 +662,14 @@ export class HostSfuRoute {
     if (wasActive) {
       this.active = null;
     }
+    this.retirePublisherEvidence(slot);
 
     if (revision === null || phase === null) {
       return;
     }
     if (phase === "prepare") {
       const activeRevision = this.route.getActiveRevision();
-      if (wasActive) {
+      if (wasActive || wasCommitted) {
         if (
           activeRevision !== null &&
           this.route.getActiveAssignment()?.sfuPublicationGeneration ===
@@ -654,7 +685,10 @@ export class HostSfuRoute {
     if (!matchesPlannedRoute) {
       return;
     }
-    this.requestRecovery(revision, slot.connectionId);
+    if (refreshConnection) this.requestRecovery(revision, slot.connectionId);
+    // A different source backend needs its own encoder/transport. Refresh only
+    // describes the old physical connection; authority must replace that slot.
+    else this.routeFailed(revision, "active", slot.connectionId);
   }
 
   private failPublisherSlot(slot: HostPublisherSlot): void {
@@ -694,6 +728,21 @@ export class HostSfuRoute {
     });
   }
 
+  private async disconnectPublisher(slot: HostPublisherSlot): Promise<void> {
+    this.retirePublisherEvidence(slot);
+    await slot.publisher.disconnect().catch(() => undefined);
+  }
+
+  private retirePublisherEvidence(slot: HostPublisherSlot): void {
+    const generation = slot.publicationGeneration;
+    if (![this.active, this.pending].some((current) =>
+      current && current !== slot && !current.failed &&
+      current.publicationGeneration === generation,
+    )) {
+      retireSfuPublisherQualityEvidence(generation);
+    }
+  }
+
   private handlePublisherStats(
     slot: HostPublisherSlot,
     metrics: ConnectionMetrics | null,
@@ -713,12 +762,6 @@ export class HostSfuRoute {
       );
     }
   }
-}
-
-async function disconnectPublisher(
-  publisher: HostPublisherTransport,
-): Promise<void> {
-  await publisher.disconnect().catch(() => undefined);
 }
 
 function sfuFailureWarning(stage: SfuPublisherFailureStage): MediaFailure {

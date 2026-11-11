@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { punchIceConfig } from "../src/client/native/native-punch";
 
 import {
   addRemoteIceCandidate,
@@ -167,7 +168,10 @@ describe("NAT prediction ICE adapter", () => {
       natPredictionSurveyUrls([
         { urls: "stun:share.example.test:5349" },
       ], auxiliary),
-    ).toEqual(new Set());
+    ).toEqual(new Set([
+      "stun:share.example.test:5349",
+      ...auxiliary,
+    ]));
   });
 
   it("does not invent auxiliary listeners that the server did not enable", () => {
@@ -190,17 +194,61 @@ describe("NAT prediction ICE adapter", () => {
     expect(natPredictionSurveyUrls(servers, auxiliary)).toEqual(new Set(urls));
   });
 
+  it("keeps auxiliary discovery entries from replacing the ordinary base", () => {
+    const auxiliary = ["stun:site.test:3479", "stun:site.test:3480"];
+    const urls = [...auxiliary, "stun:site.test:3478"];
+    expect(natPredictionSurveyUrls([{ urls }], auxiliary)).toEqual(new Set([
+      "stun:site.test:3478", ...auxiliary,
+    ]));
+    expect(natPredictionSurveyUrls([{ urls: auxiliary }], auxiliary)).toEqual(new Set());
+  });
+
+  it.each([
+    ["stun:site.test:3479", "stun:site.test:3480"],
+    ["stun:survey-a.test:3478", "stun:survey-b.test:3478"],
+  ])("preserves the published base choice with non-default discovery first: %s", (...auxiliary) => {
+    const servers = [{ urls: ["stun:discovery.test:19302", "stun:site.test:3478"] }];
+    expect(natPredictionSurveyUrls(servers, auxiliary)).toEqual(new Set([
+      "stun:site.test:3478", ...auxiliary,
+    ]));
+  });
+
+  it("uses a non-default base when the remaining discovery URLs are the survey pair", () => {
+    const urls = ["stun:primary.test:19302", "stun:survey-a.test:3478", "stun:survey-b.test:3478"];
+    const servers = [{ urls }];
+    const auxiliary = urls.slice(1, 3);
+    expect(natPredictionSurveyUrls(servers, auxiliary)).toEqual(new Set(urls.slice(0, 3)));
+    expect(punchIceConfig({ iceServers: servers, natPredictionStunUrls: auxiliary })).toEqual({
+      iceServers: [{ urls: urls.slice(0, 3) }],
+    });
+
+    const send = vi.fn<(candidate: SignalCandidate) => void>();
+    const batch = new NatPredictionCandidateBatch(send);
+    for (const [index, port] of [[1, 40_000], [2, 40_003], [3, 40_006]]) {
+      const observation = candidate(port!)!;
+      observation.candidate = observation.candidate.replace("candidate:base", `candidate:ns${index}`);
+      const eligible = isNativeNatSurveyCandidate(observation, servers, auxiliary);
+      expect(eligible).toBe(true);
+      batch.add(observation, eligible);
+    }
+    batch.complete();
+    const emitted = send.mock.calls.map(([value]) => value);
+    expect(emitted.filter(value => /^candidate:ns/.test(value?.candidate ?? ""))).toHaveLength(3);
+    expect(emitted.filter(value => /^candidate:s[pm]/.test(value?.candidate ?? ""))).toHaveLength(MAX_NAT_PREDICTION_CANDIDATES);
+    expect(emitted.at(-1)).toBeNull();
+  });
+
   it.each([
     ["stun:Share.TEST", "stun:share.test:3478"],
     ["STUN:Share.TEST:03478", "stun:share.test:3478"],
     ["stun:[2001:DB8::1]:3478", "stun:[2001:db8::1]:3478"],
-    ["stun:share.test:80", null],
-    ["stun:share.test:00080", null],
-    ["stun:share.test:443", null],
+    ["stun:share.test:80", "stun:share.test:80"],
+    ["stun:share.test:00080", "stun:share.test:80"],
+    ["stun:share.test:443", "stun:share.test:443"],
   ] as const)("preserves the STUN port in survey membership for %s", (url, base) => {
     const auxiliary = ["stun:survey.test:80", "stun:survey.test:443"];
     expect(natPredictionSurveyUrls([{ urls: url }], auxiliary)).toEqual(
-      new Set(base ? [base, ...auxiliary] : []),
+      new Set([base, ...auxiliary]),
     );
   });
 
@@ -269,6 +317,39 @@ describe("NAT prediction ICE adapter", () => {
       39_991,
       39_988,
     ]);
+  });
+
+  it.each([
+    ["component", "base 1 udp", "base 2 udp"],
+    ["address", "raddr 192.0.2.7", "raddr 192.0.2.8"],
+    ["port", "rport 50000", "rport 50001"],
+  ] as const)("keeps the prediction budget when a different base %s interrupts the survey", (_, from, to) => {
+    const sent: SignalCandidate[] = [];
+    const batch = new NatPredictionCandidateBatch(value => sent.push(value));
+    const first = candidate(40_000)!;
+    const second = candidate(40_003)!;
+    const third = candidate(40_006)!;
+    const unrelated = { ...third, candidate: third.candidate.replace(from, to) };
+    batch.add(first);
+    batch.add(second);
+    batch.add(unrelated);
+    expect(sent).toEqual([first, second, unrelated]);
+
+    // A later observation from the original base can still use this
+    // generation's budget; the unrelated one must not consume it first.
+    batch.add(third);
+    expect(sent.filter(value => /^candidate:s[pm]/.test(value?.candidate ?? "")))
+      .toHaveLength(MAX_NAT_PREDICTION_CANDIDATES);
+    expect(sent.filter(value => !/^candidate:s[pm]/.test(value?.candidate ?? "")))
+      .toEqual([first, second, unrelated, third]);
+  });
+
+  it("retains bounded prediction when the Browser conceals related addresses", () => {
+    const concealed = [40_000, 40_003, 40_006].map(port => {
+      const value = candidate(port)!;
+      return { ...value, candidate: value.candidate.replace("raddr 192.0.2.7 rport 50000", "raddr 0.0.0.0 rport 0") };
+    });
+    expect(predictSrflxCandidates(concealed)).toHaveLength(MAX_NAT_PREDICTION_CANDIDATES);
   });
 
   it("does not predict an unstable or incomplete mapping shape", () => {
@@ -370,20 +451,20 @@ describe("NAT prediction ICE adapter", () => {
     expect(
       sent.some((value) => value?.candidate.startsWith("candidate:sp")),
     ).toBe(false);
-    expect(sent.filter((value) => value !== null)).toHaveLength(3);
+    expect(sent.filter((value) => value?.candidate)).toHaveLength(3);
   });
 
   it("retires an unfinished generation without ending the restarted ICE session", () => {
     const sent: SignalCandidate[] = [];
     const survey = [
-      "stun:share.example.test:3478",
+      "stun:share.example.test:19302",
       "stun:survey-a.example.test:3478",
       "stun:survey-b.example.test:3478",
     ];
     const emitter = new NatPredictionCandidateEmitter(
       true,
       (value) => sent.push(value),
-      new Set(survey),
+      natPredictionSurveyUrls([{ urls: survey }], survey.slice(1)),
     );
     const emit = (port: number, usernameFragment: string, url: string) => {
       emitter.add({
@@ -410,7 +491,23 @@ describe("NAT prediction ICE adapter", () => {
 
     emitter.gatheringComplete();
     emitter.add(null);
-    expect(sent.filter((value) => value === null)).toHaveLength(1);
-    expect(sent.at(-1)).toBeNull();
+    expect(sent.filter((value) => value?.candidate === "")).toHaveLength(1);
+    expect(sent.at(-1)).toMatchObject({ candidate: "", usernameFragment: "restarted" });
+    expect(sent).not.toContain(null);
+  });
+
+  it("keeps a delayed scoped end from completing another generation", () => {
+    const sent: SignalCandidate[] = [];
+    const emitter = new NatPredictionCandidateEmitter(true, value => sent.push(value));
+    const emit = (port: number) => emitter.addSignal({ ...candidate(port)!, usernameFragment: "current" }, true);
+    emit(40_000);
+    emitter.addSignal({ candidate: "", usernameFragment: "previous" }, false);
+    emit(40_003);
+    emit(40_006);
+    emitter.gatheringComplete();
+    emitter.add(null);
+    expect(sent.filter(value => value?.candidate.startsWith("candidate:sp") ||
+      value?.candidate.startsWith("candidate:sm"))).toHaveLength(MAX_NAT_PREDICTION_CANDIDATES);
+    expect(sent.filter(value => value?.candidate === "").map(value => value?.usernameFragment)).toEqual(["previous", "current"]);
   });
 });

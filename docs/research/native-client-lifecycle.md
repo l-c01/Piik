@@ -71,7 +71,7 @@ runtime change for either is claimed here.
 - Native Pion candidate input is syntax-checked with the existing ICE parser,
   bounded before queuing, and discarded when malformed, stale, or over capacity.
   Repeated answers for an edge are idempotent. Profile updates remain fenced to
-  that same share session in the current loopback v9 wire.
+  that same share session in the current loopback v10 wire.
 - An unexpected Browser control-socket close now notifies the active Host owner;
   intentional user cleanup remains silent and uses the existing share fence.
 
@@ -284,6 +284,25 @@ output resumed. This is bounded device evidence, not proof of
 all game/driver recovery or the separate immediate share-start failure report.
 Some focus changes did not remain foreground throughout a sampling window;
 only recorded window states and receiver progress establish those transitions.
+
+On 2026-10-15, the actual Windows window-capture gate passed separately with
+Auto selecting H264 and with manual VP8. Both retained playback through live,
+paused and background profile changes, restored the source window, and shared
+again after source termination; all owned resources closed. This does not
+reproduce the new v2.0.0 `app/capture/failed` report. That key reports a failed
+Native source lifetime; the App's capture-process and share-ended diagnostics
+are needed to identify which capture, codec or stream operation failed.
+
+The 2026-10-19 window gate exposed a different restoration failure: WGC queued
+a minimized 146x21 placeholder after the target had returned to 1251x1365.
+Clearing the pool once still admitted it and H.264 rejected the resulting
+encoder size. Frame admission now compares the
+[rendered content size](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.direct3d11captureframe.contentsize)
+with the [current target size](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscaptureitem.size)
+before reconfiguring the pool or encoder, replacing the one-shot restoration
+flag. The Auto/H.264 window gate then passed restoration, profile changes,
+resizing, source replacement and source-exit recovery on the same media object.
+This local reproduction does not identify the unmatched game/driver reports.
 
 ## Keyframe Request Ownership
 

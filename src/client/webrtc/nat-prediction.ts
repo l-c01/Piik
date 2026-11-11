@@ -24,7 +24,7 @@ export function isNativeNatSurveyCandidate(
   return normalized !== null && natPredictionSurveyUrls(iceServers, auxiliaryStunUrls).has(normalized);
 }
 
-const BASE_STUN_PORT = 3478;
+const DEFAULT_STUN_PORT = 3478;
 const MIN_PREDICTABLE_PORT = 1;
 const MAX_PREDICTABLE_PORT = 65_535;
 
@@ -101,7 +101,7 @@ function normalizedStunUrl(url: string): string | null {
   // The HTTP parser normalizes the host but drops an explicit :80. STUN
   // defaults to 3478 only when its authority omits the port (RFC 7064).
   const explicitPort = /:(\d+)$/.exec(authority)?.[1];
-  const port = explicitPort === undefined ? BASE_STUN_PORT : Number(explicitPort);
+  const port = explicitPort === undefined ? DEFAULT_STUN_PORT : Number(explicitPort);
   return `stun:${hostname}:${port}`;
 }
 
@@ -119,18 +119,13 @@ export function natPredictionSurveyUrls(
   if (configuredAuxiliaryUrls.size !== 2) {
     return new Set();
   }
-  for (const server of iceServers ?? []) {
-    for (const url of urlsOf(server)) {
-      const baseUrl = normalizedStunUrl(url);
-      if (baseUrl?.endsWith(`:${BASE_STUN_PORT}`)) {
-        const surveyUrls = new Set([baseUrl, ...configuredAuxiliaryUrls]);
-        if (surveyUrls.size === 3) {
-          return surveyUrls;
-        }
-      }
-    }
-  }
-  return new Set();
+  const ordinary = (iceServers ?? []).flatMap(urlsOf)
+    .map(normalizedStunUrl)
+    .filter((url): url is string => url !== null && !configuredAuxiliaryUrls.has(url));
+  // Keep the published Hosted base choice, independent of discovery order.
+  // Explicit App surveys may also use a non-default port.
+  const base = ordinary.find(url => url.endsWith(`:${DEFAULT_STUN_PORT}`)) ?? ordinary[0];
+  return base ? new Set([base, ...configuredAuxiliaryUrls]) : new Set();
 }
 
 /**
@@ -196,9 +191,19 @@ function parseSrflxCandidate(
   ) {
     return null;
   }
+  const related = (name: string): string => {
+    const index = fields.findIndex(field => field.toLowerCase() === name);
+    return index < 0 ? "" : fields[index + 1] ?? "";
+  };
+  // One public IP can cover multiple local sockets. Do not spend this
+  // generation's prediction budget on a sequence mixed across their bases.
+  // Redacted/missing related fields retain the bounded Browser hypothesis.
   const groupKey = [
     candidate.sdpMid ?? "",
     candidate.sdpMLineIndex ?? "",
+    fields[1],
+    related("raddr"),
+    related("rport"),
     address,
   ].join("/");
   return { candidate, fields, address, port, groupKey };
@@ -324,12 +329,12 @@ export class NatPredictionCandidateBatch {
     this.send(candidate);
   }
 
-  complete(): void {
+  complete(end: SignalCandidate = null): void {
     if (this.completed) {
       return;
     }
     this.trySendPredictions();
-    this.send(null);
+    this.send(end);
     this.completed = true;
   }
 
@@ -362,10 +367,10 @@ function signalCandidate(candidate: RTCIceCandidate): ConcreteSignalCandidate {
   };
 }
 
-/** Own one local ICE candidate generation for any Browser P2P role. */
+/** Own local ICE generations across Browser and Native trickle delivery. */
 export class NatPredictionCandidateEmitter {
   private batch: NatPredictionCandidateBatch | null = null;
-  private usernameFragment: string | null = null;
+  private generation: ConcreteSignalCandidate | null = null;
   private endSent = false;
   private surveyUrls = new Set<string>();
 
@@ -387,67 +392,70 @@ export class NatPredictionCandidateEmitter {
   }
 
   add(candidate: RTCIceCandidate | null): void {
-    if (!this.enabled) {
-      this.send(candidate ? signalCandidate(candidate) : null);
-      return;
-    }
-    if (!candidate) {
-      this.completeBatch();
-      if (!this.endSent) {
-        this.send(null);
-        this.endSent = true;
-      }
+    const serverUrl = (
+      candidate as (RTCIceCandidate & { readonly url?: string | null }) | null
+    )?.url;
+    const candidateUrl = serverUrl ? normalizedStunUrl(serverUrl) : null;
+    this.addSignal(candidate ? signalCandidate(candidate) : null,
+      candidateUrl !== null && this.surveyUrls.has(candidateUrl));
+  }
+
+  /** Native trickle shares the same ICE-generation owner as Browser trickle. */
+  addSignal(next: SignalCandidate, predictionEligible: boolean): void {
+    if (!next || next.candidate === "") {
+      // A scoped end can arrive after a newer generation started. Forward it
+      // without completing that generation's prediction observations.
+      if (next?.usernameFragment && this.generation?.usernameFragment &&
+        next.usernameFragment !== this.generation.usernameFragment) {
+        this.send(next);
+      } else this.completeBatch(next);
       return;
     }
 
-    const next = signalCandidate(candidate);
     if (
       this.batch &&
-      this.usernameFragment &&
+      this.generation?.usernameFragment &&
       next.usernameFragment &&
-      next.usernameFragment !== this.usernameFragment
+      next.usernameFragment !== this.generation.usernameFragment
     ) {
       // An ICE restart retires old observations; an unscoped end marker here
       // would end the new remote generation before its candidates arrive.
       this.discard();
     }
     if (!this.batch) {
-      this.usernameFragment = next.usernameFragment ?? null;
+      this.generation = next;
       this.endSent = false;
       this.batch = new NatPredictionCandidateBatch(this.send);
     }
-    const serverUrl = (
-      candidate as RTCIceCandidate & { readonly url?: string | null }
-    ).url;
-    const candidateUrl = serverUrl
-      ? normalizedStunUrl(serverUrl)
-      : null;
-    this.batch.add(
-      next,
-      candidateUrl !== null && this.surveyUrls.has(candidateUrl),
-    );
+    this.batch.add(next, this.enabled && predictionEligible);
   }
 
   gatheringComplete(): void {
-    if (this.enabled) {
-      this.completeBatch();
-    }
+    this.completeBatch();
   }
 
   discard(): void {
     this.batch?.discard();
     this.batch = null;
-    this.usernameFragment = null;
+    this.generation = null;
     this.endSent = false;
   }
 
-  private completeBatch(): void {
+  private completeBatch(end: SignalCandidate = null): void {
     if (!this.batch) {
+      if (!this.endSent && end?.usernameFragment) {
+        this.send(end);
+        this.generation = end;
+        this.endSent = true;
+      }
       return;
     }
-    this.batch.complete();
+    // An unscoped null applies to the latest remote ICE generation. Keep a
+    // delayed end attached to the candidates that actually finished gathering.
+    const marker = end?.usernameFragment ? end : this.generation?.usernameFragment
+      ? { ...this.generation, candidate: "" } : null;
+    this.batch.complete(marker);
     this.batch = null;
-    this.usernameFragment = null;
     this.endSent = true;
   }
 }

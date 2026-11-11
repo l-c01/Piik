@@ -18,7 +18,7 @@ const WEB_INDEX = join("internal", "server", "webassets", "dist", "index.html");
 // Local dependency repairs retain upstream tests, including PCPv6 composition.
 // Nested modules need explicit test patterns; remove these with the replacements.
 // Go source lives here; ./... would also scan downloaded SDKs and build probes.
-const GO_TEST_PACKAGES = ["./cmd/...", "./internal/...", "github.com/netbirdio/go-nat/...", "github.com/jackpal/go-nat-pmp"];
+const GO_TEST_PACKAGES = ["./cmd/...", "./internal/...", "./mobile/bridge", "github.com/netbirdio/go-nat/...", "github.com/jackpal/go-nat-pmp"];
 
 const root = realpathSync(resolve(dirname(fileURLToPath(import.meta.url)), ".."));
 const captureRoot = join(root, "native", "capture");
@@ -60,7 +60,7 @@ function checkCore() {
   const goRoot = run(go, ["env", "GOROOT"], { capture: true });
   const gofmt = process.env.PIIK_GOFMT?.trim() ||
     join(goRoot, "bin", process.platform === "win32" ? "gofmt.exe" : "gofmt");
-  const unformatted = run(gofmt, ["-l", "cmd", "internal"], { capture: true });
+  const unformatted = run(gofmt, ["-l", "cmd", "internal", "mobile/bridge"], { capture: true });
   if (unformatted) {
     throw new Error(`Go source is not formatted:\n${unformatted}`);
   }
@@ -80,7 +80,7 @@ function checkCore() {
     ["piik-app", "piik-peer-gate"].map((command) => ({ target, command })),
   );
   builds.push(...SERVER_PACKAGE_TARGETS.map(target => ({
-    target: { ...target, id: `linux-${target.goarch}`, cgo: false }, command: "piik-server",
+    target: { ...target, id: `${target.goos}-${target.goarch}`, cgo: false }, command: "piik-server",
   })));
   for (const { target, command } of builds) {
     const outputName = target.goos === "windows"
@@ -194,6 +194,7 @@ function checkPlatformCapture() {
   }
   if (process.platform === "darwin") {
     run(executable, ["--geometry-self-test"]);
+    run(executable, ["--audio-self-test"]);
     if (probe.adapters.some(adapter => adapter.hardwareH264.length > 0)) {
       run(executable, ["--self-test"]);
     } else {
@@ -222,6 +223,7 @@ if (mode === "--race") {
   runGoTests(process.env.PIIK_GO?.trim() || "go", [
     "./internal/app/portmapping", "./internal/app/mediaedge",
     "./internal/app/nativecontrol", "./internal/app/loopback",
+    "./internal/media/forwarding",
     "./internal/server/app",
     "github.com/netbirdio/go-nat/...", "github.com/jackpal/go-nat-pmp",
   ], ["-race", "-count=1", "-timeout=2m"]);

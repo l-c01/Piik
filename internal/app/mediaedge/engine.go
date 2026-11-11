@@ -107,7 +107,7 @@ func NewEngine(options EngineOptions) (*Engine, error) {
 		return nil, err
 	}
 	registry := &interceptor.Registry{}
-	if err := webrtc.RegisterDefaultInterceptors(mediaEngine, registry); err != nil {
+	if err := forwarding.RegisterIngressInterceptors(mediaEngine, registry); err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -153,12 +153,24 @@ func (engine *Engine) NewSource(codec string, capacity, layers int, requestKeyFr
 	return engine.newSource(codec, capacity, layers, nil, requestKeyFrame)
 }
 
+// MaxRelayChildren bounds a capable native peer's voluntary steady fanout.
+const MaxRelayChildren = 20
+
+// PhysicalSourceCapacity reserves the single route operation's overlap without
+// changing the ordinary endpoint's existing admission bound.
+func PhysicalSourceCapacity(children int) int {
+	if children > 3 {
+		return children + 1
+	}
+	return children
+}
+
 func (engine *Engine) newSource(codec string, capacity, layers int, relay *RelayOptions, requestKeyFrame func([]int)) (*Source, error) {
 	_, supported := videoCodecs[codec]
 	if !supported {
 		return nil, errors.New("native video codec is unsupported")
 	}
-	if capacity < 1 || capacity > 4 {
+	if capacity < 1 || capacity > MaxRelayChildren+1 {
 		return nil, errors.New("native media source capacity is outside the route bound")
 	}
 	if layers < 1 || layers > 3 {
@@ -188,9 +200,13 @@ func (engine *Engine) newSource(codec string, capacity, layers int, relay *Relay
 		Formats: make([]forwarding.LayerFormat, layers), MaxPackets: encoded.MaxPacketWindow,
 		OnRTCP: func(layer int, packets []rtcp.Packet) {
 			for _, packet := range packets {
-				switch packet.(type) {
+				switch packet := packet.(type) {
 				case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
 					source.requestLayerKeyFrame(layer)
+				case *rtcp.TransportLayerNack:
+					if layer == layers-1 && source.writeNACK != nil {
+						source.writeNACK(packet)
+					}
 				}
 			}
 		},
@@ -199,6 +215,9 @@ func (engine *Engine) newSource(codec string, capacity, layers int, relay *Relay
 		return nil, err
 	}
 	source.media = media
+	if relay != nil {
+		media.UseSourceClock(media.Source, layers-1)
+	}
 	if requestKeyFrame != nil {
 		go source.runRecovery()
 	}

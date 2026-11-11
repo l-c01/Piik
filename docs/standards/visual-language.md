@@ -1,7 +1,7 @@
 # Visual Language
 
 This is the single design requirement for Piik's shared Web/App interface:
-illustration, semantic colour, panel grammar, motion and tooltip presentation.
+control/surface selection, illustration, semantic colour, motion and guidance.
 New UI work follows this file and the local `/__tooltip-preview` catalogue.
 [Media status](./media-status.md) owns which facts justify each status;
 [presentation lifecycle](./presentation-lifecycle.md) owns interaction
@@ -34,6 +34,13 @@ ownership; do not reduce distinct situations to one layout with a swapped symbol
 
 ## Layout And Input
 
+Use spacing, alignment and type hierarchy to group UI facts. Write explanations
+as normal localized sentences; keep names, device labels, status and actions in
+their existing visual groups rather than joining them into dotted strings.
+A middle dot is reserved for short, genuinely peer metadata such as compact
+measurements or version details. It is not the default separator for headings,
+instructions, accessible descriptions or a label followed by an explanation.
+
 Present a small shared living room: the television is the media stage, the
 couch and pawns make presence spatial, and the four-digit room code stays
 prominent. Decoration must clarify product facts without creating another state
@@ -59,18 +66,150 @@ Keep existing controls in their established positions as a room becomes active.
 Represent missing room identity with a passive placeholder in its own slot;
 do not move unrelated controls into that space to fill an empty state.
 
+### Space Priority
+
+Assign space by meaning before choosing a breakpoint. The containing row or
+toolbar owns its layout; the shared control declares whether its caption may
+collapse. Primary styling, a quiet appearance or a particular icon does not
+determine that priority.
+
+| Content or action | Behavior when space is limited |
+| --- | --- |
+| A name, selected device or other object being acted on | Give the value space before its supporting action's caption. After that, keep the group together where possible; long names may use the full available line and then ellipsis with their existing full-value hint. |
+| Exact short values, units, entry fields and validation | Keep the value and unit together; preserve usable editing width. Wrap the field group or explanation instead of clipping the value or shrinking its type. |
+| Contextual actions with a familiar icon, such as Edit or Copy | Explicitly allow the caption to collapse first. Retain the same icon, accessible name, hint and normal click target. |
+| Primary, destructive or unfamiliar choices | Keep enough visible identity to distinguish the action and its scope; retain wording when an icon would be ambiguous. Wrap complete actions or their group. |
+| Secondary utilities and detail settings | Reuse the surface's existing More/settings disclosure when needed. Keep frequent playback, mute and stop/release controls directly reachable. |
+
+Use this order: remove surplus spacing, collapse eligible supporting captions,
+reflow coherent groups, then shorten long descriptive values. Do not reduce all
+children equally or use blanket `nowrap` to force a row to fit. For example,
+the nickname gets space before the word **Edit**; the pencil remains beside it
+until the whole identity group needs its own line.
+
+`Btn` owns optional caption collapse and button geometry. Layout owners select
+the applicable container state; they must not copy per-page glyph sizes or hide
+all captions indiscriminately. Header overflow remains its existing single
+disclosure and focus owner. The website and room UI follow these same priorities
+while keeping their distinct layouts. Check real short/long values, translated
+labels, active/editing states and text zoom; fitting inside the viewport alone
+does not prove the important content stayed readable.
+
+### Control Selection
+
+Choose by the user's task, then reuse its interaction and visual primitive.
+A sliding selection track shows a discrete choice; a range slider adjusts a
+number. Similar shapes do not make their responsibilities interchangeable.
+The catalogue renders production controls with sample data, including their
+meaningfully different variants and surfaces; dedicated playback and status
+previews remain linked from it. Keep a new control family discoverable there
+instead of leaving its only example in an ignored prototype. Platform-owned
+permissions and window chrome are verified in the actual platform, not imitated.
+
+| Task | Control and existing owner |
+| --- | --- |
+| Perform an action or open a tool | `Btn`; use a stable caption and `aria-expanded` for disclosures |
+| Turn a setting on or off immediately | `SwitchItem`; compact toolbar actions such as mute use a pressed `Btn` |
+| Select independent options within a task | Native checkboxes or independent pressed `Chip`s, such as held modifier keys; a selection awaiting Apply must not look like a committed setting |
+| Choose a short, fixed mode | Shared `.lr-toggle` sliding selection; option chips/cards when individual choices need explanations, richer previews or wrapping |
+| Switch related content pages | A named tablist with one selected tab and its associated panel; use the shared sliding treatment for short labels, including capture categories, and `navigateTabs` for Arrow/Home/End navigation |
+| Pick a device or an item from a variable list | Existing named selector/menu; use source thumbnails when appearance helps identify the item |
+| Adjust a numeric value | Range slider for quick adjustment, with a visible value; reuse `NumberControl` when exact entry or a wider accepted range is useful |
+| Return within a room tool | Shared `BackButton`: left arrow and **Back**, with the same quiet dense treatment in settings and expanded reactions |
+| Apply several settings together | A named preset tile/chip; allow no preset to be selected when the current values are custom |
+
+Selection, expansion and pending operations describe different facts. Use the
+appropriate native/ARIA semantics even when controls share their styling.
+Shared control geometry and motion live in `button.css`; `Btn` selects their
+variants. Use the regular size for standalone actions, compact for page/room
+toolbars, and dense for secondary panel/list actions. These are defaults, not a
+requirement for identical silhouettes: round icon actions keep equal width and
+height, captions may form pills, and embedded tools may use quiet rounded
+rectangles. Preserve proportions when space is tight; do not compress one axis
+of a circle. Header utilities share compact alignment and icon scale with the
+language track. Low-frequency help stays unframed and quiet; it need not carry
+the outline or shadow of direct settings. Narrow layouts shorten captions or
+spacing before changing that hierarchy.
+Keep desktop App, language, theme and help together on the right. Narrow headers
+retain one row with the brand/back action, signaling dots, App and More; language,
+theme and help share that attached disclosure without duplicating their controls.
+`segmented-control.css` owns the sliding treatment for language, mode selection,
+tabs and native radio groups. Consumers supply selection and layout; they must
+not duplicate the selected colours or press animation. Language choices keep
+circular selection marks; settings and source tabs expand to fit their content
+and available space.
+Theme colours remain owned by `palette.css`. Rich choices, keyboard keys and
+responsive media tools keep their task-specific layout without creating another
+button or selection palette.
+Button labels and drag handles are not selectable text, including on touch
+browsers. Keep message text and editors selectable. Held-input controls own
+release on pointer-up, cancellation, lost capture and surface blur; a browser
+callout must not consume that gesture.
+Tab navigation keeps focus in the tablist and preserves drafts/settings; the
+navigation key must not become a remote keystroke or start capture. Existing
+resource cleanup still applies. Value changes keep their domain owner's commit
+behavior. A `RowGroup` arranges controls; it does not own their selection.
+
+### Surface Selection
+
+Choose the smallest surface that supports the task's duration and relationship
+to the picture. Movable and detachable are separate capabilities, not upgrades
+that every popup should acquire.
+
+| Task | Surface and existing owner |
+| --- | --- |
+| Read a brief explanation | Shared `Tooltip`; no settings or required actions hidden in a hint |
+| Adjust a few contextual settings | Attached native popover with `useAnchoredPopover`; dismiss after use, no dragging or detaching |
+| Work through related settings | Inline disclosure or tabs, as in `SharingSettings`; expand into page flow rather than cover the picture |
+| Complete a task that blocks the page | Existing native modal dialog, such as share-failure help; contain focus and return it on close |
+| Choose a source inside the television | TV-local nonmodal dialog; keep its own Tab loop, inner guidance before Escape cancellation, and return focus to the current share action on close. Surrounding room controls remain available to the pointer |
+| Keep a room tool available while watching or working | `FloatingPanel`, as used for interactions and Host remote permissions; retain its position without reflowing the room |
+| Use a tool outside the page | Optional `usePanelWindow` on capable browsers; reuse the same content/session, as with interactions, remote permissions and the docked remote keyboard |
+
+Chat and voice share one settings entry beside their tabs. Returning from either
+settings page or an expanded reaction palette uses `BackButton`, not a destination
+name or content icon. Audio icons keep their direct microphone/listening toggle;
+`AudioVolumeMenu` exposes the shared volume slider on mouse hover, keyboard focus
+or touch hold. It uses the guidance timing constants and anchored popover owner,
+replaces a hint with an actual control, and never widens the participant row.
+Settings remain an explicit touch entry for microphone and master volume.
+
 Persistent room utilities use the shared floating panel without reflowing the
 living room. The shell owns visibility, focus return, movement, resizing and
 viewport/keyboard bounds; contents retain their domain state. Support title-bar
-dragging and keyboard placement. An interaction palette starts beside its chosen
+dragging, corner resizing and equivalent keyboard controls without a second
+placement menu. The couch's full interaction palette starts beside its chosen
 participant, stays open after sending and keeps its position when retargeted.
-One-shot settings and guidance retain their existing disclosures. Escape closes
+One-shot settings and guidance retain their existing disclosures. Anchored
+menus use native popovers and shared viewport placement; a small parent panel
+must not clip their actions. Browsers without the Popover API use one shared
+platform polyfill installed before UI mounting; controls retain the same
+visibility, focus and dismissal contract. Escape closes
 inner guidance first, then the most recently opened floating panel, then theater
 mode; an IME composition must not dismiss these surfaces.
-Detached chat uses the same content in the browser's own always-on-top frame.
+The interaction window keeps its conversation and composer available while
+reacting. A current participant's message avatar or voice avatar opens a small
+attached palette with thumbs up/down and the two throwing props; one's own
+entry uses laugh and heart in place of throws. Throwing props keep the full
+palette's distinct card styling; compact buttons omit captions. More reactions expands
+the same curated choices on demand, with a labelled back arrow in the heading.
+Do not add a second roster or reflow the list. The native
+popover owns outside-click and Escape dismissal; sending keeps it open for
+repeated interaction. The couch retains its movable full palette. Both surfaces
+reuse target identity, reaction buttons and the existing send owner.
+Live reactions can appear briefly in the conversation surface without moving its
+layout. Retention and export details belong in settings, not beside every entry.
+Detachable tools reuse the same content in the browser's own always-on-top frame.
 Close, return-to-tab, movement and resizing belong to that frame; do not duplicate
-its controls in the compact chat header. Keep messages and text contrast
+its controls in the tool header. Keep messages and text contrast
 primary; do not simulate transparent desktop content with a washed-out panel.
+Moving or detaching changes the surface, not the domain owner or protocol.
+Request the tool's current rendered size when detaching, within browser window
+limits. The native title bar replaces the floating panel's header; keep body
+spacing and control sizes consistent with the in-page tool.
+Reuse visibility, placement, dismissal and focus behavior through these existing
+owners; do not give each feature its own window manager. Different layouts are
+justified by task or available space, not by which feature was implemented last.
 
 Keep the application language control's segmented Chinese, English and visual
 shortcuts. When additional catalogs exist, insert one language menu
@@ -83,12 +222,19 @@ large and long lists scrollable. Locale labels belong to the shared registry.
 Use a globe and chevron for the unselected picker, and each language's own full
 name in the menu, following [W3C language-navigation guidance](https://www.w3.org/International/questions/qa-navigation-select).
 
+### Guidance
+
 Help-only indicators toggle their guidance on click or tap and dismiss on a
 second activation, outside tap, Escape or focus leaving. Touch long-press opens
 guidance after a 500 ms hold on both help indicators and action controls,
 without triggering the action on release. Action controls keep their direct
 short-tap action. `Tooltip` owns these interactions; pages do not add their own
 open state or timers.
+
+An actionable sharing failure reveals its status guidance once without moving
+focus. Keep troubleshooting on the status indicator's direct action; do not add
+a permanent caption beside the light. The shared tooltip retains dismissal and
+can be reopened through its ordinary hover or touch-hold interaction.
 
 Mouse hover opens after 500 ms of staying on the trigger; passing through or
 operating a control cancels that pending hint. Keyboard focus and explicit help
@@ -134,15 +280,28 @@ symbols; related time measurements keep a clock with a scene identifying the
 measured stage. Illustrations explain a metric, never invent its current value,
 threshold or quality verdict.
 
-Shared buttons and chips use pill shapes, a quiet lower edge and a short lift
-on hover or keyboard focus, then compress on press. Inputs and option tiles
-share softer corners. Keep a distinct focus ring and a persistent selected
-state; disabled controls must not pretend to activate. Reduced motion keeps
+### Sharing And Playback
+
+Shared buttons and chips use pill shapes and a quiet lower edge.
+Standalone buttons, chips and option tiles lift 2 px on hover or keyboard focus, sink 2 px
+on press, and spring back over 260 ms on release. Selected and unselected states
+use the same motion; selection changes only their colour and outline.
+Inputs and option tiles share softer corners. Press feedback uses the shared
+motion values in `button.css` and releases the lower shadow. Captions inside
+sliding tracks stay centred on their selection surface during hover and focus;
+presses retain the shared feedback. Keep icon,
+text and control dimensions intact: scaling the whole button shifts off-centre contents
+sideways and changes their stroke weight. Do not add a separate icon displacement.
+Keep filled buttons' border and face in the same colour state; a bright inset
+rim must not look like a gap between them. Keep a distinct focus ring and a
+persistent selected state; disabled controls must not pretend to activate. Reduced motion keeps
 the colour, outline and selected position without decorative displacement.
 The shared button uses the same pressed value for `aria-pressed` and its selected
 treatment; active state remains distinct from hover in both themes.
 Disclosure buttons keep a stable visible caption, while their expanded state and
-accessible action describe opening or closing. Neutral panel borders stay quieter
+accessible action describe opening or closing. Related tool captions use the same
+grammatical form: name the feature rather than mixing feature names with instructions
+to show them. Neutral panel borders stay quieter
 than the controls inside them; nested diagnostic panels retain their softer fill.
 Keep room identity, invitation and admission controls ahead of expanded topology
 and connection details, so inspecting a route does not displace room actions.
@@ -150,19 +309,29 @@ and connection details, so inspecting a route does not displace room actions.
 Sharing and local playback controls use the same quiet, compact button treatment.
 The Host's persistent dock stays below the picture; the Viewer's playback bar
 belongs to the video. Their similar appearance does not equate broadcast pause
-with local playback pause. Waiting overlays use the space above the actual
-playback bar, including when it wraps. Keep the primary status readable on
-narrow screens; optional waiting copy yields first. Microphone mute, sharing
-pause, source replacement and stop remain direct actions; stopping stays
-visually separated from frequent actions.
-One compact dock combines direct actions and the sharing-settings entry below
-the television, above the couch. Its disclosure groups quality presets and picture
-parameters with sound and microphone settings; presets remain available before
-sharing starts. Separate the less frequent connection/codec options in a nested
-disclosure. Expand in page flow, pushing later content down instead of covering
-the picture or participants. Keep picture and sound in distinct sections; place
-related adjustments side by side where space permits and stack them on narrow
-screens. Avoid another permanent row of settings cards. Numeric quality inputs
+with local playback pause. A waiting overlay dims the complete picture, including
+behind the playback bar; its message uses the space above that bar. Keep the
+primary status readable on narrow screens; optional waiting copy yields first.
+Microphone mute, sharing pause, source replacement and stop remain direct actions; stop retains its
+danger treatment.
+Group direct sharing actions in one centred dock below the television, above
+the couch. Keep pause/resume and stop adjacent; use an internal separator for
+the settings and remote-permission entries. Preserve that order and grouping on
+narrow screens without splitting the dock into separate floating surfaces.
+Room invitations, admission and chat retain their room scope; they do not become
+sharing settings merely because they use a similar control.
+One inline settings panel uses picture and sound tabs with the shared sliding
+two-option control. Picture presets lead; a fine-tuning disclosure contains
+picture limits, preference and video encoding, keeping configured limits visible
+when closed. In sound,
+source-audio inputs precede source-audio quality; room microphone settings stay
+in the voice panel. Presets
+remain available before sharing starts. Switching tabs does not reset values
+or restart media. Keep the less frequent connection options in a shared
+disclosure below the tabs. Expand in page flow, pushing later content down
+instead of covering the picture or participants. Related fields share a row
+where space permits and stack on narrow screens. Avoid another permanent row
+of settings cards. Numeric quality inputs
 retain the accepted capability range; sliders offer a labelled common range for
 quick adjustment. Values outside its range or steps show a custom-value row
 instead of an inaccurate slider position. Returning to the nearest available
@@ -170,8 +339,47 @@ common step is an explicit action; rendering, focus or reopening never changes
 the value. Derive this presentation from the current value, without a second
 setting mode. Shared presentation stays separate
 from the existing setting/resource owners.
-The microphone comic depicts Host commentary gain;
+The microphone comic depicts microphone input gain;
 the Viewer's listening-volume comic remains a different action.
+Room voice retains one bottom toolbar: open/join and close/leave share its right
+action position; microphone and listening controls appear to the left after
+joining. Use the shared media-control styling for both states. Missing browser
+microphone capability disables capture with a contextual explanation, without
+disabling listening.
+
+Playback follows the [shared playback owner](./presentation-lifecycle.md#playback-ownership).
+Keep related controls together at the picture's lower edge: local playback and
+sound, remote input, viewing options, then window modes with fullscreen last.
+Common actions remain directly available; detailed preferences use an anchored
+popover. A narrow player keeps one compact row, including sound, remote input
+and window actions. Picture fit and rotation move to the same attached settings
+at that width, reusing their controls rather than duplicating visible actions.
+The playback surface is lightly translucent over the picture. One visibility
+owner hides the complete surface. Grants, pause and source changes do not move
+the bar or resize the picture. Remote input retains its local bezel pull.
+Playback settings own on-screen chat appearance and connection preferences;
+chat settings own records, and voice settings own microphone processing.
+Viewer settings prefer space below the picture without resizing it. Use equal-width
+choices and stack groups on narrow screens. Fit, proportional crop and stretch
+change local display only, separate from the Host's picture settings.
+Persistent interaction and remote-permission tools may use the shared floating
+window; the remote keyboard docks outside the picture and can detach on capable
+browsers. One-step actions and brief adjustments do not need movable windows.
+Touch controllers default to direct touch without a cursor. A draggable mini
+mouse expands on tap, with its cursor spaced above and to the left; one pointer
+position drives both. The existing viewport pans the picture to leave room for
+the mouse at its edges. Added blank space is bounded by the tool's footprint,
+and the cursor stops at the source picture's edges. Two-finger pinch and pan
+move the picture beneath the full mouse, reanchoring its local source target
+without remote input. The compact trackpad retains its two-finger scrolling
+at normal scale.
+A separate button minimizes it and restores the selected touch mode; the
+compact trackpad cursor remains an optional local preference in playback settings.
+Only the mini mouse tucks away after resting at a picture edge, using the player
+controls' idle delay. The wheel shares middle-click, scrolling and held middle-drag
+in one target. Expanded buttons, scrolling and pointer movement share
+the existing input grant and pointer geometry; the keyboard keeps its separate
+docked surface.
 
 Visual source choices (windows, screens and cameras) share named thumbnail cards,
 including their focus, hover and refresh treatment. Thumbnails fit the whole frame
@@ -186,6 +394,35 @@ selection tasks visually interchangeable.
 The brand mascot keeps its own identity, separate from ordinary participants.
 Participant characters should leave room for that distinctive presence.
 
+The App badge and favicons derive from [one SVG](../../public/favicon.svg):
+a dark navy tile, warm white television outline and small gold sparkle. The
+unfilled television, antenna, feet and wink keep the proportions of `BrandMark`;
+do not give the badge a filled case or a separate screen. This palette stays
+fixed across system themes. Let the television fill the tile with optical
+padding so the surrounding tile does not make the mascot look undersized.
+At 16–24 px, strengthen the outline and open eye, and omit the decorative
+sparkle and tile rim. Keep the antenna, feet and wink at every size. Render
+each export at its target viewport; check actual 16/24/32/48 px on light and
+dark backgrounds rather than judging only an enlarged master. This follows
+[Microsoft's small-size silhouette guidance](https://learn.microsoft.com/en-us/windows/apps/design/iconography/app-icon-design)
+and [GNOME's detail guidance](https://developer.gnome.org/hig/guidelines/app-icons.html#detail).
+Inline brand
+marks keep the same wink identity and outline. Their standard gesture keeps the
+body and feet still: the face appears with both eyes open, followed by a short
+antenna sway, wink, then two gold sparks. The
+[shared brand animation](../../src/client/components/living/brand-mark.css)
+owns timing, sparkle origins and trajectories for the product, website and
+film closing card; looping presentations leave a quiet interval between gestures.
+Reduced motion shows the static wink. A held film ending continues the complete
+shared gesture, while the wordmark and address remain still.
+Their stroke inherits the local surface's text colour:
+dark ink on light surfaces, light ink on dark surfaces, including deliberately
+light panels within a dark page. Gold sparkles remain a brand accent in both
+forms. Do not assign black/white outlines independently at each call site.
+The badge identifies App packages, browser tabs and search results. In-page
+branding and the [README mark](../assets/brand-mark.svg) keep the unboxed outline;
+changing the badge does not restyle the UI, wordmark or illustrations.
+
 | Meaning | Representation |
 | --- | --- |
 | The person using the pictured action | Green pawn (`YOU` / `--you`), in every panel |
@@ -194,16 +431,22 @@ Participant characters should leave room for that distinctive presence.
 | Shared or watched media | Small television, including antenna, body and feet |
 | Browser application | Browser chrome around content; not a second design of television |
 | A captured window or display | Window title bar or display stand, with the shared media metaphor kept distinct |
-| A camera source or Host commentary | `camera` identifies the alternative picture source; `microphone` identifies the enabled Host voice input and `microphoneOff` its muted state. Neither replaces the speaker metaphor for source/playback sound. |
+| A camera source | `camera` identifies the alternative picture source. Source/playback sound retains the speaker metaphor. |
 | Room text and reactions | `chat` opens the conversation, `danmaku` controls its optional picture overlay, `smile` identifies reactions and `send` submits the chosen content. These do not represent media transport or voice. |
-| Floating utility placement | `grip` marks a draggable title bar; `move` opens placement controls. Closing a panel hides its presentation, not its room session. |
+| Room voice | `microphone` / `microphoneOff` identify input state; `headphones` / `headphonesOff` pause or resume room-voice listening, while `speaker` / `speakerOff` mute one person locally. Input, playback and forwarding remain independent. Toggle names stay fixed. The microphone's green fill shows measured input after gain, not the configured gain percentage. Participant rows keep avatar, name and microphone aligned; the status symbol has an accessible name and shared tooltip instead of a repeated on/off sentence. Measured speech fills that symbol and colours its outline green, without adding a connection-like dot. An enabled input alone is not speaking evidence. Opening the channel and opening a microphone stay separate actions. The Host has labelled open/close-room actions, with `stop` and danger styling for closing everyone's voice; a Viewer's `door` leaves only their own voice participation. Joined membership does not use a network-strength symbol. |
+| Attended desktop control | `mouse` identifies keyboard/mouse control, distinct from sharing or playback. Permission copy stays literal; an active control marker describes the grant, not media connectivity. |
+| Floating utility placement | `grip` marks a draggable title bar; corner handles resize the window. Closing a panel hides its presentation, not its room session. |
 | Server forwarding media | A server on the media path; opening a Site alone does not imply SFU |
 
 These are **identity/object colours**, not status. A green pawn remains green
 in a failed scene; a successful scene does not turn other people green. Real
-roster identities retain the shared UUID colour function, not the illustrative
-"you versus others" palette. Actor positions and identities remain stable from
-the first panel to the result.
+roster identities use the shared UUID colour function to generate stable hues,
+lightness and chroma outside the upholstery/crown's amber range, not a fixed
+list or the illustrative "you versus others" palette. The same identity keeps
+its colour across surfaces, themes and roster changes, without colour-assignment
+messages. Similar colours remain possible; names and self/Host marks identify
+people. Actor positions and identities remain stable from the first panel to
+the result.
 
 Room pawns, tooltip/status comics and introduction participants use
 a round head, half-oval body and two restrained eyes. Reuse the shared
@@ -224,6 +467,14 @@ cast icon. The cast represents friends sharing games, drawings
 and other screen content. Exploratory figures are not alternate
 participant identities. Keep the brand mascot distinct.
 
+Participant state belongs to the shared pawn: light headphones indicate joined
+room voice, resting around the neck when listening is paused. The microphone
+boom extends toward the mouth when open and folds up when muted, independently
+of listening. The toolbar's shared `mouse` glyph sits
+centred on the body for an approved remote-control participant, regardless of
+input device. These marks follow the existing membership and control grant;
+they do not assert speech, input activity or media-route readiness.
+
 The couch has a back, seat, arms and feet. A full room reflows into rows of seats
 without hiding people or requiring horizontal scrolling. Topology preserves
 each participant and actual parent edge at a readable scale; reduce spare
@@ -232,8 +483,9 @@ spacing, then use a vertical outline when depth exceeds the available width.
 Couch upholstery uses the fixed warm orange/yellow `--couch` / `--couch-dark`
 palette. Never draw upholstery from the participant palette or randomize it by
 room. Keep automatic participant colours outside the upholstery's amber/orange
-range and the crown's gold; check all eight tokens against both objects in light
-and dark themes. The crown retains a bright gold fill with a dark gold edge.
+range and the crown's gold; check the generated range against both objects in
+light and dark themes. Fixed illustration colours remain illustration tokens.
+The crown retains a bright gold fill with a dark gold edge.
 Figures and exterior upholstery use flat fills without outline strokes.
 Use differences in tone, spacing and name tags to keep people readable; retain
 only the few interior seams that clarify cushions. Apply this convention to
@@ -259,6 +511,7 @@ type checking rather than silently render a warning triangle.
 | Meaning / 含义 | Symbols | Use and boundary |
 | --- | --- | --- |
 | Participants and room / 人与房间 | `users`, `couch`, `door` | People, shared room, room entry. Use the shared pawn for a person and `HostMark` for Host authority. |
+| Create / 创建 | `plus` | Create the named object. An empty room-code frame uses this action before the room exists; the resulting code replaces it in place. |
 | Shared screen / 共享画面 | `tv`, `MiniTv`, 📺 | Media or its sharing source. The TV beside the Host name identifies the source; the crown on a person identifies the role. |
 | Start and choose a source / 分享与选源 | `cast`, `share`, `switchSource` | Start sharing, capture a screen, replace the current capture source respectively. A captured window keeps window chrome or a display stand. |
 | Capture source / 采集来源 | `window`, `display` | An application window or a whole display; these nouns remain distinct from the source-switch action. |
@@ -266,15 +519,17 @@ type checking rather than silently render a warning triangle.
 | Credential / 凭证 | `key`, password dots | Site passphrase or room password, identified by the field label. Room-code admission with a password shows both fields. |
 | Restriction / 受限 | `lock` | Restricted entry, concealed password or a setting fixed by availability; show the affected object. A lock never promises anonymity or secure media. |
 | Site and public entry / 站点与公开入口 | `globe` | Browser/Site entry or code-based public entry. It does not claim internet reachability. |
-| Connections / 连接 | `network`, `branch`, `signal`, `wifiOff`, `server` | Topology, branching, signaling, disconnected signaling and the named server. A server on a media path means forwarding; a Site backend or control-link server alone does not imply SFU. An invitation chain does not represent signaling. |
+| Preferred destination / 默认去处 | `star` | A user-selected default, such as the App's startup Site. It is a preference, not authorization or connection health. |
+| Connections / 连接 | `network`, `branch`, `signal`, `wifiOff`, `server` | Topology, branching, signaling, disconnected signaling and the named server. The header's three equal circles show only signaling state: three steady green for connected, two animated yellow for connecting/recovering, one red for a failed connection, all grey for offline. Active dots have equal brightness; this is neither a signal-strength measurement nor a media-quality claim. The television lamp owns sharing/viewing state. A server on a media path means forwarding; a Site backend or control-link server alone does not imply SFU. An invitation chain does not represent signaling. |
 | Playback / 播放 | `play`, `pause`, `stop` | Play/resume, pause, end. The control label states whether it affects local viewing or the Host's share. Stop is distinct from a paused or idle room. |
 | Audio / 声音 | `speaker`, `speakerOff` | Audio and mute/no audio, qualified by the source or local playback label. A source track's presence does not establish delivered sound. |
-| Size and viewing mode / 尺寸与观看模式 | `expand`, `contract`, `pip`, `pipExit`, `theater`, `theaterExit` | Expand/restore, enter/leave picture in picture, enter/leave theatre mode. The same size symbol can accompany a resolution measurement. |
+| Size and viewing mode / 尺寸与观看模式 | `expand`, `contract`, `pip`, `pipExit`, `theater`, `theaterExit`, `fitContain`, `fitCover`, `fitStretch`, `rotatePicture` | Expand/restore, enter/leave picture in picture or theatre mode; contain, proportional crop and stretch change only local picture fit. Picture rotation switches the local landscape/portrait view. The same size symbol can accompany a resolution measurement. |
 | Local actions / 本地操作 | `copy`, `save`, `pencil`, `eye`, `eyeOff` | Copy, save, edit, reveal and conceal the named object. An action icon does not prove completion. |
 | Text appearance / 文字外观 | `textSize`, `opacity` | Relative text size and opacity. These are local display preferences, not message delivery states. |
-| Repeat and disclosure / 重试与展开 | `refresh`, `chevron`, `arrowRight` | Repeat/refresh, expand/collapse, proceed/enter. Direction follows the control's action; no arrow alone establishes delivery. |
+| Repeat and disclosure / 重试与展开 | `refresh`, `chevron`, `arrowRight`, `arrowLeft` | Repeat/refresh, expand/collapse, proceed/enter and return. Direction follows the control's action; no arrow alone establishes delivery. |
 | Transfer and upgrade / 传输与更新 | `arrowUp`, `arrowDown` | Outbound/inbound or upload/download, qualified by the adjacent label. An explicit update label may use the upward arrow for upgrade; neither arrow is a connection-quality rating. |
 | Diagnostics / 诊断 | `cpu` | Technical diagnostics in the labelled diagnostic control; in metrics the same processor identifies encoding work. The surrounding control or measured field states the scope. |
+| Help / 帮助 | `help`, `book` | Open product help or read a guide, respectively; current build identity belongs with this low-frequency information, separate from media settings and App connection state. |
 | Settings / 设置 | `sliders`, `mountain`, `balance`, `frames` | Settings, preserve image detail, balanced preference, preserve frame rate. The frame-rate preference uses the same frames as the measured value. |
 | Progress and result / 进度与结果 | `loader`, `alert`, `check`, `x` | In progress, a problem, confirmation/positive result, cancellation/negative result. The status owner supplies severity; the shape alone cannot set it. |
 | Theme / 主题 | `sun`, `moon` | Light/dark appearance in theme controls. A moon in an idle-room scene means rest, with the idle scene providing that context. |
@@ -414,7 +669,31 @@ explained clearly in two; do not invent stages to fill extra panels.
 
 ## Semantic Colour And Shape
 
-Use the existing theme tokens in `src/client/styles.css`. The shared
+App, website and documentation use the shared surface palette in
+`src/client/ui/palette.css`: a fresh pale canvas, warm white paper, blue-grey dark
+surfaces and clear text contrast. Source selection follows the same theme.
+Reserve green for cast identity and semantic state, not the general canvas or
+hover fill. Light mode uses blue for actions, focus and selected controls;
+dark mode keeps navy surfaces with soft-white selection highlights and navy text.
+Primary actions such as starting a share, joining and confirming retain their
+blue fill and white foreground in both themes; theme selection must not erase
+their identity. The active remote-input outline uses that same fixed blue;
+suspended input uses the muted state. Use the shared foreground/background pairs
+for both themes.
+Selected choices, including sliding segments and language shortcuts, use the
+shared `--control-selected` / `--control-selected-ink` pair and accent outline.
+Unselected hover uses `--control-hover`. Subtle surface highlights
+and shadows add depth without changing control geometry or press feedback.
+Gold upholstery, illustration and badge artwork retain their own palettes.
+
+The App terminal keeps its user's terminal background and palette. A compact
+mascot/title block identifies the App and build; state, addresses and available
+shortcut keys form separate reading levels. Use terminal-theme blue for links
+and actions, neutral rules, and the same success/wait/failure colour meanings.
+Preserve monochrome output and compact layouts without changing their behavior.
+
+Use the semantic theme tokens in `src/client/ui/palette.css`. Status colours
+keep their meaning independently of control selection and focus. The shared
 `comic-presentation.ts` maps meanings to those tokens for tooltip outlines,
 carets, result panels and verdict marks. Do not choose independent hex colours
 or animation rules inside an individual scene.
@@ -425,7 +704,7 @@ or animation rules inside an individual scene.
 | Confirmed completion or delivered media | Green `--live` / `live` | Neutral before, green result; check or completed object |
 | Still usable with a limitation, unavailable optional capability, or intentional media pause | Amber `--warn` / `warn` | Neutral before, amber result; limit, pause, lock or unavailable mark on the affected part |
 | Confirmed failed or blocked action | Red `--danger` / `bad` | Neutral before, red result; cross, broken path or other explicit failure mark |
-| Work in progress or awaiting an action/frame | Blue `--action` / `busy` | Neutral before, blue current/result panel; connection, progress or play symbol |
+| Work in progress or awaiting an action/frame | Blue `--busy` / `busy` | Neutral before, blue current/result panel; connection, progress or play symbol |
 
 Recovery retains amber because service is interrupted while work continues.
 Waiting for a Host and unknown observations remain neutral. A control's
@@ -449,17 +728,22 @@ Meaning must also survive without colour through objects, symbols and accessible
 localized names. Never show celebration or a completed live path as the verdict
 of a failed or unavailable operation.
 
-A missing optional feature is not a failed media path. For example, unavailable
-NAT prediction marks only extra candidate paths; ordinary P2P remains a neutral
-possibility. A rejected PiP request is failure; lack of PiP support is a limitation.
+A missing optional feature is not a failed media path. A rejected PiP request is
+failure; lack of PiP support is a limitation.
 
 ## Motion Grammar
 
+The brand mascot keeps its body still: antenna twitch, wink, then two sparkles.
+Web/App and website identity marks share `site/assets/brand-motion.css`.
+An entrance draws the shell once and starts the gesture only after the last
+stroke completes; loading repeats the gesture without redrawing the shell.
+Page readiness never waits for this decoration.
+
 | Presentation | Rule |
 | --- | --- |
-| Action demonstration (`demo`) | Explain an action with a short gesture and a readable hold; repeat while its tooltip is displayed |
+| Action demonstration (`demo`) | Explain an action with a short gesture and a readable hold; repeat while displayed |
 | Work actually continuing (`progress`) | Repeat a gentle connection/recovery beat while that state exists |
-| Settled success, failure, limitation, pause or idle (`still`) | Keep the result readable while a related character or object moves; tooltip gestures loop without re-running the actual operation or changing the verdict |
+| Settled success, failure, limitation, pause or idle (`still`) | Keep the result readable while a related character or object moves; gestures loop without re-running the actual operation or changing the verdict |
 
 Demonstrations and progress share the existing 3.2-second comic beat. The main
 action belongs in its first half, followed by a readable hold; small internal
@@ -470,11 +754,12 @@ busier. An explanatory slider describes purpose and available range, not its
 live numeric value.
 Decorative sparkle must support the pictured action, never fake current success.
 
-The shared tooltip owns repetition for hover, keyboard focus and click/tap;
-scene animations inherit its repeat count instead of hard-coding one play.
-Closing guidance pauses and unmounts its scene. The panel entrance plays once;
-its characters and objects keep moving while shown. Standalone settled scenes
-retain their brief gesture, while real progress repeats for its state's lifetime.
+The shared comic presentation owns repetition for tooltips, overlays and
+standalone results; scenes inherit its repeat count. Previews use the same
+rule, without their own animation overrides. Closing guidance pauses and
+unmounts its scene. The panel entrance plays once; its characters and objects
+keep moving while shown. Settled scenes repeat their quiet subject gesture;
+real progress repeats for its state's lifetime.
 
 Reduced motion uses each scene's **explicit informative static pose**. Disabling
 animation alone is insufficient if the base SVG hides the result or shows a
@@ -560,6 +845,30 @@ stationary and manually scrollable instead of discarding the hidden words.
   here instead of copying the palette, cast or animation table.
 
 ## Interaction References
+
+[Fluent toolbars](https://fluent2.microsoft.design/components/web/react/core/toolbar/usage)
+and [Atlassian navigation layout](https://atlassian.design/components/navigation-system/layout/code)
+distinguish directly available actions from overflow. Piik applies those priorities
+through its existing controls and layout owners, not a second toolbar framework.
+
+[Radix colour roles](https://www.radix-ui.com/colors/docs/palette-composition/understanding-the-scale)
+separate surfaces, interaction states, borders and text instead of tinting every
+layer with the accent. Native [text selection](https://developer.mozilla.org/en-US/docs/Web/CSS/user-select)
+and [pointer capture](https://developer.mozilla.org/en-US/docs/Web/API/Pointer_events)
+support held controls without disabling selection across the whole page.
+
+[Fluent tabs](https://fluent2.microsoft.design/components/web/react/core/tablist/usage),
+[switches](https://fluent2.microsoft.design/components/web/react/core/switch/usage)
+and [sliders](https://fluent2.microsoft.design/components/web/react/core/slider/usage)
+distinguish content navigation, immediate binary settings and numeric adjustment.
+[WAI-ARIA tabs](https://www.w3.org/WAI/ARIA/apg/patterns/tabs/)
+defines the shared selection, focus and keyboard contract.
+[GNOME popovers](https://developer.gnome.org/hig/patterns/containers/popovers.html)
+and [utility panes](https://developer.gnome.org/hig/patterns/containers/utility-panes.html)
+distinguish brief contextual adjustments from tools alongside the main view.
+Piik's floating/detached tool choice applies that distinction to watching and
+remote input; [Document Picture-in-Picture](https://developer.chrome.com/docs/web-platform/document-picture-in-picture)
+supplies the optional native window and its lifetime boundary.
 
 [Carbon status indicators](https://v10.carbondesignsystem.com/patterns/status-indicator-pattern/)
 supports combining semantic colour with shape and symbols;

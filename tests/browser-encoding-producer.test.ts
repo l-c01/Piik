@@ -1,6 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BrowserEncodingProducer } from "../src/client/media/browser-encoding-producer";
-import { configureVideoSender, QUALITY_PROFILES } from "../src/client/media/quality";
+import { BrowserEncodingPool } from "../src/client/media/browser-encoding-pool";
+import type { BrowserEncodingOutput } from "../src/client/media/browser-encoding-output";
+import { applyVideoCaptureProfile, configureVideoSender, QUALITY_PROFILES } from "../src/client/media/quality";
+import { cloneSenderVideoTrack } from "../src/client/media/sender-video-track";
+
+vi.mock("../src/client/media/sender-video-track", async (original) => ({
+  ...await original<typeof import("../src/client/media/sender-video-track")>(),
+  cloneSenderVideoTrack: vi.fn((source: MediaStreamTrack) => source.clone()),
+}));
 
 vi.mock("../src/client/media/quality", async (original) => ({
   ...await original<typeof import("../src/client/media/quality")>(),
@@ -83,6 +91,7 @@ describe("Browser encoding producer startup", () => {
   const localAnswer = (codec: string, fmtp = "") => ({ type: "answer" as const, sdp: [
     "v=0", "o=- 1 1 IN IP4 127.0.0.1", "s=-", "t=0 0",
     "m=video 9 UDP/TLS/RTP/SAVPF 96", "c=IN IP4 0.0.0.0", "a=recvonly",
+    "a=extmap:3 urn:3gpp:video-orientation", "a=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid",
     `a=rtpmap:96 ${codec}/90000`, ...(fmtp ? [`a=fmtp:96 ${fmtp}`] : []), "",
   ].join("\r\n") });
 
@@ -94,8 +103,11 @@ describe("Browser encoding producer startup", () => {
     vi.spyOn(Connection.prototype, "createAnswer").mockResolvedValue(localAnswer(name, fmtp));
     const { producer } = createProducer(codec);
     await producer.start(3_333_999);
+    expect(cloneSenderVideoTrack).toHaveBeenCalledWith(expect.anything(), expect.any(Function), { normalizeOrientation: true });
     const [send, receive] = Connection.instances;
     const answer = receive.localDescription!;
+    expect(answer.sdp).not.toContain("urn:3gpp:video-orientation");
+    expect(answer.sdp).toContain("a=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid");
     expect(answer.sdp).toContain("x-google-start-bitrate=3333");
     if (fmtp) expect(answer.sdp).toContain(fmtp);
     expect(send.remoteDescription).toBe(answer);
@@ -104,6 +116,12 @@ describe("Browser encoding producer startup", () => {
 
     await producer.update(QUALITY_PROFILES["1080p30"], 400_000);
     expect(vi.mocked(configureVideoSender).mock.lastCall![1].maxBitrate).toBe(400_000);
+    await producer.update(QUALITY_PROFILES["1080p30"], 5_000_000);
+    expect(vi.mocked(configureVideoSender).mock.lastCall![1].maxBitrate).toBe(5_000_000);
+    expect(applyVideoCaptureProfile).toHaveBeenCalledOnce();
+    expect(Connection.instances).toHaveLength(2);
+    expect(send.close).not.toHaveBeenCalled();
+    expect(receive.close).not.toHaveBeenCalled();
     expect(receive.localDescription).toBe(answer);
     expect(Connection.prototype.createAnswer).toHaveBeenCalledOnce();
   });
@@ -113,7 +131,8 @@ describe("Browser encoding producer startup", () => {
     vi.spyOn(Connection.prototype, "createAnswer").mockResolvedValue(answer);
     const { producer } = createProducer();
     await producer.start(budget);
-    expect(Connection.instances[1].localDescription).toBe(answer);
+    expect(Connection.instances[1].localDescription!.sdp).not.toContain("x-google-start-bitrate");
+    expect(Connection.instances[1].localDescription!.sdp).not.toContain("urn:3gpp:video-orientation");
   });
 
   it("bounds the start hint by the Host ceiling without duplicating an existing hint", async () => {
@@ -212,6 +231,50 @@ describe("Browser encoding producer startup", () => {
     expect(old.failed).not.toHaveBeenCalled();
     expect(next.failed).not.toHaveBeenCalled();
     expect(next.producer.track?.readyState).toBe("live");
+  });
+
+  it("releases a pending stats wait when retired without failing the producer", async () => {
+    const { producer, source, failed } = createProducer();
+    await producer.start();
+    Connection.instances[0].getStats.mockReturnValueOnce(new Promise(() => {}));
+    let outcome = "pending";
+    void producer.report().then(() => { outcome = "resolved"; }, error => { outcome = error.name; });
+    producer.dispose();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(outcome).toBe("AbortError");
+    expect(failed).not.toHaveBeenCalled();
+    expect(source.stop).not.toHaveBeenCalled();
+  });
+
+  it("keeps the pool sampling after retiring a producer with pending stats", async () => {
+    vi.stubGlobal("RTCRtpSender", { getCapabilities: () => ({ codecs: [{ mimeType: "video/VP8", clockRate: 90_000 }] }) });
+    const pool = new BrowserEncodingPool();
+    const addMember = () => {
+      const source = Object.assign(new Track(), { kind: "video" });
+      const getStats = vi.fn(async () => new Map([
+        ["video", { type: "outbound-rtp", kind: "video", codecId: "codec", targetBitrate: 2_000_000 }],
+        ["codec", { type: "codec", mimeType: "video/VP8", clockRate: 90_000 }],
+      ]) as unknown as RTCStatsReport);
+      const output = { snapshot: () => ({ frames: 0 }), select: vi.fn(), passthrough: vi.fn() } as unknown as BrowserEncodingOutput;
+      const fatal = vi.fn();
+      const handle = pool.create(source as unknown as MediaStreamTrack, { getStats } as unknown as RTCRtpSender,
+        { connectionState: "connected", getStats } as unknown as RTCPeerConnection, QUALITY_PROFILES["1080p30"],
+        output, async () => true, async () => undefined, fatal)!;
+      return { handle, getStats, fatal };
+    };
+    try {
+      const retired = addMember(), healthy = addMember();
+      await vi.advanceTimersByTimeAsync(500);
+      Connection.instances[0].getStats.mockReturnValueOnce(new Promise(() => {}));
+      await vi.advanceTimersByTimeAsync(500);
+      expect(Connection.instances[0].getStats).toHaveBeenCalledOnce();
+      retired.handle.dispose();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(healthy.getStats).toHaveBeenCalledTimes(3);
+      expect(healthy.fatal).not.toHaveBeenCalled();
+      expect(Connection.instances[0].close).toHaveBeenCalledOnce();
+      expect(Connection.instances[2].close).not.toHaveBeenCalled();
+    } finally { pool.dispose(); }
   });
 
   it("routes keyframe request failure through the producer owner, not the outgoing connection", async () => {

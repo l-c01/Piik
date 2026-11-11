@@ -75,6 +75,14 @@ Chrome and a Linux App with Browser-generated H264 ingress; it does not exercise
 physical capture, other Browser engines, real gateway mapping or the public
 invitation provider.
 
+The `voice-browser-browser`, `voice-browser-app`, `voice-app-browser` and
+`voice-app-app` cases additionally open room voice through the normal UI and
+require progressing received audio in both directions. `voice-sfu-fallback`
+blocks direct media, and `voice-media-outage` interrupts then restores UDP while
+picture and voice are active. These cases use Browser microphone capture even
+when picture media uses the App. They reuse the existing routers and cleanup;
+their execution evidence is separate from the previously completed picture matrix.
+
 Actual packets/counters must corroborate each impairment. DevTools accepting a
 network-emulation request is insufficient: an earlier Piik check observed RTP
 outside the requested limits. Keep negative controls, finite deadlines and
@@ -104,8 +112,9 @@ Set `CHROME_PATH` to the installed Chrome executable before running. `--list`
 lists scenarios without root; `--suite full`, `--cases browser-browser,app-app`,
 `--repeat 3` and `--seed 42` select reproducible inputs. Netem seeds do not make
 browser scheduling, kernel port allocation or real-time timings deterministic.
-`--prediction compare --repeat 3` pairs the existing Host enhancement switch on
-and off with the same inputs and alternates run order. `distributions.json`
+`--prediction compare --repeat 3` pairs the isolated Site capability on and off
+with the same inputs and alternates run order. Ordinary STUN destinations stay
+available in both cases through the existing lab STUN service. `distributions.json`
 reports trial/failure counts and nearest-rank timing summaries for validated
 media trials; unavailable and timed-out attempts never become zero-millisecond
 successes. Small trial counts are observations, not population estimates.
@@ -131,14 +140,15 @@ game quality. Frame cadence, bitrate, loss, repair, freezes and QP remain separa
 measurements. These longer cases cap captures at 500,000 packets, retaining only
 each packet's first 96 bytes; ordinary cases keep their 100,000-packet bound.
 
-The [full process acceptance](https://github.com/TNTcraftHIM/Piik/actions/runs/38505151190)
-on 2026-10-14 passed all 37 scenarios and six negative controls on candidate
-`a5e89805`, including resource cleanup and unchanged host networking. Thirty-one
-scenarios produced advancing decoded audio/video. Blocked UDP, the two
-random-mapping profiles and the three Browser-containing sequential-mapping
-cases produced bounded unavailability; there were no observation timeouts.
-A passing failure observation is not a
-successful connection or an Internet success-rate measurement.
+The [full process acceptance](https://github.com/TNTcraftHIM/Piik/actions/runs/40218617697)
+on 2026-10-25 passed all 83 trials across 43 scenarios on candidate `8db79dd0`,
+with paired enhancement on/off trials where applicable and six negative controls.
+Seventy trials produced progressing media; thirteen exhausted their deliberately
+restricted routes with bounded unavailability. There were no observation timeouts.
+All owned resources retired and host networking remained unchanged. The matrix
+includes both voice and picture, STUN fallback, every Browser/App pairing,
+address changes, SFU fallback and constrained/recovered quality. It measures the
+laboratory profiles, not an Internet connection-success rate.
 The [paired comparison](https://github.com/TNTcraftHIM/Piik/actions/runs/38301455274)
 also passed eight trials across two seeds with alternating enhancement on/off
 order. All four ordinary App/App trials delivered media; all four random-mapping
@@ -176,6 +186,14 @@ recovery ranged from 4.9 to 11.1 seconds, so 4.9 seconds is not a guaranteed bou
 The SFU-only fixture verifies the locked server-media control and disabled
 NAT policy; it does not attempt to enable a hidden P2P setting.
 
+The shared outgoing transport also needs RTX negotiation. A local UDP regression
+delays NACK feedback after one dropped video packet: primary-stream repair
+arrived after 16 later packets, but failed after 96, beyond Pion's default
+64-packet SRTP replay window. Offering the associated RTX codec lets LiveKit
+repair the delayed loss through its separate sequence space. A receiver declining
+RTX retains ordinary NACK within the primary replay window. This applies to
+Native and SFU outputs; it does not establish the cause of unmatched field stalls.
+
 App Host checks must use the real H264 Browser-to-App ingress and App WAN sender;
 launching an App alongside a Browser-only VP8 share is not an App-path test.
 
@@ -186,7 +204,7 @@ mapping, not every consumer NAT implementation. Sequential cases use nftables'
 number generator and a typed port map: new UDP flows advance through ports
 40000..44095, with the same destination-dependent filter. Calibration must
 observe three consecutive mappings before Piik starts. All four endpoint pairs
-compare the existing enhancement switch; this switch also
+compare the enhancement capability; this capability also
 changes the retry budget, so aggregate differences do not isolate one mechanism.
 The recorded Native preparation and adoption results distinguish its use from
 ordinary ICE. Address-change cases replace only the isolated router's UDP public
@@ -215,7 +233,90 @@ ends at the first sample with at least 15 decoded frames; sampling is every
 500 ms. Recovery checks poll every second. These are sampled media-admission
 times, not exact first-packet timestamps or one-way media latency.
 
+## Local Media Lifecycle Gate
+
+`npm run gate:media-lifecycle -- --repeat 2` reuses the process layer's endpoint,
+synthetic picture/tone, stats and cleanup on loopback, without Linux namespaces
+or administrator permissions. Set `CHROME_PATH`, run `npm run build:web`, and
+build the current binaries with
+`go build -o build/network-lab/bin/ ./cmd/piik-server ./cmd/piik-app` first.
+`--list` lists cases; `--cases browser-browser,app-app` selects a subset.
+
+The four Browser/App directions exercise initial playback, a quiet source and
+repainting, stop/reshare, either page reloading, joining before sharing, and
+replacement during unfinished preparation. The last case releases real old SDP
+after the new share is playing. Browser senders also receive a normal Viewer
+ICE-restart request; both Browser and App receivers must recover on the same
+playback connection. The SFU-only case covers the same steady
+lifecycle, and the two fallback cases delay real Peer signaling for 15 seconds
+to exercise SFU commitment followed by direct continuation. Video-frame callbacks
+check that the working route keeps presenting during that continuation.
+
+These are real local UI, room and media paths, not simulated route messages.
+App senders use Browser H.264 ingress and Native fanout; App receivers use the
+Native receive/playback bridge. Each local App has its own approved origin, and
+the gate checks the exact control origin and current Native edge. SFU fallback
+uses Browser publication/subscription here. This gate does not validate physical
+Native capture/publication, real NATs or Internet connection success rates.
+
+Reports under ignored `build/media-lifecycle/` record source identity, binary
+hashes, Browser versions, stage samples, screenshots and resource cleanup.
+First-picture timing starts after the stage's navigation/share action completes;
+it is not end-to-end startup time. `--negative frozen-picture --cases browser-browser` freezes
+the source after playback; it must fail specifically for non-progressing decoded
+picture. `--negative cancel --cases browser-browser` cancels after playback.
+Both must exit unsuccessfully with complete cleanup; an unrelated setup failure
+is not a passing negative control.
+Real link impairment and sustained resolution recovery remain in the namespace
+and Pion transport gates, rather than interpreting a CDP throttle as UDP shaping.
+
+On 2026-10-15, all seven cases passed twice on Windows with Chrome
+154.0.8037.98, including cleanup. The four SFU-to-Peer continuation windows
+had maximum presented-frame gaps of 76--118 ms on loopback; these are not WAN
+latency guarantees. Frozen-picture and cancellation controls failed for their
+intended reasons and cleaned up. The route regression separately covers a connected
+Peer reaching its operation deadline before a first frame: untried fallback must
+survive that deadline, while each attempted route retains its finite budget.
+
+### Route-Handoff Measurement
+
+An additional continuous `requestVideoFrameCallback` inspection loop can change
+the behavior being measured. On Chromium 152.0.7977.82, it reproduced a receiver
+stall during a P2P/SFU switch while RTP reception continued. Removing only that
+extra observer, retaining pixel readback, decoded-frame counters and Piik's own
+first-frame observer, passed six Auto/P2P/SFU transitions against the same current
+Server: the moving VP8 picture sustained about 30 fps. Installed Chrome
+155.0.8059.84 also passed with the continuous observer. This establishes a
+probe-dependent browser interaction, not a Piik route failure or a particular
+upstream fix. Recheck a failed probe with passive frame counters and changing
+pixels before adding playback resets or transport workarounds.
+
 ## Sustained Quality Recovery
+
+P2P stage comparisons also use the existing
+[Browser shared/ordinary probe](./browser-local-encoding-pool.md#sustained-h264-recovery)
+with recorded UDP limits and decoded frames, and
+[coupled Native encoding/transport controls](./webrtc-encoder-pool.md#budget-restoration).
+Compare restored allocation, encoded dimensions and received/decoded progress
+separately. Single-codec recovery and an unblocked packet stream do not establish
+recovery of every receiver or perceptual quality.
+
+The CPU-only `TestPublicationConstrainedRecovery` gate complements the Browser
+cases below. It runs the actual Native publication allocator and Pion transport
+through healthy, brief, periodic and sustained constraints, then pause/resume
+and source replacement. It checks recent frame arrival and sustained payload,
+not decoded picture quality. Run it explicitly in a stable executable path:
+
+```powershell
+go test -c -o build/go-tests/publication-recovery.test.exe ./internal/media/forwarding
+$env:PIIK_TRANSPORT_RECOVERY = '1'
+& build/go-tests/publication-recovery.test.exe '-test.run=^TestPublicationConstrainedRecovery$' '-test.v' '-test.timeout=8m'
+Remove-Item Env:PIIK_TRANSPORT_RECOVERY
+```
+
+On other systems, use the same Go command and environment variable with the
+platform executable name. The [publication comparison](./node-local-media-design.md#send-queue-recovery)
+owns measured results and the distinction between encoder demand and capacity.
 
 The [2026-10-14 comparison](https://github.com/TNTcraftHIM/Piik/actions/runs/38446966925)
 passed two trials for each quality case on candidate `ea2c7268`, using Chrome

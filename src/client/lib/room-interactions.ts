@@ -1,7 +1,8 @@
 import { interactionPayloadSchema, type ClientMessage, type ServerMessage, type InteractionPayload } from "../../shared/protocol";
-import { INTERACTION_INTERVAL_MS, REACTION_DURATION_MS } from "../../shared/room-interactions";
+import { BASELINE_REACTION_IDS, INTERACTION_INTERVAL_MS, REACTION_DURATION_MS, REACTION_IDS, type ReactionId } from "../../shared/room-interactions";
 import { createOpaqueId } from "./opaque-id";
 import { identityHash } from "./identity-hash";
+import { CHAT_OVERLAY_DEFAULTS, CHAT_OVERLAY_LIMITS, readRoomPreferences, saveRoomPreferences, type RoomPreferences } from "./room-preferences";
 
 export type RoomInteraction = Omit<Extract<ServerMessage, { type: "room-interaction" }>, "payload"> & {
   payload: InteractionPayload;
@@ -10,24 +11,24 @@ type Rejection = Extract<ServerMessage, { type: "room-interaction-rejected" }>["
 export type InteractionError = Rejection | "offline" | "unconfirmed";
 export const CHAT_OVERLAY_DURATION_MS = 6000;
 export const CHAT_HISTORY_LIMIT = 1000;
-export const CHAT_OVERLAY_LIMITS = { scale: [.8, 1.3], opacity: [.4, 1] } as const;
-type OverlayAppearance = { scale: number; opacity: number };
+type OverlayAppearance = RoomPreferences["overlayAppearance"];
 const CHAT_OVERLAY_LANES = 3;
 interface InteractionState {
+  reactionIds: readonly ReactionId[];
   ready: boolean;
   peerId: string | null;
   messages: (RoomInteraction & { isSelf: boolean })[];
   reactions: (RoomInteraction & { expiresAt: number })[];
   overlayEnabled: boolean;
   overlayAppearance: OverlayAppearance;
-  overlayMessages: (RoomInteraction & { expiresAt: number; lane: number })[];
+  overlayMessages: (RoomInteraction & { expiresAt: number; durationMs: number; lane: number })[];
   pending: { requestId: string; payload: InteractionPayload } | null;
   confirmed: RoomInteraction | null;
   coolingDown: boolean;
   error: InteractionError | null;
 }
-const initialState = (): InteractionState => ({ ready: false, peerId: null, messages: [], reactions: [],
-  overlayEnabled: false, overlayAppearance: { scale: 1, opacity: 1 }, overlayMessages: [],
+const initialState = (): InteractionState => ({ reactionIds: BASELINE_REACTION_IDS, ready: false, peerId: null, messages: [], reactions: [],
+  overlayEnabled: false, overlayAppearance: CHAT_OVERLAY_DEFAULTS, overlayMessages: [],
   pending: null, confirmed: null, coolingDown: false, error: null });
 
 // One owner per signaling client. Authentication admits room data; media
@@ -41,11 +42,21 @@ export class RoomInteractionSession {
   private cooldownTimer: ReturnType<typeof setTimeout> | undefined;
   private effectsTimer: ReturnType<typeof setTimeout> | undefined;
   private overlayVisible = false;
+  private requestId: string | null = null;
   private closed = false;
   private subscriptionStartedAt: number | null = null;
   private serverOffset = 0;
 
-  constructor(private readonly sendMessage: (message: ClientMessage) => boolean, readonly now = Date.now) {}
+  constructor(private readonly sendMessage: (message: ClientMessage) => boolean, readonly now = Date.now, reactionIds?: readonly string[]) {
+    const { overlayEnabled, overlayAppearance } = readRoomPreferences();
+    this.state = { ...this.state, overlayEnabled, overlayAppearance };
+    this.setSupportedReactions(reactionIds);
+  }
+
+  setSupportedReactions(reactionIds: readonly string[] = BASELINE_REACTION_IDS): void {
+    if (this.closed) return;
+    this.update({ reactionIds: REACTION_IDS.filter(id => reactionIds.includes(id)) });
+  }
   getSnapshot = () => this.state;
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
@@ -54,6 +65,11 @@ export class RoomInteractionSession {
   private update(patch: Partial<InteractionState>) {
     this.state = { ...this.state, ...patch };
     this.listeners.forEach(listener => listener());
+  }
+  private startCooldown() {
+    clearTimeout(this.cooldownTimer);
+    this.update({ coolingDown: true });
+    this.cooldownTimer = setTimeout(() => this.update({ coolingDown: false }), INTERACTION_INTERVAL_MS);
   }
 
   authenticated(peerId: string) {
@@ -75,7 +91,8 @@ export class RoomInteractionSession {
       return true;
     }
     if (event.type === "room-interaction-rejected") {
-      if (event.requestId === this.state.pending?.requestId) {
+      if (event.requestId === this.requestId) {
+        this.requestId = null;
         clearTimeout(this.pendingTimer);
         this.update({ pending: null, error: event.reason });
       }
@@ -92,7 +109,12 @@ export class RoomInteractionSession {
     // lifetime beyond one full effect, and never replay an expired effect.
     const beganAt = Math.min(now, message.occurredAt - this.serverOffset);
     const own = message.sender.peerId === this.state.peerId;
-    const confirmsPending = own && message.requestId === this.state.pending?.requestId;
+    const confirmsPending = own && message.requestId === this.requestId;
+    if (confirmsPending) {
+      this.requestId = null;
+      // The Host's interval starts at acceptance, after outbound queueing.
+      this.startCooldown();
+    }
     const confirmed = confirmsPending ? message : this.state.confirmed;
     const pending = confirmsPending ? null : this.state.pending;
     if (!pending) clearTimeout(this.pendingTimer);
@@ -100,11 +122,12 @@ export class RoomInteractionSession {
       if (this.state.messages.some(item => item.id === message.id)) return true;
       let overlayMessages = this.state.overlayMessages.filter(item => item.expiresAt > now);
       const lane = identityHash(`${message.sender.peerId}:${message.id}`) % CHAT_OVERLAY_LANES;
-      const expiresAt = beganAt + CHAT_OVERLAY_DURATION_MS;
+      const durationMs = CHAT_OVERLAY_DURATION_MS / this.state.overlayAppearance.speed;
+      const expiresAt = beganAt + durationMs;
       if (this.state.overlayEnabled && this.overlayVisible && expiresAt > now) {
         // Newest on this fixed lane wins; missing messages cannot shift a later
         // event to another lane, and bursts cannot accumulate a playback queue.
-        overlayMessages = [...overlayMessages.filter(item => item.lane !== lane), { ...message, lane, expiresAt }];
+        overlayMessages = [...overlayMessages.filter(item => item.lane !== lane), { ...message, lane, expiresAt, durationMs }];
       }
       this.update({ messages: [...this.state.messages.slice(1 - CHAT_HISTORY_LIMIT), { ...message, isSelf: own }],
         overlayMessages, pending, confirmed, error: confirmsPending ? null : this.state.error });
@@ -121,7 +144,8 @@ export class RoomInteractionSession {
 
   send(payload: InteractionPayload): boolean {
     if (this.closed || !this.state.ready || this.state.pending || this.state.coolingDown ||
-      !interactionPayloadSchema.safeParse(payload).success) return false;
+      !interactionPayloadSchema.safeParse(payload).success ||
+      payload.kind === "reaction" && !this.state.reactionIds.includes(payload.reaction)) return false;
     const requestId = createOpaqueId();
     try {
       if (!this.sendMessage({ type: "send-room-interaction", requestId, payload })) {
@@ -132,15 +156,19 @@ export class RoomInteractionSession {
       this.update({ error: "offline" });
       return false;
     }
-    this.update({ pending: { requestId, payload }, coolingDown: true, error: null });
+    // The timeout releases the send control, not this request's identity.
+    // A late result may settle it until another submission or connection replaces it.
+    this.requestId = requestId;
+    this.update({ pending: { requestId, payload }, error: null });
     this.pendingTimer = setTimeout(() => this.update({ pending: null, error: "unconfirmed" }), 5000);
-    this.cooldownTimer = setTimeout(() => this.update({ coolingDown: false }), INTERACTION_INTERVAL_MS);
+    this.startCooldown();
     return true;
   }
 
   setOverlayEnabled(enabled: boolean) {
     if (this.closed || this.state.overlayEnabled === enabled) return;
     this.update({ overlayEnabled: enabled, overlayMessages: [] });
+    saveRoomPreferences({ overlayEnabled: enabled });
     this.expireEffects();
   }
 
@@ -151,12 +179,16 @@ export class RoomInteractionSession {
     this.expireEffects();
   }
 
-  setOverlayAppearance(appearance: OverlayAppearance) {
-    if (this.closed || !Number.isFinite(appearance.scale) || !Number.isFinite(appearance.opacity)) return;
+  setOverlayAppearance(patch: Partial<OverlayAppearance>) {
+    const appearance = { ...this.state.overlayAppearance, ...patch };
+    if (this.closed || !Number.isFinite(appearance.scale) || !Number.isFinite(appearance.opacity) || !Number.isFinite(appearance.speed)) return;
     this.update({ overlayAppearance: {
       scale: Math.min(CHAT_OVERLAY_LIMITS.scale[1], Math.max(CHAT_OVERLAY_LIMITS.scale[0], appearance.scale)),
       opacity: Math.min(CHAT_OVERLAY_LIMITS.opacity[1], Math.max(CHAT_OVERLAY_LIMITS.opacity[0], appearance.opacity)),
+      speed: Math.min(CHAT_OVERLAY_LIMITS.speed[1], Math.max(CHAT_OVERLAY_LIMITS.speed[0], appearance.speed)),
+      colorBySender: appearance.colorBySender,
     } });
+    saveRoomPreferences({ overlayAppearance: this.state.overlayAppearance });
   }
 
   private expireEffects() {
@@ -171,6 +203,7 @@ export class RoomInteractionSession {
   }
 
   disconnected() {
+    this.requestId = null;
     this.subscriptionStartedAt = null;
     this.serverOffset = 0;
     clearTimeout(this.pendingTimer);

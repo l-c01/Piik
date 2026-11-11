@@ -1,6 +1,7 @@
 import { defineConfig } from 'vitepress';
-import { pages, documentLink, repository } from '../pages.mjs';
+import { pages, documentLink, documentImage, repository } from '../pages.mjs';
 import { githubSlug } from '../../../scripts/markdown-slug.mjs';
+import { THEME_STORAGE_KEY } from '../../../src/client/ui/theme.ts';
 
 const editPattern = ({ frontmatter }) => `https://github.com/TNTcraftHIM/Piik/edit/main/${frontmatter.source}`;
 const base = process.env.PIIK_DOCS_BASE || '/docs/';
@@ -25,10 +26,25 @@ export default defineConfig({
   cacheDir: '../../build/docs-cache',
   tempDir: '../../build/docs-temp',
   title: 'Piik',
-  head: [['link', { rel: 'icon', type: 'image/svg+xml', href: `${base}../assets/favicon.svg` }]],
+  head: [
+    ['link', { rel: 'icon', href: `${base}../favicon.ico` }],
+    ['link', { rel: 'icon', type: 'image/png', sizes: '96x96', href: `${base}../assets/favicon.png` }],
+    ['link', { rel: 'icon', type: 'image/svg+xml', sizes: 'any', href: `${base}../assets/favicon.svg` }],
+  ],
   description: 'Piik guides, troubleshooting and self-hosting.',
   cleanUrls: false,
-  appearance: true,
+  appearance: { storageKey: THEME_STORAGE_KEY },
+  transformHead({ head }) {
+    // VitePress 1's startup script ignores appearance.storageKey. Keep its
+    // first paint on the same preference as the native runtime and homepage.
+    const appearance = head.find(([tag, attrs]) => tag === 'script' && attrs.id === 'check-dark-mode');
+    if (appearance) appearance[2] = `;(() => {
+      let preference;
+      try { preference = localStorage.getItem(${JSON.stringify(THEME_STORAGE_KEY)}); } catch {}
+      const dark = preference === 'dark' || (preference !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+      document.documentElement.classList.toggle('dark', dark);
+    })()`;
+  },
   lastUpdated: false,
   vite: { publicDir: false },
   locales: {
@@ -88,6 +104,7 @@ export default defineConfig({
         if (!page) return;
         for (const token of state.tokens.flatMap(token => token.children ?? [])) {
           if (token.type === 'link_open') token.attrSet('href', documentLink(token.attrGet('href'), page.source));
+          if (token.type === 'image') token.attrSet('src', documentImage(token.attrGet('src'), page.source));
         }
       });
     },

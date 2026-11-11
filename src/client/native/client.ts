@@ -1,5 +1,8 @@
 import type { z } from "zod";
+import type { RemoteControlMode } from "../remote-control/protocol";
 import { debugError, debugEvent } from "../lib/debug";
+import { clientRuntimePort } from "../lib/session";
+import { NATIVE_CLIENT_PORT_START, NATIVE_CLIENT_PORT_END } from "./discovery-ports";
 
 import type {
   IceConfig,
@@ -17,12 +20,11 @@ import {
   captureOptionsResponseSchema,
   edgeOfferResponseSchema,
   nativeAckResponseSchema,
+  remoteStopShortcutResponseSchema,
   nativeEventSchema,
   nativeDiscoveryIdentitySchema,
   nativeConnectSchema,
   nativeHealthSchema,
-  NATIVE_CLIENT_PORT_END,
-  NATIVE_CLIENT_PORT_START,
   NATIVE_CLIENT_PROTOCOL,
   NATIVE_CLIENT_SUBPROTOCOL,
   pongResponseSchema,
@@ -44,6 +46,7 @@ import {
   type NativeCaptureTarget,
   type NativeIceCandidate,
   type NativeVideoCodec,
+  type RemoteStopShortcut,
 } from "./wire";
 
 const REQUEST_TIMEOUT_MS = 8_000;
@@ -53,14 +56,17 @@ interface NativeDiscoveryOptions {
   signal?: AbortSignal;
 }
 
-async function ungrantedLocalPermission(): Promise<PermissionState | null> {
+export function isLoopbackPage(): boolean {
+  return ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
+}
+
+async function localPermission(): Promise<PermissionStatus | null> {
   // App Local already runs on loopback. Its permission can say "prompt" even
   // though loopback-to-loopback requests do not need consent.
-  if (["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname)) return null;
+  if (isLoopbackPage()) return null;
   for (const name of ["loopback-network", "local-network-access"]) {
     try {
-      const { state } = await navigator.permissions.query({ name: name as PermissionName });
-      return state === "granted" ? null : state;
+      return await navigator.permissions.query({ name: name as PermissionName });
     } catch {
       // Older Chromium uses the combined name; other browsers may expose neither.
     }
@@ -142,28 +148,35 @@ async function discoverNative<T>(
   { waitForPermission = true, signal }: NativeDiscoveryOptions,
 ): Promise<T | null> {
   if (signal?.aborted) return null;
-  if (!waitForPermission) {
-    const permission = await ungrantedLocalPermission();
-    if (permission) {
-      debugEvent("native", "unavailable", { stage: "permission", permission });
-      return null;
-    }
+  const permission = await localPermission();
+  if (!waitForPermission && permission && permission.state !== "granted") {
+    debugEvent("native", "unavailable", { stage: "permission", permission: permission.state });
+    return null;
   }
   if (signal?.aborted) return null;
   const controller = new AbortController();
-  // The first request may wait for browser permission. One shared deadline
-  // bounds the scan; a silent port must not hide an App on another port.
-  const timer = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const abort = () => controller.abort(signal?.reason);
+  signal?.addEventListener("abort", abort, { once: true });
+  // Permission waiting is user-owned; the parallel scan has one network deadline.
+  let timer: number | undefined;
+  const startDeadline = () => { timer ??= window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS); };
+  const permissionChanged = () => { if (permission?.state !== "prompt") startDeadline(); };
+  const awaitingPermission = permission?.state === "prompt";
   try {
-    return await Promise.any(Array.from({
+    if (awaitingPermission) permission.addEventListener("change", permissionChanged);
+    permissionChanged();
+    // An explicit launch stays with its App even when another approved App is faster.
+    const selectedPort = clientRuntimePort();
+    const ports = selectedPort === null ? Array.from({
       length: NATIVE_CLIENT_PORT_END - NATIVE_CLIENT_PORT_START + 1,
-    }, async (_, index) => {
-      const port = NATIVE_CLIENT_PORT_START + index;
+    }, (_, index) => NATIVE_CLIENT_PORT_START + index) : [selectedPort];
+    return await Promise.any(ports.map(async port => {
       const response = await fetch(`http://127.0.0.1:${port}/${path}`, {
         cache: "no-store",
-        signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
-        targetAddressSpace: "loopback",
+        signal: controller.signal,
+        ...(isLoopbackPage() ? {} : { targetAddressSpace: "loopback" }),
       } as RequestInit);
+      startDeadline();
       if (!response.ok) throw new Error("Piik App discovery was not accepted");
       const body: unknown = await response.json();
       const identity = nativeDiscoveryIdentitySchema.safeParse(body);
@@ -190,6 +203,8 @@ async function discoverNative<T>(
     debugEvent("native", "unavailable", { stage: "discovery", timedOut: controller.signal.aborted });
     return null;
   } finally {
+    if (awaitingPermission) permission.removeEventListener("change", permissionChanged);
+    signal?.removeEventListener("abort", abort);
     window.clearTimeout(timer);
     controller.abort();
   }
@@ -200,14 +215,14 @@ export async function notifyNativePresentation(
   signal: AbortSignal,
 ): Promise<void> {
   if (signal.aborted) return;
-  const health = await discoverNativeHealth({ signal });
+  const health = await discoverNativeHealth({ signal, waitForPermission: false });
   if (!health || signal.aborted) return;
   await fetch(`http://127.0.0.1:${health.port}/presentation`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ language }),
     signal,
-    targetAddressSpace: "loopback",
+    ...(isLoopbackPage() ? {} : { targetAddressSpace: "loopback" }),
   } as RequestInit);
 }
 
@@ -216,7 +231,7 @@ export class NativeClient {
   private readonly listeners = new Set<(event: NativeClientEvent) => void>();
   private readonly closeListeners = new Set<() => void>();
   private closed = false;
-  private microphoneVolumeUpdate: { shareId: string; volume: number; done: Promise<void> } | null = null;
+  private audioVolumeUpdates = new Map<"set-microphone" | "set-share-volume", { shareId: string; volume: number; done: Promise<void> }>();
 
   private constructor(
     readonly health: NativeHealth,
@@ -328,6 +343,7 @@ export class NativeClient {
 
   async startShare(
     input: NativeShareInput,
+    onRequested?: () => void,
   ): Promise<{ audio: boolean; codec: NativeVideoCodec; sourceAudio?: boolean }> {
     // Older Apps reject unknown command fields.
     const { showCaptureBorder = false, excludeAudio, ...shareInput } = input;
@@ -337,11 +353,16 @@ export class NativeClient {
       {
         ...shareInput,
         ...(excludeAudio ? { excludeAudio } : {}),
-        ...(this.health.nativeMedia.microphone ? { microphoneMixing: true } : {}),
+        // Keep a stable output for source-audio toggles during sharing.
+        ...(this.health.nativeMedia.microphone || this.health.nativeMedia.shareVolume ? { microphoneMixing: true } : {}),
+        ...(this.health.nativeMedia.remoteInput ? { remoteInput: true } : {}),
         ...(this.health.nativeMedia.captureBorderControl ? { showCaptureBorder } : {}),
+        ...(this.health.nativeMedia.sourceCancellation ? { reportSourceCancellation: true } : {}),
+        ...(this.health.nativeMedia.captureFailureDetails ? { reportCaptureFailure: true } : {}),
       },
       shareStartedResponseSchema,
       input.source.kind === "picker" ? null : REQUEST_TIMEOUT_MS,
+      onRequested,
     );
     if (response.shareId !== input.shareId) {
       throw new Error("Native share identity changed");
@@ -386,6 +407,7 @@ export class NativeClient {
         adapterIndex: path.adapterIndex,
         encoderIndex: path.encoderIndex,
         ...(this.health.nativeMedia.captureBorderControl ? { showCaptureBorder } : {}),
+        ...(this.health.nativeMedia.sourceCancellation ? { reportSourceCancellation: true } : {}),
       },
       shareSourceReplacedResponseSchema,
       source.kind === "picker" ? null : REQUEST_TIMEOUT_MS,
@@ -685,22 +707,54 @@ export class NativeClient {
   // queue dozens of slider events ahead of Stop or reopen a lost microphone.
   setMicrophoneVolume(shareId: string, volume: number): Promise<void> {
     if (!this.health.nativeMedia.microphone) return Promise.reject(new Error("Piik App microphone is unavailable"));
-    const active = this.microphoneVolumeUpdate;
+    return this.setAudioVolume("set-microphone", shareId, volume);
+  }
+
+  setShareVolume(shareId: string, volume: number): Promise<void> {
+    if (!this.health.nativeMedia.shareVolume) return Promise.reject(new Error("Piik App share volume is unavailable"));
+    return this.setAudioVolume("set-share-volume", shareId, volume);
+  }
+
+  private setAudioVolume(type: "set-microphone" | "set-share-volume", shareId: string, volume: number): Promise<void> {
+    const active = this.audioVolumeUpdates.get(type);
     if (active?.shareId === shareId) { active.volume = volume; return active.done; }
     const update = { shareId, volume, done: Promise.resolve() };
-    this.microphoneVolumeUpdate = update;
+    this.audioVolumeUpdates.set(type, update);
     update.done = (async () => {
       do {
         const sent = update.volume;
-        await this.request("set-microphone", { shareId, volume: sent }, nativeAckResponseSchema);
+        await this.request(type, { shareId, volume: sent }, nativeAckResponseSchema);
         if (sent === update.volume) break;
-      } while (this.microphoneVolumeUpdate === update && !this.closed);
-    })().finally(() => { if (this.microphoneVolumeUpdate === update) this.microphoneVolumeUpdate = null; });
+      } while (this.audioVolumeUpdates.get(type) === update && !this.closed);
+    })().finally(() => { if (this.audioVolumeUpdates.get(type) === update) this.audioVolumeUpdates.delete(type); });
     return update.done;
   }
 
+  async setRemoteControl(shareId: string, requestId: string, allow: boolean): Promise<void> {
+    await this.request("set-remote-control", { shareId, requestId, allow }, nativeAckResponseSchema);
+  }
+
+  async setRemoteControlPolicy(shareId: string, mode: RemoteControlMode, password?: string): Promise<void> {
+    await this.request("set-remote-control-policy", { shareId, mode, ...(password !== undefined ? { password } : {}),
+      ...(this.health.nativeMedia.remoteCoPlay ? { coPlay: true } : {}) }, nativeAckResponseSchema, null);
+  }
+
+  async remoteStopShortcut(shareId: string, key?: number): Promise<RemoteStopShortcut> {
+    if (!this.health.nativeMedia.remoteStopShortcut) throw new Error("Piik App shortcut settings are unavailable");
+    return this.request(key === undefined ? "get-remote-stop-shortcut" : "set-remote-stop-shortcut",
+      { shareId, ...(key === undefined ? {} : { key }) }, remoteStopShortcutResponseSchema);
+  }
+
+  async setRemoteInputPeers(shareId: string, peers: { peerId: string; endpointId: string; secret: string }[]): Promise<void> {
+    await this.request("set-remote-input-peers", { shareId, peers }, nativeAckResponseSchema);
+  }
+
+  async setRemoteControlSimultaneous(shareId: string, enabled: boolean): Promise<void> {
+    await this.request("set-remote-control-simultaneous", { shareId, enabled }, nativeAckResponseSchema);
+  }
+
   async stopShare(shareId: string): Promise<void> {
-    if (this.microphoneVolumeUpdate?.shareId === shareId) this.microphoneVolumeUpdate = null;
+    for (const [type, update] of this.audioVolumeUpdates) if (update.shareId === shareId) this.audioVolumeUpdates.delete(type);
     await this.request("stop-share", { shareId }, nativeAckResponseSchema);
   }
 
@@ -715,7 +769,7 @@ export class NativeClient {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    this.microphoneVolumeUpdate = null;
+    this.audioVolumeUpdates.clear();
     this.rejectPending();
     this.listeners.clear();
     this.closeListeners.clear();
@@ -729,6 +783,7 @@ export class NativeClient {
     fields: object,
     schema: z.ZodType<T>,
     timeoutMs: number | null = REQUEST_TIMEOUT_MS,
+    onRequested?: () => void,
   ): Promise<T> {
     if (this.closed || this.socket.readyState !== WebSocket.OPEN) {
       return Promise.reject(new NativeRequestError("unavailable", type));
@@ -773,7 +828,9 @@ export class NativeClient {
         this.pending.delete(id);
         debugError("native", "request-failed", error, { ...details, durationMs: performance.now() - began });
         rejectRequest(new NativeRequestError("send-failed", type, { cause: error }));
+        return;
       }
+      onRequested?.();
     });
   }
 
@@ -794,6 +851,10 @@ export class NativeClient {
       if (pending.timer !== null) window.clearTimeout(pending.timer);
       const failure = requestFailedResponseSchema.safeParse(value);
       if (failure.success) {
+        if (failure.data.code === "source-canceled") {
+          pending.reject(new DOMException("Source selection canceled", "NotAllowedError"));
+          return;
+        }
         pending.reject(new NativeRequestError("rejected", pending.operation, { cause: { code: failure.data.code } }));
         return;
       }

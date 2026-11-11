@@ -21,8 +21,9 @@
 - Browser relay can keep screen audio in the same persistent `MediaStream` while
   source tracks are added, removed, or replaced. It does not need a Web Audio
   mix/resample graph or second clock.
-- Viewer play, mute, volume, and autoplay recovery belong to the native media
-  element and do not change sender or room state.
+- Viewer play, mute, volume, and autoplay recovery remain local under the
+  [playback owner](../standards/presentation-lifecycle.md#playback-ownership)
+  and do not change sender or room state.
 
 ## RED Tradeoff
 
@@ -106,7 +107,7 @@ Two controls constrain the replacement design:
   live bitrate changes. This does not diagnose any field interruption or change
   the average bitrate controls, stereo format or route model.
 
-The [media extension proposal](./native-client-media.md#audio-and-ui-proposal)
+The [numeric audio rationale](./native-client-media.md#numeric-audio-and-ui-rationale)
 owns the UI and contract rationale. The candidate enforces a Browser sender's
 negotiated Opus limit, and admits unchanged Native/SFU forwarding only when the
 receiver's declared limit accommodates the full shared format. A codec-valid

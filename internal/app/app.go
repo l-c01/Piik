@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,48 +13,39 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/TNTcraftHIM/Piik/internal/app/buildinfo"
 	appconfig "github.com/TNTcraftHIM/Piik/internal/app/config"
+	"github.com/TNTcraftHIM/Piik/internal/app/failure"
 	"github.com/TNTcraftHIM/Piik/internal/app/lan"
 	"github.com/TNTcraftHIM/Piik/internal/app/launcher"
 	"github.com/TNTcraftHIM/Piik/internal/app/loopback"
+	"github.com/TNTcraftHIM/Piik/internal/app/mediaedge"
 	"github.com/TNTcraftHIM/Piik/internal/app/nativeaudio"
 	"github.com/TNTcraftHIM/Piik/internal/app/nativecapture"
 	"github.com/TNTcraftHIM/Piik/internal/app/nativecontrol"
 	"github.com/TNTcraftHIM/Piik/internal/app/publictunnel"
+	"github.com/TNTcraftHIM/Piik/internal/app/remoteinput"
 	"github.com/TNTcraftHIM/Piik/internal/diagnostics"
 	serverapp "github.com/TNTcraftHIM/Piik/internal/server/app"
 	serverconfig "github.com/TNTcraftHIM/Piik/internal/server/config"
 	"github.com/TNTcraftHIM/Piik/internal/server/protocol"
 	"github.com/TNTcraftHIM/Piik/internal/server/webassets"
-	"golang.org/x/mod/semver"
+	"github.com/TNTcraftHIM/Piik/internal/tlsconfig"
 )
 
 const (
-	DefaultLocalPort       = 8787
-	publicSTUNURL          = "stun:stun.cloudflare.com:3478"
-	publicFallbackSTUNURLA = "stun:stun.miwifi.com:3478"
-	publicFallbackSTUNURLB = "stun:stun.chat.bilibili.com:3478"
+	DefaultLocalPort = 8787
 	// localShutdownTimeout bounds the ordered Local stop. The packaged smoke
 	// allows 10 s between the stop request and the exit, so it stays well
 	// inside that budget.
 	localShutdownTimeout = 5 * time.Second
 )
-
-var BuildVersion = "development"
-var BuildRevision = "development"
-
-func buildVersion() string {
-	version := strings.TrimSpace(BuildVersion)
-	if version != "" && semver.Canonical(version) == version && semver.Prerelease(version) == "" {
-		return version
-	}
-	return "development"
-}
 
 type Options struct {
 	Site           string
@@ -93,9 +85,9 @@ func Run(ctx context.Context, options Options) (returnedErr error) {
 		var err error
 		recorder, err = openDiagnostics(options.LogDir)
 		if err != nil {
-			return fmt.Errorf("Piik App diagnostics are unavailable: %w", err)
+			return errors.Join(failure.Diagnostics, fmt.Errorf("Piik App diagnostics are unavailable: %w", err))
 		}
-		recorder.Context("build", map[string]any{"version": buildVersion(), "revision": BuildRevision})
+		recorder.Context("build", map[string]any{"version": buildinfo.Version(), "revision": buildinfo.Revision})
 		previous, previousWriter, previousFlags := slog.Default(), log.Writer(), log.Flags()
 		var dependencyLog *diagnostics.LineWriter
 		restoreLogger = func() {
@@ -118,10 +110,10 @@ func Run(ctx context.Context, options Options) (returnedErr error) {
 			return err
 		}
 	}
-	slog.Debug("piik-client", "event", "start", "version", buildVersion(), "revision", BuildRevision)
+	slog.Debug("piik-client", "event", "start", "version", buildinfo.Version(), "revision", buildinfo.Revision)
 	options.console.show(consoleView{state: "starting"})
 	if err := validateMode(options); err != nil {
-		return err
+		return errors.Join(failure.Configuration, err)
 	}
 	if options.Port == 0 {
 		options.Port = DefaultLocalPort
@@ -131,24 +123,32 @@ func Run(ctx context.Context, options Options) (returnedErr error) {
 		var err error
 		configPath, err = appconfig.DefaultPath()
 		if err != nil {
-			return fmt.Errorf("Piik App configuration is unavailable: %w", err)
+			return errors.Join(failure.Configuration, fmt.Errorf("Piik App configuration is unavailable: %w", err))
 		}
 	}
 	config, err := appconfig.LoadOrCreate(configPath)
 	if err != nil {
-		return fmt.Errorf("Piik App configuration is unavailable: %w", err)
+		return errors.Join(failure.Configuration, fmt.Errorf("Piik App configuration is unavailable: %w", err))
 	}
 	config, err = applyMode(config, options)
 	if err != nil {
-		return err
+		return errors.Join(failure.Configuration, err)
 	}
 	slog.Debug("piik-client", "event", "configuration", "siteConfigured", config.Site != "", "localAccessProtected", config.LocalAccessPassword != "")
 	if options.SiteSet {
 		if err = appconfig.Save(configPath, config); err != nil {
-			return fmt.Errorf("Piik App configuration is unavailable: %w", err)
+			return errors.Join(failure.Configuration, fmt.Errorf("Piik App configuration is unavailable: %w", err))
 		}
 	}
 	nativeMedia := discoverNativeMedia(ctx, options.CaptureProcess)
+	input, inputErr := remoteinput.New(ctx, nativeMedia.capture.RemoteInput)
+	if inputErr != nil {
+		slog.Warn("Remote control is unavailable", "reason", inputErr)
+	}
+	defer input.Close()
+	nativeMedia.capabilities.RemoteInput = input != nil
+	nativeMedia.capabilities.RemoteCoPlay = input != nil
+	nativeMedia.capabilities.RemoteStopShortcut = input.SupportsStopShortcut()
 	recordContext := func(selected Options, config appconfig.Config) {
 		if recorder == nil {
 			return
@@ -158,6 +158,11 @@ func Run(ctx context.Context, options Options) (returnedErr error) {
 			"localAccessProtected": config.LocalAccessPassword != ""})
 		recorder.Context("capture", nativeMedia.capture)
 		recorder.Binary("captureExecutable", nativeMedia.captureProcess)
+		options.console.send(consoleDebug{logPath: recorder.LogPath(), export: func() (string, error) {
+			snapshot := input.Diagnostics()
+			recorder.Context("remoteInput", snapshot)
+			return recorder.Export()
+		}})
 		slog.Debug("piik-client", "event", "native-capabilities",
 			"video", nativeMedia.capabilities.Video, "processAudio", nativeMedia.capabilities.ProcessAudio,
 			"systemAudio", nativeMedia.capabilities.SystemAudio, "hardwareH264", nativeMedia.capabilities.HardwareH264,
@@ -169,14 +174,14 @@ func Run(ctx context.Context, options Options) (returnedErr error) {
 		slog.Debug("piik-client", "event", "quality-preference-load-failed", diagnostics.Error(preferenceErr))
 	}
 	control, err := loopback.Start(ctx, loopback.Options{
-		AllowedOrigins:    allowedOrigins(config.Site, options.Port),
+		AllowedOrigins:    allowedOrigins(config.ApprovedSites(), options.Port),
 		NativeMedia:       nativeMedia.capabilities,
-		NewControl:        nativeMedia.controlFactory(),
+		NewControl:        nativeMedia.controlFactory(input),
 		Presentation:      options.console.setLanguage,
 		QualityPreference: qualityPreference,
 	})
 	if err != nil {
-		return fmt.Errorf("Piik App native control could not start: %w", err)
+		return errors.Join(failure.NativeControl, fmt.Errorf("Piik App native control could not start: %w", err))
 	}
 	defer func() { returnedErr = errors.Join(returnedErr, control.Close()) }()
 	slog.Debug("piik-client", "event", "control-ready")
@@ -243,6 +248,10 @@ func runLauncher(
 	if err != nil {
 		slog.Debug("Could not restore the last launcher mode", diagnostics.Error(err))
 	}
+	startupSite, err := launcher.LoadStartupSite(configPath, config.ApprovedSites()...)
+	if err != nil {
+		slog.Debug("Could not restore the startup Site", diagnostics.Error(err))
+	}
 	// Site approval and room startup mutate separate fields of one config.
 	// Serialize persistence and publish only the complete successfully saved value.
 	var configMu sync.Mutex
@@ -256,7 +265,7 @@ func runLauncher(
 			return config, err
 		}
 		config = next
-		err := control.SetAllowedOrigins(append(allowedOrigins(config.Site, initialOptions.Port), launcherOrigin))
+		err := control.SetAllowedOrigins(append(allowedOrigins(config.ApprovedSites(), initialOptions.Port), launcherOrigin))
 		return config, err
 	}
 	launch, err := launcher.Start(
@@ -264,12 +273,27 @@ func runLauncher(
 		webassets.FS(),
 		launcher.Options{
 			DefaultMode: mode,
-			Site:        config.Site, Version: buildVersion(), Revision: BuildRevision,
+			StartupSite: startupSite,
+			SaveStartupSite: func(site string) error {
+				return launcher.SaveStartupSite(configPath, site)
+			},
+			Sites: config.ApprovedSites(), Version: buildinfo.Version(), Revision: buildinfo.Revision,
+			ControlPort:         control.Endpoint().Port,
 			LocalAccessPassword: config.LocalAccessPassword,
 			Debug:               options.Debug, LANAddress: options.LANAddress,
-			ChangeSite: func(site string) (string, error) {
-				current, err := updateConfig(func(next *appconfig.Config) { next.Site = site })
-				return current.Site, err
+			ChangeSite: func(site string, allowed bool) ([]string, error) {
+				current, err := updateConfig(func(next *appconfig.Config) {
+					sites := next.ApprovedSites()
+					if allowed {
+						if !slices.Contains(sites, site) {
+							sites = append(sites, site)
+						}
+					} else {
+						sites = slices.DeleteFunc(sites, func(value string) bool { return value == site })
+					}
+					next.SetApprovedSites(sites)
+				})
+				return current.ApprovedSites(), err
 			},
 			EnableDebug: func() error {
 				configMu.Lock()
@@ -281,128 +305,129 @@ func runLauncher(
 		},
 	)
 	if err != nil {
-		return err
+		return errors.Join(failure.Launcher, err)
 	}
 	defer func() { returnedErr = errors.Join(returnedErr, launch.Close()) }()
 	control.SetConnectURL(launch.URL())
 	defer control.SetConnectURL("")
+	// Launcher entry lives with the resident App, independently of room views.
+	options.console.send(consoleLauncher(launch.URL()))
+	defer options.console.send(consoleLauncher(""))
 	launchAddress, err := url.Parse(launch.URL())
 	if err != nil {
-		return err
+		return errors.Join(failure.Launcher, err)
 	}
 	configMu.Lock()
 	launcherOrigin = launchAddress.Scheme + "://" + launchAddress.Host
-	err = control.SetAllowedOrigins(append(allowedOrigins(config.Site, options.Port), launcherOrigin))
+	err = control.SetAllowedOrigins(append(allowedOrigins(config.ApprovedSites(), options.Port), launcherOrigin))
 	configMu.Unlock()
 	if err != nil {
-		return err
+		return errors.Join(failure.NativeControl, err)
 	}
-	if !automatic {
+	if !automatic && startupSite == "" {
 		options.console.show(consoleView{state: "setup", entry: launch.URL()})
 		options.console.openBrowser(launch.URL())
 	} else if initialConfig.Site != "" && !options.Local && !options.Link {
-		// --site is still an explicit approval shortcut. It supplies native
-		// capabilities immediately; the launcher can start a Local room later.
-		openSite(initialConfig.Site, options)
+		// A starred Site changes only the opening page. --site also remains an
+		// explicit approval shortcut; the launcher can start a Local room later.
+		site := initialConfig.Site
+		if !automatic {
+			site = startupSite
+		}
+		openSite(site, options, control.Endpoint().Port)
 	}
-	// An interactive room is a child of the resident App. Its failure must not
-	// retire an unrelated Site's native sessions or its approval page. Explicit
-	// CLI launches still return their outcome to the caller. Call only after the
-	// room has retired, so neither approval nor process exit depends on its work.
-	finishRoom := func(roomErr error) error {
+	// The resident App outlives a failed interactive room. Retry only after the
+	// previous runtime has joined, leaving unrelated Site/native sessions intact.
+	runRoom := func(selection launcher.Selection) error {
+		options := initialOptions
+		if selection.Language != "" {
+			options.console.setLanguage(selection.Language)
+		}
+		if err := launcher.SaveMode(configPath, selection.Mode); err != nil {
+			slog.Debug("Could not save the launcher mode", diagnostics.Error(err))
+		}
+		options.Local = selection.Mode == launcher.ModeLocal
+		options.Link = selection.Mode == launcher.ModeLink
+		options.Debug = options.Debug || selection.Debug
+		if selection.LANAddress != nil {
+			options.LANAddress = *selection.LANAddress
+		}
+		selectedConfig, err := updateConfig(func(next *appconfig.Config) {
+			next.LocalAccessPassword = selection.LocalAccessPassword
+		})
+		if err != nil {
+			err = errors.Join(failure.Configuration, fmt.Errorf("Piik App configuration could not be saved: %w", err))
+			return err
+		}
+		if err = configureDiagnostics(&options, selectedConfig); err != nil {
+			return err
+		}
+		if !directRoom {
+			options.DisableBrowser = true
+		}
+		ready := make(chan string, 1)
+		onReady := options.Ready
+		options.Ready = func(target string) {
+			if onReady != nil {
+				onReady(target)
+			}
+			ready <- target
+		}
+		runtimeContext, cancelRuntime := context.WithCancel(ctx)
+		runtimeDone := make(chan struct{})
+		var runtimeErr error
+		go func() {
+			runtimeErr = runLocal(runtimeContext, options, selectedConfig, control)
+			close(runtimeDone)
+		}()
+		var exitErr error
+		select {
+		case target := <-ready:
+			launch.SetResult(target, nil)
+			select {
+			case <-runtimeDone:
+			case exitErr = <-launch.Done():
+			case <-ctx.Done():
+			}
+		case <-runtimeDone:
+		case <-ctx.Done():
+			launch.SetResult("", ctx.Err())
+		}
+		cancelRuntime()
+		<-runtimeDone
+		return errors.Join(exitErr, runtimeErr)
+	}
+	var roomErr error
+	for {
+		var selection launcher.Selection
+		if directRoom {
+			selection = launcher.Selection{Mode: launcher.ModeLocal, LocalAccessPassword: initialConfig.LocalAccessPassword}
+			if initialOptions.Link {
+				selection.Mode = launcher.ModeLink
+			}
+			launch.Begin()
+		} else {
+			select {
+			case selection = <-launch.Selection():
+			case <-ctx.Done():
+				return roomErr
+			case err := <-control.Done():
+				return errors.Join(roomErr, err)
+			case err := <-launch.Done():
+				if err != nil {
+					return errors.Join(roomErr, failure.Launcher, fmt.Errorf("Piik App launcher stopped unexpectedly: %w", err))
+				}
+				return roomErr
+			}
+		}
+		roomErr = runRoom(selection)
 		if directRoom || roomErr == nil || ctx.Err() != nil {
 			return roomErr
 		}
 		launch.SetResult("", roomErr)
-		options.console.show(consoleView{state: "setup", entry: launch.URL(), problem: diagnostics.SafeText(roomErr.Error())})
+		initialOptions.console.show(consoleView{state: "setup", entry: launch.URL(), problem: roomErr})
 		slog.Debug("piik-client", "event", "local-room-stopped", diagnostics.Error(roomErr))
-		select {
-		case <-ctx.Done():
-		case err := <-control.Done():
-			roomErr = errors.Join(roomErr, err)
-		case err := <-launch.Done():
-			roomErr = errors.Join(roomErr, err)
-		}
-		return roomErr
 	}
-
-	var selection launcher.Selection
-	if directRoom {
-		selection = launcher.Selection{Mode: launcher.ModeLocal, LocalAccessPassword: initialConfig.LocalAccessPassword}
-		if options.Link {
-			selection.Mode = launcher.ModeLink
-		}
-		launch.Begin()
-	} else {
-		select {
-		case selection = <-launch.Selection():
-		case <-ctx.Done():
-			return nil
-		case err = <-control.Done():
-			return err
-		case err = <-launch.Done():
-			if err != nil {
-				return fmt.Errorf("Piik App launcher stopped unexpectedly: %w", err)
-			}
-			return nil
-		}
-	}
-	if selection.Language != "" {
-		options.console.setLanguage(selection.Language)
-	}
-	if err := launcher.SaveMode(configPath, selection.Mode); err != nil {
-		slog.Debug("Could not save the launcher mode", diagnostics.Error(err))
-	}
-	options.Local = selection.Mode == launcher.ModeLocal
-	options.Link = selection.Mode == launcher.ModeLink
-	options.Debug = options.Debug || selection.Debug
-	if selection.LANAddress != nil {
-		options.LANAddress = *selection.LANAddress
-	}
-	selectedConfig, err := updateConfig(func(next *appconfig.Config) {
-		next.LocalAccessPassword = selection.LocalAccessPassword
-	})
-	if err != nil {
-		err = fmt.Errorf("Piik App configuration could not be saved: %w", err)
-		return finishRoom(err)
-	}
-	if err = configureDiagnostics(&options, selectedConfig); err != nil {
-		return finishRoom(err)
-	}
-	if !directRoom {
-		options.DisableBrowser = true
-	}
-	ready := make(chan string, 1)
-	onReady := options.Ready
-	options.Ready = func(target string) {
-		if onReady != nil {
-			onReady(target)
-		}
-		ready <- target
-	}
-	runtimeContext, cancelRuntime := context.WithCancel(ctx)
-	runtimeDone := make(chan struct{})
-	var runtimeErr error
-	go func() {
-		runtimeErr = runLocal(runtimeContext, options, selectedConfig, control)
-		close(runtimeDone)
-	}()
-	var exitErr error
-	select {
-	case target := <-ready:
-		launch.SetResult(target, nil)
-		select {
-		case <-runtimeDone:
-		case exitErr = <-launch.Done():
-		case <-ctx.Done():
-		}
-	case <-runtimeDone:
-	case <-ctx.Done():
-		launch.SetResult("", ctx.Err())
-	}
-	cancelRuntime()
-	<-runtimeDone
-	return finishRoom(errors.Join(exitErr, runtimeErr))
 }
 
 func applyMode(config appconfig.Config, options Options) (appconfig.Config, error) {
@@ -410,11 +435,12 @@ func applyMode(config appconfig.Config, options Options) (appconfig.Config, erro
 		return appconfig.Config{}, errors.New("choose either --site or --local")
 	}
 	if options.SiteSet {
-		var err error
-		config.Site, err = appconfig.NormalizeSite(options.Site)
-		if err != nil || config.Site == "" {
+		site, err := appconfig.NormalizeSite(options.Site)
+		if err != nil || site == "" {
 			return appconfig.Config{}, errors.New("Piik Site must be an HTTP or HTTPS origin")
 		}
+		sites, _ := appconfig.NormalizeSites(append([]string{site}, config.ApprovedSites()...))
+		config.SetApprovedSites(sites)
 	}
 	return config, nil
 }
@@ -440,13 +466,13 @@ func openDiagnostics(directory string) (*diagnostics.Recorder, error) {
 		directory = strings.TrimSpace(os.Getenv("PIIK_LOG_DIR"))
 	}
 	if directory != "" {
-		return diagnostics.Open(directory, "client", BuildRevision)
+		return diagnostics.Open(directory, "client", buildinfo.Revision)
 	}
 	executable, err := os.Executable()
 	if err != nil {
 		return nil, err
 	}
-	recorder, err := diagnostics.Open(filepath.Join(filepath.Dir(executable), "logs"), "client", BuildRevision)
+	recorder, err := diagnostics.Open(filepath.Join(filepath.Dir(executable), "logs"), "client", buildinfo.Revision)
 	if err == nil || !errors.Is(err, os.ErrPermission) && !errors.Is(err, syscall.EROFS) {
 		return recorder, err
 	}
@@ -454,12 +480,12 @@ func openDiagnostics(directory string) (*diagnostics.Recorder, error) {
 	if cacheErr != nil {
 		return nil, errors.Join(err, cacheErr)
 	}
-	return diagnostics.Open(filepath.Join(cache, "Piik", "logs"), "client", BuildRevision)
+	return diagnostics.Open(filepath.Join(cache, "Piik", "logs"), "client", buildinfo.Revision)
 }
 
-func openSite(site string, options Options) {
+func openSite(site string, options Options, controlPort int) {
 	slog.Debug("piik-client", "event", "mode", "mode", "site")
-	targetURL := launchURL(site)
+	targetURL := launcher.EntryURL(site, controlPort)
 	view := consoleView{mode: "site", state: "ready", entry: targetURL}
 	options.console.show(view)
 	if options.console.machine {
@@ -477,19 +503,28 @@ func openSite(site string, options Options) {
 func runLocal(ctx context.Context, options Options, config appconfig.Config,
 	control *loopback.Server,
 ) (returnedErr error) {
+	stunURLs, natPredictionStunURLs, err := localSTUNURLs(options.Link)
+	if err != nil {
+		return errors.Join(failure.Configuration, err)
+	}
 	view := consoleView{mode: "local", state: "starting", protected: config.LocalAccessPassword != ""}
 	if options.Link {
 		view.mode = "link"
 	}
 	slog.Debug("piik-client", "event", "mode", "mode", view.mode)
 	options.console.show(view)
-	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4zero, Port: options.Port})
-	if err != nil {
-		return fmt.Errorf("local server port is unavailable: %w", err)
+	bindAddress := net.IPv4zero
+	if !options.Link {
+		bindAddress = net.IPv4(127, 0, 0, 1)
 	}
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: bindAddress, Port: options.Port})
+	if err != nil {
+		return errors.Join(failure.LocalPort, fmt.Errorf("local server port is unavailable: %w", err))
+	}
+	listeners := []net.Listener{listener}
 	defer func() {
-		if listener != nil {
-			_ = listener.Close()
+		for _, owned := range listeners {
+			_ = owned.Close()
 		}
 	}()
 	addresses, lanErr := lan.Addresses()
@@ -501,7 +536,19 @@ func runLocal(ctx context.Context, options Options, config appconfig.Config,
 	// addresses as allowed local origins but never block link startup on LAN
 	// selection (multi-interface hosts may not have one obvious address).
 	if lanErr != nil && !options.Link {
-		return lanErr
+		return errors.Join(failure.LocalNetwork, lanErr)
+	}
+	if !options.Link {
+		configuration, err := tlsconfig.SelfSigned(selectedAddress)
+		if err != nil {
+			return errors.Join(failure.LocalServer, fmt.Errorf("local HTTPS certificate could not be created: %w", err))
+		}
+		secureListener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.ParseIP(selectedAddress), Port: options.Port})
+		if err != nil {
+			return errors.Join(failure.LocalPort, fmt.Errorf("local HTTPS port is unavailable: %w", err))
+		}
+		listeners = append(listeners, tls.NewListener(secureListener, configuration))
+		view.certificate = tlsconfig.Fingerprint(configuration)
 	}
 	var tunnel *publictunnel.Process
 	publicOrigin := ""
@@ -510,6 +557,7 @@ func runLocal(ctx context.Context, options Options, config appconfig.Config,
 			ctx,
 			tunnelExecutable(options.TunnelProcess),
 			fmt.Sprintf("http://127.0.0.1:%d", options.Port),
+			"",
 		)
 		if err != nil {
 			// Only the caller's clean cancellation is a normal stopped outcome.
@@ -524,7 +572,6 @@ func runLocal(ctx context.Context, options Options, config appconfig.Config,
 		slog.Debug("piik-client", "event", "public-link-ready")
 	}
 
-	stunURLs, natPredictionStunURLs := localSTUNURLs(options.Link)
 	localConfig, err := serverconfig.Local(serverconfig.LocalOptions{
 		Port:                  options.Port,
 		PublicAddress:         selectedAddress,
@@ -535,25 +582,29 @@ func runLocal(ctx context.Context, options Options, config appconfig.Config,
 		NATPredictionSTUNURLs: natPredictionStunURLs,
 	})
 	if err != nil {
-		return err
+		return errors.Join(failure.Configuration, err)
 	}
 	logger := options.logger
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(options.console.logWriter(), nil))
 	}
 	localServer, err := serverapp.New(serverapp.Options{
-		Config:   localConfig,
-		Listener: listener,
-		Assets:   webassets.FS(),
-		Logger:   logger,
+		Config:    localConfig,
+		Listeners: listeners,
+		Assets:    webassets.FS(),
+		Logger:    logger,
 	})
 	if err != nil {
-		return err
+		return errors.Join(failure.LocalServer, err)
 	}
-	listener = nil // Ownership is now in the application's startup/shutdown path.
+	listeners = nil // Ownership is now in the application's startup/shutdown path.
 	defer func() { returnedErr = errors.Join(returnedErr, endLocalServer(localServer)) }()
 	if _, err = localServer.Listen(ctx); err != nil {
-		return err
+		var socketError *net.OpError
+		if errors.As(err, &socketError) && socketError.Op == "listen" {
+			return errors.Join(failure.LocalPort, err)
+		}
+		return errors.Join(failure.LocalServer, err)
 	}
 	slog.Debug("piik-client", "event", "local-server-ready", "port", options.Port, "publicLink", publicOrigin != "")
 
@@ -568,16 +619,18 @@ func runLocal(ctx context.Context, options Options, config appconfig.Config,
 		if publicOrigin != "" {
 			fmt.Printf("Public invitation origin: %s\n", publicOrigin)
 		} else {
-			fmt.Printf("LAN invitation origin: http://%s:%d\n", selectedAddress, options.Port)
+			fmt.Printf("LAN invitation origin: %s\n", serverconfig.Origin(localConfig.PublicBaseURL))
+			fmt.Printf("LAN certificate SHA-256: %s\n", view.certificate)
 		}
 	}
-	launchURL := launchURLWithLocalAccess(
+	launchURL := launcher.LocalEntryURL(
 		fmt.Sprintf("http://127.0.0.1:%d/", options.Port),
 		config.LocalAccessPassword,
+		control.Endpoint().Port,
 	)
 	view.state, view.entry, view.invite = "ready", launchURL, publicOrigin
 	if view.invite == "" {
-		view.invite = fmt.Sprintf("http://%s:%d", selectedAddress, options.Port)
+		view.invite = serverconfig.Origin(localConfig.PublicBaseURL)
 	}
 	options.console.show(view)
 	if !options.DisableBrowser {
@@ -594,49 +647,19 @@ func runLocal(ctx context.Context, options Options, config appconfig.Config,
 	select {
 	case <-ctx.Done():
 		return nil
+	case err = <-localServer.Done():
+		return errors.Join(failure.LocalServer, err)
 	case err = <-control.Done():
 		if err != nil {
-			return fmt.Errorf("Piik App native control stopped unexpectedly: %w", err)
+			return errors.Join(failure.NativeControl, fmt.Errorf("Piik App native control stopped unexpectedly: %w", err))
 		}
 		return nil
 	case <-tunnelDone:
 		if ctx.Err() != nil {
 			return nil
 		}
-		return errors.New("public invitation link stopped; reopen Piik to create a new link")
+		return errors.Join(failure.TunnelStopped, errors.New("public invitation link stopped"))
 	}
-}
-
-func launchURL(raw string) string {
-	parsed, err := url.Parse(raw)
-	if err != nil {
-		return raw
-	}
-	fragment, err := url.ParseQuery(parsed.EscapedFragment())
-	if err != nil {
-		return raw
-	}
-	fragment.Set("piik-client", "1")
-	parsed.Fragment, parsed.RawFragment = "", ""
-	return parsed.String() + "#" + fragment.Encode()
-}
-
-func launchURLWithLocalAccess(raw, password string) string {
-	parsed, err := url.Parse(raw)
-	if err != nil {
-		return raw
-	}
-	fragment, err := url.ParseQuery(parsed.EscapedFragment())
-	if err != nil {
-		return launchURL(raw)
-	}
-	fragment.Del("client-access")
-	if password != "" {
-		fragment.Set("client-access", password)
-	}
-	fragment.Set("piik-client", "1")
-	parsed.Fragment, parsed.RawFragment = "", ""
-	return parsed.String() + "#" + fragment.Encode()
 }
 
 type nativeRuntime struct {
@@ -646,21 +669,18 @@ type nativeRuntime struct {
 	discoveryErr   error
 }
 
-func (runtime nativeRuntime) controlFactory() func() loopback.ControlSession {
+func (runtime nativeRuntime) controlFactory(input *remoteinput.Manager) func() loopback.ControlSession {
 	return func() loopback.ControlSession {
-		return nativecontrol.New(runtime.captureProcess, runtime.capture, true)
+		return nativecontrol.New(runtime.captureProcess, runtime.capture, true, input)
 	}
 }
 
-func allowedOrigins(site string, localPort int) []string {
+func allowedOrigins(sites []string, localPort int) []string {
 	origins := []string{
 		fmt.Sprintf("http://localhost:%d", localPort),
 		fmt.Sprintf("http://127.0.0.1:%d", localPort),
 	}
-	if site = strings.TrimSpace(site); site != "" {
-		origins = append(origins, site)
-	}
-	return origins
+	return append(origins, sites...)
 }
 
 func discoverNativeMedia(ctx context.Context, configuredPath string) nativeRuntime {
@@ -671,7 +691,7 @@ func discoverNativeMedia(ctx context.Context, configuredPath string) nativeRunti
 	capabilities, err := nativecapture.Discover(ctx, path)
 	if err != nil {
 		return nativeRuntime{captureProcess: path, discoveryErr: err,
-			capabilities: loopback.NativeMediaCapabilities{ReceiverReuse: true}}
+			capabilities: loopback.NativeMediaCapabilities{ReceiverReuse: true, MaxRelayChildren: mediaedge.MaxRelayChildren}}
 	}
 	summary := capabilities.Summary()
 	return nativeRuntime{
@@ -687,11 +707,14 @@ func discoverNativeMedia(ctx context.Context, configuredPath string) nativeRunti
 			MaxVideoBitrate:              nativecapture.MaxVideoBitrate,
 			MaxAudioBitrate:              nativeaudio.MaxSendBitrate,
 			ReceiverReuse:                true,
+			MaxRelayChildren:             mediaedge.MaxRelayChildren,
 			Video:                        summary.Video,
 			CaptureBorderControl:         summary.CaptureBorderControl,
 			Microphone:                   summary.Microphone,
+			ShareVolume:                  true,
 			ProcessAudio:                 summary.ProcessAudio,
 			ProcessAudioExclusion:        summary.ProcessAudioExclusion,
+			CaptureFailureDetails:        true,
 			SystemAudio:                  summary.SystemAudio,
 			HardwareH264:                 summary.HardwareH264,
 			SoftwareVP8:                  summary.SoftwareVP8,
@@ -699,18 +722,17 @@ func discoverNativeMedia(ctx context.Context, configuredPath string) nativeRunti
 	}
 }
 
-// localSTUNURLs is the Local room authority's ICE configuration. Only --link
-// has a public path, so only --link configures public STUN and the bounded NAT
-// prediction survey. Native edges receive ICE configuration from that authority;
+// localSTUNURLs supplies public-link discovery. Pure LAN discovery is composed
+// by serverconfig.Local on the selected interface. Only --link configures public
+// STUN and the bounded NAT prediction survey. Native edges use that authority;
 // serverconfig.Local deliberately does not inherit Hosted environment settings.
-// All three destinations also serve ordinary discovery: disabling prediction
-// must not make public-link ICE depend on a single STUN operator.
-func localSTUNURLs(link bool) (stunURLs []string, natPredictionSTUNURLs []string) {
+// An explicit App override replaces every public destination, including the
+// survey pair. With fewer than three servers only ordinary ICE is available.
+func localSTUNURLs(link bool) (stunURLs []string, natPredictionSTUNURLs []string, err error) {
 	if !link {
-		return nil, nil
+		return nil, nil, nil
 	}
-	return []string{publicSTUNURL, publicFallbackSTUNURLA, publicFallbackSTUNURLB},
-		[]string{publicFallbackSTUNURLA, publicFallbackSTUNURLB}
+	return appconfig.PublicSTUNURLs(os.Getenv("PIIK_STUN_URLS"))
 }
 
 // endLocalServer is step 1 of the ADR-0010 item 12 unwind: every room ends,

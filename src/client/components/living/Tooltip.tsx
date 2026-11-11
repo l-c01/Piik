@@ -33,13 +33,13 @@ import { replaySvgAnimations } from "../../ui/animation";
 import { useSurfaceDocument } from "../../ui/panel-window";
 import { comicStyle, getComicPresentation, type ComicTone, type ComicMotion } from "./comic-presentation";
 
-const LONG_PRESS_MS = 500;
+export const LONG_PRESS_MS = 500;
 const TOUCH_HIDE_MS = 1500;
 const PANEL_EXIT_MS = 160;
-const HOVER_ENTER_MS = 500;
+export const HOVER_ENTER_MS = 500;
 // Minimum clearance the re-picked alignment keeps to each viewport edge.
 const EDGE_MARGIN = 8;
-const HOVER_EXIT_GRACE_MS = 160;
+export const HOVER_EXIT_GRACE_MS = 160;
 // Paper panel before its mounted content is measured.
 const FALLBACK_PANEL_HEIGHT = 96;
 
@@ -60,6 +60,7 @@ export function Tooltip({
   place = "above",
   align = "center",
   toggleOnClick = false,
+  autoOpen = false,
   disabled = false,
   overflow,
   children,
@@ -73,6 +74,8 @@ export function Tooltip({
   align?: Align;
   /** For help-only buttons; action controls keep click and touch long-press. */
   toggleOnClick?: boolean;
+  /** Reveal new guidance once, retaining ordinary dismissal and focus. */
+  autoOpen?: boolean;
   /** Suppress guidance while the control's own disclosure is open. */
   disabled?: boolean;
   children: ReactNode;
@@ -100,7 +103,7 @@ export function Tooltip({
   // long-press from a mouse right-click without reading vendor event fields.
   const touchGesture = useRef(false);
   const enabled = !disabled && (kind !== undefined || overflowing);
-  const caption = [overflowing ? overflow?.text : undefined, text].filter(Boolean).join(" · ") || undefined;
+  const caption = [overflowing ? overflow?.text : undefined, text].filter(Boolean).join("\n") || undefined;
   const interactionOpen = enabled && (hoverOpen || focusOpen || pressOpen);
   const trigger = isValidElement<{
       disabled?: boolean;
@@ -112,34 +115,37 @@ export function Tooltip({
       title?: string;
     }>(children) ? children : null;
   const disabledTrigger = trigger?.props.disabled === true;
-  const rawDisabledTriggerLabel = disabledTrigger && trigger
+  const rawTriggerLabel = trigger
     ? trigger.props["aria-label"] ??
       trigger.props.label ??
       trigger.props.title
     : undefined;
-  const disabledTriggerLabel =
-    rawDisabledTriggerLabel && isCopyKey(rawDisabledTriggerLabel)
-      ? say(rawDisabledTriggerLabel)
-      : rawDisabledTriggerLabel;
+  const triggerLabel = rawTriggerLabel && isCopyKey(rawTriggerLabel) ? say(rawTriggerLabel) : rawTriggerLabel;
+  const disabledTriggerLabel = disabledTrigger ? triggerLabel : undefined;
   const focusableWrap = disabledTrigger || (overflowing && !kind && trigger?.type !== "button");
 
   useLayoutEffect(() => {
     const element = overflow ? wrapRef.current?.querySelector<HTMLElement>(overflow.selector) : null;
-    if (!element || !overflow) {
+    const view = element?.ownerDocument.defaultView;
+    if (!element || !overflow || !view) {
       setOverflowing(false);
       return;
     }
-    let disposed = false;
+    let disposed = false, frame = 0;
     const measure = () => {
       // SVG topology labels are shortened before rendering; HTML names use CSS.
       if (!disposed) setOverflowing(element.textContent !== overflow.text || element.scrollWidth > element.clientWidth);
     };
     measure();
-    const observer = new ResizeObserver(measure);
+    // A clipped label can change its focus wrapper; measure outside resize delivery.
+    const observer = new ResizeObserver(() => {
+      view.cancelAnimationFrame(frame);
+      frame = view.requestAnimationFrame(measure);
+    });
     observer.observe(element);
     // Font loading can change scrollWidth without changing the clipped box.
     void element.ownerDocument.fonts?.ready.then(measure);
-    return () => { disposed = true; observer.disconnect(); };
+    return () => { disposed = true; observer.disconnect(); view.cancelAnimationFrame(frame); };
   }, [overflow?.selector, overflow?.text, trigger?.type, trigger?.key, ownerDocument]);
 
   useLayoutEffect(() => {
@@ -184,14 +190,22 @@ export function Tooltip({
     const right = x + vw, bottom = y + vh;
     tipRef.current?.style.setProperty("--tooltip-max-width", `${Math.max(0, vw - EDGE_MARGIN * 2)}px`);
     tipRef.current?.style.setProperty("--tooltip-max-height", `${Math.max(0, vh - EDGE_MARGIN * 2)}px`);
-    const rect = wrap.getBoundingClientRect();
+    // Grid/flex layouts may stretch the interaction wrapper beyond its control.
+    // Aim at the visible trigger rather than the wrapper's unused space.
+    const rect = (wrap.firstElementChild ?? wrap).getBoundingClientRect();
+    // Popovers and fullscreen present a separate subtree. Their DOM ancestors
+    // outside that surface retain page geometry and cannot place its hints.
+    const surface = wrap.closest<HTMLElement>("[popover], :fullscreen");
+    const insideSurface = (element: HTMLElement | null) => element && (!surface || surface.contains(element)) ? element : null;
     // A wrapped control row remains one working area, including on narrow screens.
-    const controlBar = wrap.closest<HTMLElement>(".lr-playback, .lr-source-picker-options, .lr-host-share-controls");
-    const playback = controlBar?.classList.contains("lr-playback");
+    const controlBar = insideSurface(wrap.closest<HTMLElement>(".lr-playback, .lr-source-picker-options, .lr-host-share-controls"));
+    const playback = Boolean(controlBar?.closest(".lr-playback"));
     const avoid = controlBar?.getBoundingClientRect() ?? rect;
-    const player = wrap.closest<HTMLElement>(".lr-tv-screen")?.getBoundingClientRect();
+    const screen = insideSurface(wrap.closest<HTMLElement>(".lr-tv-screen"));
+    const player = screen?.getBoundingClientRect();
+    const mediaBoundary = insideSurface(wrap.closest<HTMLElement>(".lr-tv")) ?? screen;
     const below = playback
-      ? wrap.closest<HTMLElement>(".lr-tv")?.getBoundingClientRect().bottom ?? avoid.bottom
+      ? mediaBoundary?.getBoundingClientRect().bottom ?? avoid.bottom
       : avoid.bottom;
     const measured = panelMounted ? (tipRef.current?.offsetWidth ?? 0) : 0;
     const width = Math.max(0, Math.min(measured || 320, vw - EDGE_MARGIN * 2));
@@ -201,7 +215,7 @@ export function Tooltip({
       (panelMounted ? tipRef.current?.offsetHeight : 0) || FALLBACK_PANEL_HEIGHT;
     const fitsAbove = avoid.top - panelHeight - EDGE_MARGIN >= y + EDGE_MARGIN;
     const fitsBelow = !vh || below + panelHeight + EDGE_MARGIN <= bottom - EDGE_MARGIN;
-    const preferredPlace = wrap.closest(".lr-tv-chin, .lr-host-share-controls") ? "below" : place;
+    const preferredPlace = insideSurface(wrap.closest<HTMLElement>(".lr-tv-chin")) || controlBar?.classList.contains("lr-host-share-controls") ? "below" : place;
     let livePlace: Placement =
       preferredPlace === "above"
         ? fitsAbove || !fitsBelow
@@ -214,7 +228,7 @@ export function Tooltip({
     const sideTop = Math.max(y + EDGE_MARGIN, Math.min(centerY - panelHeight / 2, bottom - panelHeight - EDGE_MARGIN));
     const fitsSideVertically = sideTop >= y + EDGE_MARGIN && sideTop + panelHeight <= (bottom || Infinity) - EDGE_MARGIN;
     // Use empty side space only when the whole panel fits close to its control.
-    // Otherwise clear the entire playback bar, including its narrow second row.
+    // Otherwise clear the entire strip that owns this control.
     if (playback) {
       // The screen edge is the side boundary when available, so a side panel
       // never hangs over the picture while clearing the bar.
@@ -271,6 +285,12 @@ export function Tooltip({
   // the panel stays inside the viewport mid-open — no page-level clamps.
   const pickAlignRef = useRef(pickAlign);
   pickAlignRef.current = pickAlign;
+  useEffect(() => {
+    if (!autoOpen || !enabled) return;
+    mountPanel(true);
+    pickAlignRef.current();
+    setPressOpen(true);
+  }, [autoOpen, enabled, kind, text, ownerDocument]);
   useLayoutEffect(() => {
     const tip = tipRef.current;
     if (panelMounted) {
@@ -282,6 +302,21 @@ export function Tooltip({
       tip?.hidePopover?.();
     }
   }, [panelMounted, caption, kind]);
+  useLayoutEffect(() => {
+    if (!ownerDocument || !panelMounted) return;
+    const fullscreenChanged = () => {
+      const tip = tipRef.current;
+      if (!tip?.matches(":popover-open")) return;
+      const fullscreen = ownerDocument.fullscreenElement;
+      if (fullscreen && wrapRef.current && !fullscreen.contains(wrapRef.current)) { dismissPanel(); return; }
+      // An already-open popover otherwise remains below the new fullscreen root.
+      tip.hidePopover();
+      tip.showPopover();
+      pickAlignRef.current();
+    };
+    ownerDocument.addEventListener("fullscreenchange", fullscreenChanged);
+    return () => ownerDocument.removeEventListener("fullscreenchange", fullscreenChanged);
+  }, [ownerDocument, panelMounted]);
   useEffect(() => {
     const view = ownerDocument?.defaultView;
     if (!interactionOpen || !panelMounted || !view) return;
@@ -290,6 +325,13 @@ export function Tooltip({
       view.cancelAnimationFrame(frame);
       frame = view.requestAnimationFrame(() => pickAlignRef.current());
     };
+    // A parent popover places itself after opening, and movable panels update
+    // their inset without scrolling the page. Follow that owner's final layout.
+    const surface = wrapRef.current?.closest<HTMLElement>("[popover]");
+    const observer = new ResizeObserver(schedulePick);
+    for (const element of [wrapRef.current, wrapRef.current?.firstElementChild, tipRef.current, surface]) if (element) observer.observe(element);
+    const movement = new MutationObserver(schedulePick);
+    if (surface) movement.observe(surface, { attributes: true, attributeFilter: ["style"] });
     schedulePick();
     const viewport = view.visualViewport;
     viewport?.addEventListener("resize", schedulePick);
@@ -298,6 +340,8 @@ export function Tooltip({
     view.addEventListener("scroll", schedulePick, true);
     return () => {
       view.cancelAnimationFrame(frame);
+      observer.disconnect();
+      movement.disconnect();
       viewport?.removeEventListener("resize", schedulePick);
       viewport?.removeEventListener("scroll", schedulePick);
       view.removeEventListener("resize", schedulePick);
@@ -548,8 +592,9 @@ export function Tooltip({
       }) : children}
       <span ref={tipRef} id={tooltipId} popover="manual"
         data-tone={resolvedTone}
-        style={{ ...comicStyle(resolvedTone, resolvedMotion), "--comic-repeat": "infinite", left: position.left, top: position.top, "--tooltip-caret": `${position.caret}px` } as CSSProperties}
-        className={`lr-comic-tip${kind ? " has-comic" : ""}${caption !== undefined ? " is-text" : ""}${placeClass}`} role="tooltip" aria-hidden={!interactionOpen}>
+        style={{ ...comicStyle(resolvedTone), left: position.left, top: position.top, "--tooltip-caret": `${position.caret}px` } as CSSProperties}
+        className={`lr-comic-tip${kind ? " has-comic" : ""}${caption !== undefined ? " is-text" : ""}${placeClass}`}
+        role="tooltip" aria-label={caption ? undefined : triggerLabel} aria-hidden={!interactionOpen || (!caption && !triggerLabel)}>
         {panelMounted ? <span className="lr-comic-tip-content">
           {kind ? isHintKind(kind)
               ? <HintComic kind={kind} size={200} tone={resolvedTone} motion={resolvedMotion} />

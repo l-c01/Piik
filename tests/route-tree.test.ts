@@ -23,17 +23,17 @@ it("keeps participant identity and actual Viewer readiness in their descriptions
     }],
   }));
   const hostView = render("host");
-  expect(hostView).toContain('aria-label="Host name · Host · you"');
+  expect(hostView).toContain('aria-label="Host name, Host, you"');
   expect(hostView).toContain('class="lr-pawn-led" data-tone="busy"');
   const viewerView = render("viewer");
-  expect(viewerView).toContain('aria-label="Host name · Host"');
-  expect(viewerView).toContain('aria-label="Viewer name · you · Routing"');
+  expect(viewerView).toContain('aria-label="Host name, Host"');
+  expect(viewerView).toContain('aria-label="Viewer name, you, Routing"');
   expect(viewerView).not.toContain('class="lr-pawn-led"');
   expect(viewerView).toContain('is-waiting');
   setCopy({ vis: false });
   const textMode = render("viewer");
-  expect(textMode).toContain('aria-label="Host name · Host"');
-  expect(textMode).toContain('aria-label="Viewer name · you · Routing"');
+  expect(textMode).toContain('aria-label="Host name, Host"');
+  expect(textMode).toContain('aria-label="Viewer name, you, Routing"');
 });
 
 it.each([
@@ -44,8 +44,9 @@ it.each([
   const html = renderToStaticMarkup(createElement(Couch, {
     view: "host", host: { key: "host", name, you: true }, entries: [],
   }));
-  expect(html).toContain(`aria-label="${name} · ${self}"`);
-  expect(html).not.toContain(`${name} · ${name}`);
+  const comma = lang === "zh" ? "，" : ", ";
+  expect(html).toContain(`aria-label="${name}${comma}${self}"`);
+  expect(html).not.toContain(`${name}${comma}${name}`);
   expect(html).not.toMatch(/Offline|离线|has-comic|tabindex="0"/);
 });
 
@@ -145,7 +146,7 @@ describe("RouteTree", () => {
     ]);
 
     const html = renderToStaticMarkup(
-      createElement(RouteTree, {
+      createElement(RouteTree, { pictureActive: true,
         hostPeerId: host?.peerId ?? null,
         hostLabel: host?.label ?? "Host",
         viewers,
@@ -196,7 +197,7 @@ describe("RouteTree", () => {
     ]);
 
     const html = renderToStaticMarkup(
-      createElement(RouteTree, {
+      createElement(RouteTree, { pictureActive: true,
         hostPeerId: host?.peerId ?? null,
         hostLabel: host?.label ?? "Host",
         viewers,
@@ -243,7 +244,7 @@ describe("RouteTree", () => {
     setCopy({ lang: "en", vis: true });
 
     const html = renderToStaticMarkup(
-      createElement(RouteTree, {
+      createElement(RouteTree, { pictureActive: true,
         hostPeerId: host?.peerId ?? null,
         hostLabel: host?.label ?? "Host",
         viewers,
@@ -282,7 +283,7 @@ describe("RouteTree", () => {
     ]);
 
     const html = renderToStaticMarkup(
-      createElement(RouteTree, {
+      createElement(RouteTree, { pictureActive: true,
         hostPeerId: host?.peerId ?? null,
         hostLabel: host?.label ?? "Host",
         viewers,
@@ -300,7 +301,7 @@ describe("RouteTree", () => {
   it("uses the Host identity color in the topology", () => {
     const hostPeerId = "host-color-identity";
     const html = renderToStaticMarkup(
-      createElement(RouteTree, {
+      createElement(RouteTree, { pictureActive: true,
         hostPeerId,
         hostLabel: "Host",
         viewers: [],
@@ -330,7 +331,7 @@ describe("RouteTree", () => {
     ]);
 
     const html = renderToStaticMarkup(
-      createElement(RouteTree, {
+      createElement(RouteTree, { pictureActive: true,
         hostPeerId: host?.peerId ?? null,
         hostLabel: host?.label ?? "Host",
         viewers,
@@ -378,7 +379,7 @@ describe("RouteTree", () => {
     ]);
 
     const html = renderToStaticMarkup(
-      createElement(RouteTree, {
+      createElement(RouteTree, { pictureActive: true,
         hostPeerId: host?.peerId ?? null,
         hostLabel: host?.label ?? "Host",
         viewers,
@@ -423,7 +424,7 @@ describe("RouteTree", () => {
       },
     ]);
     const html = renderToStaticMarkup(
-      createElement(RouteTree, {
+      createElement(RouteTree, { pictureActive: true,
         hostPeerId: host?.peerId ?? null,
         hostLabel: host?.label ?? "Host",
         viewers,
@@ -434,13 +435,13 @@ describe("RouteTree", () => {
 
     expect(html.match(/class="lr-route-hit"/g)).toHaveLength(1);
     expect(html).toContain('<button class="lr-route-hit" type="button"');
-    expect(html).toContain('aria-label="Bob · 显示连接详情"');
-    expect(html).not.toContain('aria-label="Alice · 显示连接详情"');
+    expect(html).toContain('aria-label="Bob · 连接详情"');
+    expect(html).not.toContain('aria-label="Alice · 连接详情"');
   });
 
   it("keeps truncated Host, unselectable and pending names in visible tooltip targets", () => {
     const name = "这是一个需要完整查看而不是只能读省略号的参与者名字";
-    const html = renderToStaticMarkup(createElement(RouteTree, {
+    const html = renderToStaticMarkup(createElement(RouteTree, { pictureActive: true,
       hostPeerId: "host", hostLabel: `${name}房主`,
       viewers: labelParticipantSnapshot([
         { role: "viewer", peerId: "ready", displayName: `${name}观众`, upstream: { kind: "peer", peerId: "host" }, mediaReady: true },
@@ -454,7 +455,7 @@ describe("RouteTree", () => {
       // The hidden topology list retains every full identity before client
       // layout measures clipping; generic static spans must not be named.
       expect(html).toContain(`${name}${suffix}`);
-      if (index === 2) expect(targets[index]).toContain(`aria-label="${name}${suffix} · 显示连接详情"`);
+      if (index === 2) expect(targets[index]).toContain(`aria-label="${name}${suffix} · 连接详情"`);
       else expect(targets[index]).not.toContain("aria-label=");
       expect(targets[index]).toMatch(/class="lr-route-label lr-route-name[^>]*>[^<]*…<\/span>/);
       expect(targets[index]).toContain('popover="manual"');
@@ -487,7 +488,7 @@ describe("RouteTree", () => {
     ];
     const { host, viewers } = labelParticipantSnapshot(participants);
     const html = renderToStaticMarkup(
-      createElement(RouteTree, {
+      createElement(RouteTree, { pictureActive: true,
         hostPeerId: host?.peerId ?? null,
         hostLabel: host?.label ?? "Host",
         viewers,

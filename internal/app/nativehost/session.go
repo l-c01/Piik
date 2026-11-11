@@ -15,8 +15,10 @@ import (
 
 	"github.com/TNTcraftHIM/Piik/internal/app/mediaedge"
 	"github.com/TNTcraftHIM/Piik/internal/app/nativecapture"
+	"github.com/TNTcraftHIM/Piik/internal/app/remoteinput"
 	"github.com/TNTcraftHIM/Piik/internal/diagnostics"
 	"github.com/TNTcraftHIM/Piik/internal/media/encoded"
+	"github.com/TNTcraftHIM/Piik/internal/server/protocol"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -38,6 +40,7 @@ type CaptureState struct {
 	Height          uint32                        `json:"height,omitempty"`
 	FPS             uint32                        `json:"fps,omitempty"`
 	RestoreToken    string                        `json:"restoreToken,omitempty"`
+	RemoteInput     bool                          `json:"remoteInput,omitempty"`
 	Outputs         []nativecapture.OutputProfile `json:"outputs"`
 
 	unavailableLayers []int
@@ -64,6 +67,7 @@ type Event struct {
 type Options struct {
 	ShareID          string
 	CaptureProcess   string
+	Capture          CaptureProvider
 	Video            nativecapture.VideoOptions
 	Profile          QualityProfile
 	AudioEnabled     bool
@@ -72,27 +76,29 @@ type Options struct {
 	EdgeCapacity     int
 	BindAddress      string
 	PortMapping      bool
+	RemoteInput      *remoteinput.Manager
 	Events           func(context.Context, Event)
 }
 
 type Session struct {
-	shareID        string
-	captureProcess string
-	videoOptions   nativecapture.VideoOptions
-	profile        QualityProfile
-	edgeCapacity   int
-	stream         *nativecapture.Stream
-	audioStream    *nativecapture.Stream
-	engine         *mediaedge.Engine
-	source         *mediaedge.Source
-	audioSource    *mediaedge.AudioSource
-	mixer          *audioMix
-	events         func(context.Context, Event)
+	shareID      string
+	capture      CaptureProvider
+	videoOptions nativecapture.VideoOptions
+	profile      QualityProfile
+	edgeCapacity int
+	stream       CaptureStream
+	audioStream  CaptureStream
+	engine       *mediaedge.Engine
+	source       *mediaedge.Source
+	audioSource  *mediaedge.AudioSource
+	mixer        *audioMix
+	events       func(context.Context, Event)
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	done   chan error
-	ready  chan error
+	ctx         context.Context
+	cancel      context.CancelFunc
+	done        chan error
+	ready       chan error
+	videoActive chan struct{}
 
 	mu           sync.Mutex
 	updateMu     sync.Mutex
@@ -100,11 +106,13 @@ type Session struct {
 	publications map[publicationKey]*mediaedge.Publication
 
 	captureApplied     chan struct{}
+	captureChanged     chan struct{}
 	captureUnavailable []int
 
 	audioChanged chan struct{}
 	paused       bool
 	closed       bool
+	remoteInput  *remoteinput.Session
 }
 
 func Start(parent context.Context, options Options) (*Session, error) {
@@ -113,6 +121,9 @@ func Start(parent context.Context, options Options) (*Session, error) {
 	}
 	if options.ShareID == "" || len(options.ShareID) > 256 {
 		return nil, errors.New("native share identity is invalid")
+	}
+	if options.EdgeCapacity < 1 || options.EdgeCapacity > mediaedge.MaxRelayChildren {
+		return nil, errors.New("native share edge capacity is invalid")
 	}
 	if !options.Profile.Valid() || options.Video.Profile != options.Profile.Video {
 		return nil, errors.New("native share profile is invalid")
@@ -126,46 +137,94 @@ func Start(parent context.Context, options Options) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	options.Video.OutputGroups = options.EdgeCapacity
-	stream, err := nativecapture.StartVideo(parent, options.CaptureProcess, options.Video)
+	options.Video.OutputGroups = min(options.EdgeCapacity, nativecapture.MaxOutputGroups)
+	capture := options.Capture
+	if capture == nil {
+		capture = processCapture{options.CaptureProcess}
+	}
+	stream, err := capture.Video(parent, options.Video)
 	if err != nil {
 		_ = engine.Close()
 		return nil, err
 	}
-	var audioStream *nativecapture.Stream
-	if options.AudioEnabled {
-		var audioErr error
-		audioStream, audioErr = startAudioCapture(
-			parent,
-			options.CaptureProcess,
-			options.Video.Target,
-			options.ExcludeAudio,
-		)
-		if audioErr != nil {
-			slog.DebugContext(parent, "piik-client", "event", "capture-audio-unavailable", "share", diagnostics.ID(options.ShareID), diagnostics.Error(audioErr))
-		}
-	}
+	preparing := stream
+	defer func() { capturePreparationDone(preparing) }()
 	ctx, cancel := context.WithCancel(parent)
 	session := &Session{
 		shareID:        options.ShareID,
-		captureProcess: options.CaptureProcess,
+		capture:        capture,
 		videoOptions:   options.Video,
 		profile:        options.Profile,
 		edgeCapacity:   options.EdgeCapacity,
 		stream:         stream,
-		audioStream:    audioStream,
 		engine:         engine,
 		events:         options.Events,
 		ctx:            ctx,
 		cancel:         cancel,
 		done:           make(chan error, 1),
 		ready:          make(chan error, 1),
+		videoActive:    make(chan struct{}),
 		edges:          make(map[string]*mediaedge.Edge),
 		audioChanged:   make(chan struct{}, 1),
+		captureChanged: make(chan struct{}, 1),
+		remoteInput:    options.RemoteInput.NewSession(),
+	}
+	session.syncRemoteInputSource(nil)
+	// Drain video while the optional audio process initializes. Otherwise a full
+	// video pipe can stall the platform capture service that audio also needs.
+	videoDone := make(chan error, 1)
+	// Source audio may still be awaiting platform permission when video ends.
+	// Its context lives with video, including after a successful start.
+	audioCtx, cancelAudio := context.WithCancel(ctx)
+	go func() {
+		videoDone <- session.runVideo()
+		cancelAudio()
+	}()
+	var timeout <-chan time.Time
+	if options.Video.Target.Kind != "picker" {
+		timer := time.NewTimer(startTimeout)
+		defer timer.Stop()
+		timeout = timer.C
+	}
+	select {
+	case err = <-session.ready:
+	case <-timeout:
+		err = errors.New("native capture did not start in time")
+	case <-parent.Done():
+		err = parent.Err()
+	}
+	if err != nil {
+		cancel()
+		captureErr := stream.Close()
+		<-videoDone
+		session.retire()
+		return nil, errors.Join(err, captureErr)
+	}
+	// Legacy pages choose a fixed audio shape in the start response. Mixed audio
+	// already has a stable output, so its optional input can attach after return.
+	var audioStream CaptureStream
+	if options.AudioEnabled && !options.MicrophoneMixing {
+		var audioErr error
+		audioStream, audioErr = session.startSourceAudio(audioCtx, options.Video.Target, options.ExcludeAudio)
+		if audioErr != nil {
+			slog.DebugContext(ctx, "piik-client", "event", "capture-audio-unavailable", "share", diagnostics.ID(options.ShareID), diagnostics.Error(audioErr))
+		}
+		session.audioStream = audioStream
+	}
+	select {
+	case videoErr := <-videoDone:
+		cancel()
+		_ = stream.Close()
+		if audioStream != nil {
+			_ = audioStream.Close()
+		}
+		session.retire()
+		return nil, videoErr
+	default:
 	}
 	if audioStream != nil || options.MicrophoneMixing {
 		audioSource, audioErr := engine.NewAudioSource(
-			options.EdgeCapacity, options.Profile.AudioBitrate,
+			mediaedge.PhysicalSourceCapacity(options.EdgeCapacity), options.Profile.AudioBitrate,
 		)
 		if audioErr != nil {
 			slog.DebugContext(ctx, "piik-client", "event", "capture-audio-source-failed", "share", diagnostics.ID(options.ShareID), diagnostics.Error(audioErr))
@@ -182,34 +241,58 @@ func Start(parent context.Context, options Options) (*Session, error) {
 		if session.audioSource == nil {
 			cancel()
 			_ = stream.Close()
-			_ = engine.Close()
+			<-videoDone
+			session.retire()
 			return nil, errors.New("native mixed audio could not start")
 		}
 		session.mixer = &audioMix{ctx: ctx, output: session.audioSource, emit: session.emit, shareID: session.shareID, gain: 1}
 		session.mixer.setSource(audioStream)
 	}
-	go session.run()
-	var timeout <-chan time.Time
-	var timer *time.Timer
-	if options.Video.Target.Kind != "picker" {
-		timer = time.NewTimer(startTimeout)
-		timeout = timer.C
-		defer timer.Stop()
+	var audioStarting chan struct{}
+	if options.AudioEnabled && session.mixer != nil {
+		audioStarting = make(chan struct{})
+		preparing = nil // The input startup now owns the interactive preparation.
+		go func() {
+			defer close(audioStarting)
+			defer capturePreparationDone(stream)
+			// Waiting for the platform must not hold up a source or quality change.
+			// A later source-audio commit supersedes this initial input request.
+			select {
+			case <-session.videoActive:
+			case <-session.audioChanged:
+				return
+			case <-audioCtx.Done():
+				return
+			}
+			session.updateMu.Lock()
+			defer session.updateMu.Unlock()
+			select {
+			case <-session.audioChanged:
+				return
+			default:
+			}
+			input, audioErr := session.startSourceAudio(audioCtx, options.Video.Target, options.ExcludeAudio)
+			if audioErr != nil {
+				slog.DebugContext(ctx, "piik-client", "event", "capture-audio-unavailable", "share", diagnostics.ID(options.ShareID), diagnostics.Error(audioErr))
+				return
+			}
+			session.mu.Lock()
+			if audioCtx.Err() != nil || session.closed {
+				session.mu.Unlock()
+				_ = input.Close()
+				return
+			}
+			session.audioStream = input
+			session.mu.Unlock()
+			session.mixer.setSource(input)
+		}()
 	}
-	select {
-	case err = <-session.ready:
-		if err != nil {
-			_ = session.Close()
-			return nil, err
-		}
-		return session, nil
-	case <-timeout:
+	go session.run(videoDone, audioStarting)
+	if err := ctx.Err(); err != nil {
 		_ = session.Close()
-		return nil, errors.New("native capture did not start in time")
-	case <-parent.Done():
-		_ = session.Close()
-		return nil, parent.Err()
+		return nil, err
 	}
+	return session, nil
 }
 
 func (session *Session) ShareID() string {
@@ -265,6 +348,12 @@ func (session *Session) prepareEdge(
 		return webrtc.SessionDescription{}, errors.New("native media edge is unavailable")
 	}
 	session.mu.Unlock()
+	var edge *mediaedge.Edge
+	current := func() bool {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		return !session.closed && edge != nil && session.edges[connectionID] == edge
+	}
 	created, err := session.engine.NewEdge(session.source, mediaedge.EdgeOptions{
 		ConnectionID: connectionID,
 		ICEServers:   iceServers,
@@ -274,18 +363,21 @@ func (session *Session) prepareEdge(
 		Events: mediaedge.EdgeEvents{
 			LocalCandidate: func(candidate *webrtc.ICECandidateInit) {
 				session.emit(Event{
-					Type: "edge-candidate", ShareID: session.shareID,
+					Current: current,
+					Type:    "edge-candidate", ShareID: session.shareID,
 					ConnectionID: connectionID, Candidate: candidate,
 				})
 			},
-			ConnectionState: func(state webrtc.PeerConnectionState, pair *mediaedge.SelectedPair) {
+			ConnectionState: func(state webrtc.PeerConnectionState, pair *mediaedge.SelectedPair, isCurrentState func(webrtc.PeerConnectionState) bool) {
 				session.emit(Event{
-					Type: "edge-state", ShareID: session.shareID,
+					Current: func() bool { return current() && isCurrentState(state) },
+					Type:    "edge-state", ShareID: session.shareID,
 					ConnectionID: connectionID, State: state.String(),
 				})
 				if pair != nil {
 					session.emit(Event{
-						Type: "edge-path", ShareID: session.shareID,
+						Current: func() bool { return current() && isCurrentState(state) },
+						Type:    "edge-path", ShareID: session.shareID,
 						ConnectionID:     connectionID,
 						LocalType:        pair.Local.String(),
 						RemoteType:       pair.Remote.String(),
@@ -298,16 +390,22 @@ func (session *Session) prepareEdge(
 	if err != nil {
 		return webrtc.SessionDescription{}, err
 	}
-	edge := created
 	session.mu.Lock()
 	if session.closed || session.edges[connectionID] != nil {
 		session.mu.Unlock()
-		_ = edge.Close()
+		_ = created.Close()
 		return webrtc.SessionDescription{}, errors.New("native media edge is unavailable")
 	}
+	edge = created
 	session.edges[connectionID] = edge
 	session.mu.Unlock()
 	var offer webrtc.SessionDescription
+	if session.remoteInput != nil {
+		channel, channelErr := edge.OpenDataChannel(remoteinput.ChannelLabel)
+		if channelErr == nil {
+			edge.OnInputTransportLost(session.remoteInput.Attach(connectionID, channel))
+		}
+	}
 	if localOfferID != "" {
 		offer, err = edge.CreateLocalOffer(session.ctx, localOfferID, false)
 	} else {
@@ -342,6 +440,7 @@ func (session *Session) AddCandidate(
 }
 
 func (session *Session) SetPaused(paused bool) {
+	session.remoteInput.Pause(paused)
 	session.mu.Lock()
 	if session.closed {
 		session.mu.Unlock()
@@ -399,6 +498,7 @@ func (session *Session) UpdateProfile(profile QualityProfile) error {
 	if err != nil {
 		return err
 	}
+	defer capturePreparationDone(replacement)
 	if session.audioSource != nil && profile.AudioBitrate != previousProfile.AudioBitrate {
 		if err = session.audioSource.SetBitrate(profile.AudioBitrate); err != nil {
 			_ = replacement.Close()
@@ -413,6 +513,7 @@ func (session *Session) UpdateProfile(profile QualityProfile) error {
 		state,
 		nil,
 		false,
+		nil,
 	)
 }
 
@@ -423,7 +524,6 @@ func (session *Session) ReplaceSource(
 ) error {
 	session.updateMu.Lock()
 	defer session.updateMu.Unlock()
-
 	session.mu.Lock()
 	if session.closed {
 		session.mu.Unlock()
@@ -433,7 +533,7 @@ func (session *Session) ReplaceSource(
 	options.Codec = session.videoOptions.Codec
 	options.AdapterIndex = session.videoOptions.AdapterIndex
 	options.EncoderIndex = session.videoOptions.EncoderIndex
-	options.OutputGroups = session.edgeCapacity
+	options.OutputGroups = min(session.edgeCapacity, nativecapture.MaxOutputGroups)
 	hasAudio := session.audioSource != nil && session.audioStream != nil
 	currentTarget := session.videoOptions.Target
 	audioOnly := options.Target.Kind != "picker" &&
@@ -443,6 +543,13 @@ func (session *Session) ReplaceSource(
 	session.mu.Unlock()
 	if session.mixer == nil && audioEnabled != hasAudio {
 		return errors.New("native source audio availability cannot change while sharing")
+	}
+	if audioEnabled && session.videoActive != nil {
+		select {
+		case <-session.videoActive:
+		default:
+			return errors.New("native source audio is unavailable until video becomes active")
+		}
 	}
 	if excludeAudio != nil {
 		if session.mixer == nil {
@@ -461,29 +568,35 @@ func (session *Session) ReplaceSource(
 	}
 	options.Profile = profile.Video
 	options.RestoreToken = ""
-	var replacement *nativecapture.Stream
+	var replacement CaptureStream
 	var state CaptureState
 	var err error
-	if !audioOnly {
-		replacement, state, err = session.prepareVideo(session.ctx, options, options.Target.Kind == "picker", false)
-		if err != nil {
-			return err
-		}
-	}
-	var replacementAudio *nativecapture.Stream
+	// Admit audio before candidate video can fill its unread queue and block a
+	// platform handler that also starts audio. The current picture stays drained.
+	var replacementAudio CaptureStream
 	if audioEnabled {
-		replacementAudio, err = startAudioCapture(
+		replacementAudio, err = session.startSourceAudio(
 			session.ctx,
-			session.captureProcess,
 			options.Target,
 			excludeAudio,
 		)
 		if err != nil {
-			if replacement != nil {
-				_ = replacement.Close()
-			}
 			return errors.New("native source audio could not start")
 		}
+	}
+	if !audioOnly {
+		replacement, state, err = session.prepareVideo(session.ctx, options, options.Target.Kind == "picker", false)
+		if err != nil {
+			if replacementAudio != nil {
+				_ = replacementAudio.Close()
+			}
+			return err
+		}
+		defer capturePreparationDone(replacement)
+		// Preparation still belongs to the old source. Retire its authorization
+		// only when the replacement is ready to enter the capture transaction.
+		session.remoteInput.SetTarget(nativecapture.CaptureTarget{}, nil)
+		defer session.syncRemoteInputSource(nil)
 	}
 	return session.commitCapture(
 		options,
@@ -492,7 +605,80 @@ func (session *Session) ReplaceSource(
 		state,
 		replacementAudio,
 		true,
+		nil,
 	)
+}
+
+func (session *Session) RemoteInputChanges() <-chan struct{} {
+	return session.remoteInput.Changes()
+}
+
+func (session *Session) RemoteInputState() remoteinput.State {
+	return session.remoteInput.State()
+}
+
+// Reserve the intent synchronously, before dispatch starts asynchronous OS work.
+func (session *Session) PrepareRemoteInputPolicy(mode, password string, coPlay bool) (func() error, error) {
+	change, err := session.remoteInput.BeginPolicy(session.ctx, mode, password, coPlay)
+	if err != nil {
+		return nil, err
+	}
+	return func() error {
+		defer change.Close()
+		if session.remoteInput.UsesCaptureInput() && mode != "off" {
+			session.updateMu.Lock()
+			defer session.updateMu.Unlock()
+			session.mu.Lock()
+			options, profile := session.videoOptions, session.profile
+			closed := session.closed
+			session.mu.Unlock()
+			if closed {
+				return errors.New("native share is unavailable")
+			}
+			if !options.RemoteInput {
+				// Only enabling control requests the combined screen/input permission.
+				// The pending intent can retire without ending the current picture.
+				options.RemoteInput, options.RestoreToken = true, ""
+				replacement, state, err := session.prepareVideo(change.Context(), options, true, false)
+				if err != nil {
+					return err
+				}
+				defer capturePreparationDone(replacement)
+				if err := change.Context().Err(); err != nil {
+					_ = replacement.Close()
+					return err
+				}
+				if err = session.commitCapture(options, profile, replacement, state, nil, false, change); err != nil {
+					return err
+				}
+			}
+		}
+		return change.Apply()
+	}, nil
+}
+
+func (session *Session) SetRemoteInputPeers(peers []protocol.RemoteInputPeer) error {
+	return session.remoteInput.SetPeers(peers)
+}
+
+func (session *Session) DecideRemoteInput(id string, allow bool) error {
+	return session.remoteInput.Decide(id, allow)
+}
+
+func (session *Session) SetRemoteInputSimultaneous(enabled bool) error {
+	return session.remoteInput.SetSimultaneous(enabled)
+}
+
+func (session *Session) syncRemoteInputSource(change *remoteinput.PolicyChange) {
+	session.mu.Lock()
+	target := session.videoOptions.Target
+	capture, _ := session.stream.(*nativecapture.Stream)
+	session.mu.Unlock()
+	if change != nil {
+		change.SetTarget(target, capture)
+	} else {
+		session.remoteInput.SetTarget(target, capture)
+	}
 }
 
 func startAudioCapture(
@@ -510,16 +696,48 @@ func startAudioCapture(
 	return nativecapture.StartAudio(ctx, captureProcess, target, false)
 }
 
+func (session *Session) startSourceAudio(
+	ctx context.Context,
+	target nativecapture.CaptureTarget,
+	excludeAudio *nativecapture.CaptureTarget,
+) (CaptureStream, error) {
+	// A starting status admits control and progress; only active proves that
+	// platform video initialization finished. Keep draining video during this wait.
+	if session.videoActive != nil {
+		select {
+		case <-session.videoActive:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return session.capture.Audio(ctx, target, excludeAudio)
+}
+
+// Interactive platforms retain their preparation UI until the whole operation,
+// including source audio and capture commit, has finished.
+func capturePreparationDone(stream CaptureStream) {
+	if preparation, ok := stream.(interface{ PreparationDone() }); ok {
+		preparation.PreparationDone()
+	}
+}
+
 func (session *Session) prepareVideo(
 	ctx context.Context,
 	options nativecapture.VideoOptions,
 	interactive bool,
 	allowQuiet bool,
-) (*nativecapture.Stream, CaptureState, error) {
-	options.OutputGroups = session.edgeCapacity
-	replacement, err := nativecapture.StartVideo(
-		ctx,
-		session.captureProcess,
+) (CaptureStream, CaptureState, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, CaptureState{}, err
+	}
+	options.OutputGroups = min(session.edgeCapacity, nativecapture.MaxOutputGroups)
+	// Preparation can be cancelled independently. Installed capture always lives
+	// with the share; cancelling a permission request must not kill its process.
+	replacement, err := session.capture.Video(
+		session.ctx,
 		options,
 	)
 	if err != nil {
@@ -535,8 +753,11 @@ func (session *Session) prepareVideo(
 		allowQuiet,
 	)
 	if err != nil {
+		return nil, CaptureState{}, errors.Join(err, replacement.Close())
+	}
+	if options.RemoteInput && !state.RemoteInput {
 		_ = replacement.Close()
-		return nil, CaptureState{}, err
+		return nil, CaptureState{}, errors.New("desktop did not grant remote input")
 	}
 	return replacement, state, nil
 }
@@ -544,10 +765,11 @@ func (session *Session) prepareVideo(
 func (session *Session) commitCapture(
 	options nativecapture.VideoOptions,
 	profile QualityProfile,
-	replacement *nativecapture.Stream,
+	replacement CaptureStream,
 	state CaptureState,
-	replacementAudio *nativecapture.Stream,
+	replacementAudio CaptureStream,
 	replaceAudio bool,
+	inputChange *remoteinput.PolicyChange,
 ) error {
 	session.mu.Lock()
 	if session.closed || session.ctx.Err() != nil {
@@ -575,6 +797,10 @@ func (session *Session) commitCapture(
 		session.captureUnavailable = state.unavailableLayers
 		session.videoOptions = options
 		session.profile = profile
+		select {
+		case session.captureChanged <- struct{}{}:
+		default:
+		}
 	}
 	if replaceAudio {
 		session.audioStream = replacementAudio
@@ -594,6 +820,16 @@ func (session *Session) commitCapture(
 	if replacement == nil {
 		return nil
 	}
+	// A Portal stream owns input permission as well as the picture. Retire its
+	// grant before closing it, then bind the replacement through the same owner.
+	if session.remoteInput.UsesCaptureInput() {
+		if inputChange != nil {
+			inputChange.SetTarget(nativecapture.CaptureTarget{}, nil)
+		} else {
+			session.remoteInput.SetTarget(nativecapture.CaptureTarget{}, nil)
+		}
+		defer session.syncRemoteInputSource(inputChange)
+	}
 	_ = replacement.RequestKeyFrame(-1)
 	_ = previous.Close()
 	select {
@@ -607,9 +843,31 @@ func (session *Session) commitCapture(
 	return nil
 }
 
+func (session *Session) prepareCaptureRecovery(failed CaptureStream) error {
+	session.updateMu.Lock()
+	defer session.updateMu.Unlock()
+	session.mu.Lock()
+	if session.closed || session.ctx.Err() != nil {
+		session.mu.Unlock()
+		return errors.New("native share is unavailable")
+	}
+	if session.stream != failed {
+		session.mu.Unlock()
+		return nil
+	}
+	options, profile := session.videoOptions, session.profile
+	session.mu.Unlock()
+	replacement, state, err := session.prepareVideo(session.ctx, options, false, false)
+	if err != nil {
+		return err
+	}
+	defer capturePreparationDone(replacement)
+	return session.commitCapture(options, profile, replacement, state, nil, false, nil)
+}
+
 // Only the video reader installs source metadata, after leaving the old input.
 // The update response waits for this exact stream's installation, not its process.
-func (session *Session) installCapture(next *nativecapture.Stream) error {
+func (session *Session) installCapture(next CaptureStream) error {
 	session.mu.Lock()
 	unavailable := session.captureUnavailable
 	session.mu.Unlock()
@@ -635,7 +893,7 @@ func (session *Session) installCapture(next *nativecapture.Stream) error {
 	return nil
 }
 
-func (session *Session) disableCaptureLayer(stream *nativecapture.Stream, layer int) error {
+func (session *Session) disableCaptureLayer(stream CaptureStream, layer int) error {
 	session.mu.Lock()
 	if session.stream != stream || session.closed || session.ctx.Err() != nil {
 		session.mu.Unlock()
@@ -669,16 +927,19 @@ func (session *Session) Done() <-chan error {
 func (session *Session) Close() error {
 	session.cancel()
 	session.updateMu.Lock()
-	defer session.updateMu.Unlock()
 	session.mu.Lock()
 	if session.closed {
 		session.mu.Unlock()
+		session.updateMu.Unlock()
 		_, _ = <-session.done
 		return nil
 	}
 	session.closed = true
 	session.edges = make(map[string]*mediaedge.Edge)
 	session.mu.Unlock()
+	// Closed/cancelled rejects further updates. Pending startup must be able to
+	// acquire the update lock and finish before run can complete retirement.
+	session.updateMu.Unlock()
 	session.retire()
 	_, _ = <-session.done
 	return nil
@@ -687,6 +948,7 @@ func (session *Session) Close() error {
 // Both explicit Close and source termination retire these idempotent owners.
 // Do not wait for run here: Close uses this to unblock run's readers.
 func (session *Session) retire() {
+	session.remoteInput.Close()
 	session.mu.Lock()
 	source, stream := session.source, session.stream
 	audioSource, audioStream := session.audioSource, session.audioStream
@@ -713,11 +975,7 @@ func (session *Session) edge(connectionID string) *mediaedge.Edge {
 	return session.edges[connectionID]
 }
 
-func (session *Session) run() {
-	videoDone := make(chan error, 1)
-	go func() {
-		videoDone <- session.runVideo()
-	}()
+func (session *Session) run(videoDone <-chan error, audioStarting <-chan struct{}) {
 	audioDone := make(chan struct{})
 	qualityDone := make(chan struct{})
 	go func() {
@@ -741,10 +999,13 @@ func (session *Session) run() {
 	session.mu.Unlock()
 	if closed || session.ctx.Err() != nil {
 		// Closing this owner or its parent is a clean end, even if stopping the
-		// capture process made the video reader return an error.
+		// capture made the video reader return an error.
 		result = nil
 	}
 	session.cancel()
+	if audioStarting != nil {
+		<-audioStarting
+	}
 	session.mu.Lock()
 	audioStream := session.audioStream
 	session.mu.Unlock()
@@ -754,8 +1015,12 @@ func (session *Session) run() {
 	<-audioDone
 	<-qualityDone
 	session.retire()
-	if slog.Default().Enabled(session.ctx, slog.LevelDebug) {
-		slog.Debug("piik-client", "event", "share-ended", "share", diagnostics.ID(session.shareID), "failed", result != nil, diagnostics.Error(result))
+	level := slog.LevelDebug
+	if result != nil && !errors.Is(result, nativecapture.ErrSourceCanceled) {
+		level = slog.LevelWarn
+	}
+	if slog.Default().Enabled(session.ctx, level) {
+		slog.Log(session.ctx, level, "piik-client", "event", "share-ended", "share", diagnostics.ID(session.shareID), "failed", result != nil, diagnostics.Error(result))
 	}
 	session.done <- result
 	close(session.done)
@@ -764,161 +1029,221 @@ func (session *Session) run() {
 func (session *Session) runVideo() error {
 	ready := false
 	activeSeen := false
+	markActive := func() {
+		if !activeSeen && session.videoActive != nil {
+			close(session.videoActive)
+		}
+		activeSeen = true
+	}
+	current := session.currentStream()
 	fail := func(err error) error {
+		// A final frame/control error can arrive before the process waiter joins.
+		// Preserve that read/validation error and the selected helper's exit cause.
+		if current != nil {
+			err = errors.Join(err, current.Close())
+		}
 		if !ready {
 			session.ready <- err
 		}
 		return err
 	}
-	current := session.currentStream()
-	changeStream := func(next *nativecapture.Stream) error {
+	changeStream := func(next CaptureStream) error {
 		if err := session.installCapture(next); err != nil {
 			return err
 		}
 		current = next
 		// prepareVideo consumed and verified this replacement's active status.
-		activeSeen = true
+		markActive()
 		return nil
 	}
-	for current != nil {
-		frame, err := current.Read()
-		if err != nil {
-			next := session.currentStream()
-			if next != nil && next != current {
-				if err = changeStream(next); err != nil {
-					return fail(err)
-				}
-				continue
-			}
-			slog.DebugContext(session.ctx, "piik-client", "event", "capture-video-read-ended",
-				"share", diagnostics.ID(session.shareID), "canceled", session.ctx.Err() != nil, "eof", errors.Is(err, io.EOF), diagnostics.Error(err))
-			return fail(errors.New("native capture process stopped unexpectedly"))
-		}
-		if next := session.currentStream(); next != current {
-			if next != nil {
-				if err = changeStream(next); err != nil {
-					return fail(err)
-				}
-			}
-			continue
-		}
-		switch frame.Kind {
-		case nativecapture.FrameStatus:
-			status, statusErr := decodeCaptureState(frame.Data)
-			if statusErr != nil {
-				return fail(statusErr)
-			}
-			if !slices.Equal(status.Outputs, current.Outputs()) {
-				return fail(errors.New("native capture outputs were not applied"))
-			}
-			session.mu.Lock()
-			if session.closed {
-				session.mu.Unlock()
-				return fail(errors.New("native share stopped"))
-			}
-			if session.stream != current {
-				session.mu.Unlock()
-				continue
-			}
-			if session.source == nil {
-				if session.videoOptions.Codec != "auto" && session.videoOptions.Codec != status.Codec {
-					session.mu.Unlock()
-					return fail(errors.New("native capture codec was not applied"))
-				}
-				source, sourceErr := session.engine.NewSource(status.Codec, session.edgeCapacity, min(2, len(status.Outputs)), func(layers []int) {
-					if stream := session.currentStream(); stream != nil {
-						for _, layer := range layers {
-							_ = stream.RequestKeyFrame(layer)
-						}
+	readFrames := func() error {
+		for current != nil {
+			frame, err := current.Read()
+			if err != nil {
+				// Retirement joins the helper's exit and its sanitized failure codes.
+				// Recheck ownership afterward: a replacement can commit during Close.
+				_ = current.Close()
+				next := session.currentStream()
+				if next != nil && next != current {
+					if err = changeStream(next); err != nil {
+						return fail(err)
 					}
-				})
-				if sourceErr != nil {
-					session.mu.Unlock()
-					return fail(sourceErr)
+					continue
 				}
-				if sourceErr = configureCaptureOutputs(source, status.Outputs); sourceErr != nil {
-					session.mu.Unlock()
-					_ = source.Close()
-					return fail(sourceErr)
+				slog.DebugContext(session.ctx, "piik-client", "event", "capture-video-read-ended",
+					"share", diagnostics.ID(session.shareID), "canceled", session.ctx.Err() != nil, "eof", errors.Is(err, io.EOF), diagnostics.Error(err))
+				if errors.Is(err, nativecapture.ErrSourceCanceled) {
+					return fail(err)
 				}
-				session.source = source
-				session.videoOptions.Codec = status.Codec
-			} else if session.source.Codec() != status.Codec {
+				return fail(errors.Join(errors.New("native capture stopped unexpectedly"), err))
+			}
+			if next := session.currentStream(); next != current {
+				if next != nil {
+					if err = changeStream(next); err != nil {
+						return fail(err)
+					}
+				}
+				continue
+			}
+			switch frame.Kind {
+			case nativecapture.FrameStatus:
+				status, statusErr := decodeCaptureState(frame.Data)
+				if statusErr != nil {
+					return fail(statusErr)
+				}
+				if !slices.Equal(status.Outputs, current.Outputs()) {
+					return fail(errors.New("native capture outputs were not applied"))
+				}
+				session.mu.Lock()
+				if session.closed {
+					session.mu.Unlock()
+					return fail(errors.New("native share stopped"))
+				}
+				if session.stream != current {
+					session.mu.Unlock()
+					continue
+				}
+				if session.source == nil {
+					if session.videoOptions.Codec != "auto" && session.videoOptions.Codec != status.Codec {
+						session.mu.Unlock()
+						return fail(errors.New("native capture codec was not applied"))
+					}
+					source, sourceErr := session.engine.NewSource(status.Codec, mediaedge.PhysicalSourceCapacity(session.edgeCapacity), min(2, len(status.Outputs)), func(layers []int) {
+						if stream := session.currentStream(); stream != nil {
+							for _, layer := range layers {
+								_ = stream.RequestKeyFrame(layer)
+							}
+						}
+					})
+					if sourceErr != nil {
+						session.mu.Unlock()
+						return fail(sourceErr)
+					}
+					if sourceErr = configureCaptureOutputs(source, status.Outputs); sourceErr != nil {
+						session.mu.Unlock()
+						_ = source.Close()
+						return fail(sourceErr)
+					}
+					session.source = source
+					session.videoOptions.Codec = status.Codec
+				} else if session.source.Codec() != status.Codec {
+					session.mu.Unlock()
+					return fail(errors.New("native capture codec changed within a share"))
+				}
+				if status.State == "active" {
+					markActive()
+					if status.RestoreToken != "" {
+						session.videoOptions.RestoreToken = status.RestoreToken
+					}
+				}
+				status.applyBackend(&session.videoOptions)
 				session.mu.Unlock()
-				return fail(errors.New("native capture codec changed within a share"))
-			}
-			if status.State == "active" {
-				activeSeen = true
-				if status.RestoreToken != "" {
-					session.videoOptions.RestoreToken = status.RestoreToken
+				slog.Debug("piik-client", "event", "capture-state", "state", status.State, "codec", status.Codec,
+					"share", diagnostics.ID(session.shareID), "width", status.Width, "height", status.Height, "fps", status.FPS,
+					"hardware", status.HardwareOnly, "adapterIndex", status.AdapterIndex, "encoderIndex", status.EncoderIndex,
+					"adapterName", diagnostics.SafeText(status.AdapterName), "encoderName", diagnostics.SafeText(status.EncoderName),
+					"profileLevelId", status.ProfileLevelID, "outputs", status.Outputs)
+				session.emit(Event{Type: "capture-state", ShareID: session.shareID, State: status.State})
+				if !ready {
+					ready = true
+					session.ready <- nil
 				}
-			}
-			status.applyBackend(&session.videoOptions)
-			session.mu.Unlock()
-			slog.Debug("piik-client", "event", "capture-state", "state", status.State, "codec", status.Codec,
-				"share", diagnostics.ID(session.shareID), "width", status.Width, "height", status.Height, "fps", status.FPS,
-				"hardware", status.HardwareOnly, "adapterIndex", status.AdapterIndex, "encoderIndex", status.EncoderIndex,
-				"adapterName", diagnostics.SafeText(status.AdapterName), "encoderName", diagnostics.SafeText(status.EncoderName),
-				"profileLevelId", status.ProfileLevelID, "outputs", status.Outputs)
-			session.emit(Event{Type: "capture-state", ShareID: session.shareID, State: status.State})
-			if !ready {
-				ready = true
-				session.ready <- nil
-			}
-		case nativecapture.FrameBegin:
-			if session.source == nil {
-				return fail(errors.New("native capture input arrived before its state"))
-			}
-			plan, beginErr := session.source.BeginFrame(frame.Timestamp)
-			if beginErr != nil {
-				return fail(beginErr)
-			}
-			session.mu.Lock()
-			paused := session.paused
-			session.mu.Unlock()
-			if paused {
-				clear(plan.Active)
-			}
-			controlErr := applyOutputPlan(current, plan, activeSeen)
-			if controlErr != nil && session.currentStream() == current {
-				return fail(controlErr)
-			}
-		case nativecapture.FrameH264, nativecapture.FrameVP8:
-			if session.source == nil ||
-				(frame.Kind == nativecapture.FrameH264) != (session.source.Codec() == "h264") {
-				return fail(errors.New("native video frame does not match its source codec"))
-			}
-			if formatErr := session.source.SetFormat(frame.Layer, frame.Width, frame.Height); formatErr != nil {
-				return fail(formatErr)
-			}
-			// Edge state owns write failures; one retired edge cannot stop siblings.
-			session.mu.Lock()
-			paused := session.paused
-			session.mu.Unlock()
-			if !paused {
-				writeErr := session.source.WriteVideo(frame.Layer, encoded.Frame{
-					Data: frame.Data, PTS: frame.Timestamp, Duration: frame.Duration, Recovery: frame.KeyFrame,
-				})
-				if errors.Is(writeErr, encoded.ErrInvalidTimestamp) {
-					return fail(writeErr)
+			case nativecapture.FrameBegin:
+				if session.source == nil {
+					return fail(errors.New("native capture input arrived before its state"))
 				}
+				plan, beginErr := session.source.BeginFrame(frame.Timestamp)
+				if beginErr != nil {
+					return fail(beginErr)
+				}
+				session.mu.Lock()
+				paused := session.paused
+				session.mu.Unlock()
+				if paused {
+					clear(plan.Active)
+				}
+				controlErr := applyOutputPlan(current, plan, activeSeen)
+				if controlErr != nil && session.currentStream() == current {
+					return fail(controlErr)
+				}
+			case nativecapture.FrameH264, nativecapture.FrameVP8:
+				if session.source == nil ||
+					(frame.Kind == nativecapture.FrameH264) != (session.source.Codec() == "h264") {
+					return fail(errors.New("native video frame does not match its source codec"))
+				}
+				if formatErr := session.source.SetFormat(frame.Layer, frame.Width, frame.Height); formatErr != nil {
+					return fail(formatErr)
+				}
+				// Edge state owns write failures; one retired edge cannot stop siblings.
+				session.mu.Lock()
+				paused := session.paused
+				session.mu.Unlock()
+				if !paused {
+					writeErr := session.source.WriteVideo(frame.Layer, encoded.Frame{
+						Data: frame.Data, PTS: frame.Timestamp, Duration: frame.Duration, Recovery: frame.KeyFrame,
+					})
+					if errors.Is(writeErr, encoded.ErrInvalidTimestamp) {
+						return fail(writeErr)
+					}
+				}
+			case nativecapture.FrameLayerUnavailable:
+				slog.DebugContext(session.ctx, "piik-client", "event", "capture-output-unavailable",
+					"share", diagnostics.ID(session.shareID), "layer", frame.Layer, "detail", diagnostics.SafeText(string(frame.Data)))
+				if session.source == nil {
+					return fail(errors.New("native output ended before its source state"))
+				}
+				if err = session.disableCaptureLayer(current, frame.Layer); err != nil {
+					return fail(err)
+				}
+			case nativecapture.FramePCM:
+				return fail(errors.New("native video process emitted audio"))
+			default:
+				return fail(errors.New("native video process emitted an unknown frame"))
 			}
-		case nativecapture.FrameLayerUnavailable:
-			slog.DebugContext(session.ctx, "piik-client", "event", "capture-output-unavailable",
-				"share", diagnostics.ID(session.shareID), "layer", frame.Layer, "detail", diagnostics.SafeText(string(frame.Data)))
-			if session.source == nil {
-				return fail(errors.New("native output ended before its source state"))
-			}
-			if err = session.disableCaptureLayer(current, frame.Layer); err != nil {
-				return fail(err)
-			}
-		case nativecapture.FramePCM:
-			return fail(errors.New("native video process emitted audio"))
+		}
+		return fail(errors.New("native capture stopped unexpectedly"))
+	}
+	for {
+		err := readFrames()
+		failure := nativecapture.FailureDetails(err)
+		if !activeSeen || session.ctx.Err() != nil || errors.Is(err, nativecapture.ErrSourceCanceled) || failure == nil {
+			return err
+		}
+		switch failure.HRESULT {
+		case "0x887a0005", "0x887a0006", "0x887a0007", "0x887a0020": // DXGI device removed, hung, reset, driver internal error.
 		default:
-			return fail(errors.New("native video process emitted an unknown frame"))
+			return err
+		}
+		slog.DebugContext(session.ctx, "piik-client", "event", "capture-device-recovering",
+			"share", diagnostics.ID(session.shareID), "stage", failure.Stage, "hresult", failure.HRESULT, diagnostics.Error(err))
+		recovered := make(chan error, 1)
+		go func(failed CaptureStream) { recovered <- session.prepareCaptureRecovery(failed) }(current)
+		// Updates retain the operation lock until this reader installs their
+		// metadata. Keep serving that handoff while recovery waits for the lock.
+		var recoveryErr error
+	waiting:
+		for {
+			select {
+			case recoveryErr = <-recovered:
+				break waiting
+			case <-session.captureChanged:
+				if next := session.currentStream(); next != nil && next != current {
+					if recoveryErr = changeStream(next); recoveryErr != nil {
+						session.cancel()
+						<-recovered
+						break waiting
+					}
+				}
+			case <-session.ctx.Done():
+				recoveryErr = session.ctx.Err()
+				<-recovered
+				break waiting
+			}
+		}
+		if recoveryErr != nil {
+			return errors.Join(err, recoveryErr)
 		}
 	}
-	return fail(errors.New("native capture process stopped unexpectedly"))
 }
 
 func configureCaptureOutputs(source *mediaedge.Source, outputs []nativecapture.OutputProfile) error {
@@ -943,7 +1268,7 @@ func configureCaptureOutputs(source *mediaedge.Source, outputs []nativecapture.O
 	return nil
 }
 
-func applyOutputPlan(stream *nativecapture.Stream, plan mediaedge.OutputPlan, activeSeen bool) error {
+func applyOutputPlan(stream CaptureStream, plan mediaedge.OutputPlan, activeSeen bool) error {
 	for layer, bitrate := range plan.Bitrates {
 		if bitrate > 0 {
 			if err := stream.SetOutputBitrate(layer, bitrate); err != nil {
@@ -968,7 +1293,7 @@ func applyOutputPlan(stream *nativecapture.Stream, plan mediaedge.OutputPlan, ac
 	return nil
 }
 
-func (session *Session) currentStream() *nativecapture.Stream {
+func (session *Session) currentStream() CaptureStream {
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	if session.closed {
@@ -985,7 +1310,7 @@ func captureProfileFailure(ctx context.Context, profile nativecapture.VideoProfi
 
 func waitForCaptureProfile(
 	ctx context.Context,
-	stream *nativecapture.Stream,
+	stream CaptureStream,
 	profile nativecapture.VideoProfile,
 	codec string,
 	interactive bool,
@@ -1017,7 +1342,10 @@ func waitForCaptureProfile(
 		for {
 			frame, err := stream.Read()
 			if err != nil {
-				send(result{stage: "process-ended", err: errors.New("native capture profile did not become ready")})
+				if !errors.Is(err, nativecapture.ErrSourceCanceled) {
+					err = errors.New("native capture profile did not become ready")
+				}
+				send(result{stage: "process-ended", err: err})
 				return
 			}
 			if frame.Kind == nativecapture.FrameLayerUnavailable {
@@ -1057,11 +1385,6 @@ func waitForCaptureProfile(
 				return
 			}
 			if state.State == "active" {
-				if state.Width != profile.Width || state.Height != profile.Height ||
-					state.FPS != profile.Framerate {
-					send(result{stage: "profile-mismatch", err: errors.New("native capture profile was not applied")})
-					return
-				}
 				state.AdapterIndex, state.EncoderIndex = starting.AdapterIndex, starting.EncoderIndex
 				state.unavailableLayers = unavailable
 				send(result{state: state})
@@ -1189,7 +1512,7 @@ func (session *Session) runAudio() {
 	}
 }
 
-func (session *Session) currentAudioStream() *nativecapture.Stream {
+func (session *Session) currentAudioStream() CaptureStream {
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	if session.closed {
@@ -1229,11 +1552,12 @@ func decodeCaptureState(payload []byte) (CaptureState, error) {
 		return CaptureState{}, errors.New("native capture starting state is incomplete")
 	}
 	original := state.Outputs[min(1, len(state.Outputs)-1)]
+	// Output profiles are ceilings; aspect-preserving capture may be smaller.
 	if state.State == "active" &&
 		((state.Codec == "h264" && !nativecapture.SupportedH264ProfileLevelID(state.ProfileLevelID)) ||
 			(state.Codec == "vp8" && state.ProfileLevelID != "") ||
-			state.Width != original.Width ||
-			state.Height != original.Height ||
+			!nativecapture.ValidVideoSize(state.Width, state.Height) ||
+			state.Width > original.Width || state.Height > original.Height ||
 			state.FPS != original.Framerate ||
 			len(state.RestoreToken) > 4096 || !utf8.ValidString(state.RestoreToken) ||
 			strings.ContainsRune(state.RestoreToken, 0)) {
@@ -1272,5 +1596,12 @@ func (session *Session) SetMicrophone(enabled *bool, gain *float64, deviceID *st
 	if session.mixer == nil || session.ctx.Err() != nil {
 		return errors.New("native microphone is unavailable")
 	}
-	return session.mixer.setMicrophone(session.captureProcess, enabled, gain, deviceID)
+	return session.mixer.setMicrophone(session.capture, enabled, gain, deviceID)
+}
+
+func (session *Session) SetVolume(volume float64) error {
+	if session.ctx.Err() != nil {
+		return session.ctx.Err()
+	}
+	return session.audioSource.SetVolume(volume)
 }

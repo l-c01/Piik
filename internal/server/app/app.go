@@ -18,6 +18,7 @@ package app
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -51,9 +52,9 @@ const (
 type Options struct {
 	// Config is the loaded server configuration; cmd owns config.Load / Local.
 	Config config.Config
-	// Listener is optional prebound TCP ownership transferred on successful New.
-	// It lets the Local App reserve its HTTP port before opening a tunnel.
-	Listener *net.TCPListener
+	// Listeners transfers prebound HTTP/TLS sockets on successful New. The Local
+	// App serves its loopback and LAN entries through the same authority.
+	Listeners []net.Listener
 	// Assets is the built Browser UI. A nil FS serves the API only.
 	Assets fs.FS
 	// Now returns Unix milliseconds; nil uses the wall clock.
@@ -83,11 +84,13 @@ type Server struct {
 	logger        *slog.Logger
 	media         *sfu.Media
 	mediaMux      ice.UDPMux
+	sfuPublicIP   atomic.Pointer[string]
+	stopSFUDNS    func()
 	signalOptions signal.Options
 	httpServer    *http.Server
-	// Listen binds unless New received an already owned listener. Shutdown waits
-	// for startupDone before reading it; closing before Listen also releases it.
-	listener net.Listener
+	// Listen binds unless New received owned listeners. Shutdown waits for
+	// startupDone before reading them; closing before Listen also releases them.
+	listeners []net.Listener
 	// STUN shares the same startup/shutdown owner, never the advertised ICE URLs.
 	stunServer *stun.Server
 
@@ -102,6 +105,8 @@ type Server struct {
 	// startupDone is closed when listen settles, which is what shutdown awaits
 	// so the listener stays owned until an in-flight startup finishes.
 	startupDone chan struct{}
+	serveErr    error
+	done        chan error
 
 	shutdownOnce sync.Once
 	shutdownErr  error
@@ -141,10 +146,9 @@ func New(options Options) (*Server, error) {
 		siteAccess:  siteAccess,
 		logger:      logger,
 		startupDone: make(chan struct{}),
+		done:        make(chan error, 1),
 	}
-	if options.Listener != nil {
-		server.listener = options.Listener
-	}
+	server.listeners = append([]net.Listener(nil), options.Listeners...)
 	if options.Assets != nil {
 		server.frontend = staticHandler(options.Assets, http.HandlerFunc(notFoundJSON))
 	}
@@ -172,6 +176,7 @@ func New(options Options) (*Server, error) {
 	}
 	server.httpServer = &http.Server{
 		Handler:           server,
+		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelDebug),
 		ReadHeaderTimeout: headersTimeout,
 		ReadTimeout:       requestTimeout,
 		IdleTimeout:       keepAliveTimeout,
@@ -204,6 +209,10 @@ func newRoomStore(options Options) (*room.Store, error) {
 	})
 }
 
+// Done reports the first unexpected HTTP listener failure. Normal Close/End
+// leave it silent; owners also observe their own cancellation/lifetime signal.
+func (s *Server) Done() <-chan error { return s.done }
+
 // Listen binds application sockets before recovering room authority and accepting traffic.
 func (s *Server) Listen(ctx context.Context) (int, error) {
 	s.mu.Lock()
@@ -225,22 +234,34 @@ func (s *Server) Listen(ctx context.Context) (int, error) {
 }
 
 func (s *Server) start(ctx context.Context) (int, error) {
+	if s.config.SFU != nil {
+		publicIP, err := resolveSFUPublicIP(ctx, s.config.SFU.PublicIP)
+		if err != nil {
+			_ = s.stopServing(ctx)
+			return 0, err
+		}
+		s.sfuPublicIP.Store(&publicIP)
+	}
 	// Bind first. A listener owned by another process must fail before
 	// the room database is opened.
-	listener := s.listener
 	var err error
-	if listener == nil {
+	if len(s.listeners) == 0 {
 		address := net.JoinHostPort(s.config.ListenHost, strconv.Itoa(s.config.Port))
-		listener, err = net.Listen("tcp", address)
+		listener, err := net.Listen("tcp", address)
 		if err != nil {
 			return 0, err
 		}
+		if s.config.TLS != nil {
+			listener = tls.NewListener(listener, s.config.TLS)
+		}
+		s.listeners = []net.Listener{listener}
 	}
-	s.listener = listener
 	if len(s.config.STUNListenAddresses) > 0 {
 		s.stunServer, err = stun.Listen(ctx, s.config.STUNListenAddresses)
 		if err != nil {
-			_ = listener.Close()
+			for _, listener := range s.listeners {
+				_ = listener.Close()
+			}
 			return 0, fmt.Errorf("Piik STUN listener failed: %w", err)
 		}
 	}
@@ -256,10 +277,14 @@ func (s *Server) start(ctx context.Context) (int, error) {
 		settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
 		settings.SetICEUDPMux(s.mediaMux)
 		settings.SetIncludeLoopbackCandidate(net.ParseIP(configuration.ListenHost).IsLoopback())
-		if configuration.PublicIP != "" {
-			settings.SetNAT1To1IPs([]string{configuration.PublicIP}, webrtc.ICECandidateTypeHost)
-		}
-		s.media = sfu.NewMedia(sfu.MediaOptions{Settings: settings, Events: func(event sfu.MediaEvent) {
+		s.media = sfu.NewMedia(sfu.MediaOptions{Settings: func() webrtc.SettingEngine {
+			// A Pion API owns its settings snapshot for its entire lifetime.
+			snapshot := settings
+			if address := *s.sfuPublicIP.Load(); address != "" {
+				snapshot.SetNAT1To1IPs([]string{address}, webrtc.ICECandidateTypeHost)
+			}
+			return snapshot
+		}, Events: func(event sfu.MediaEvent) {
 			if signaling := s.signaling.Load(); signaling != nil {
 				signaling.HandleSfuMediaEvent(event)
 			}
@@ -267,16 +292,26 @@ func (s *Server) start(ctx context.Context) (int, error) {
 		s.signalOptions.SfuFallback = &signal.SfuFallback{Media: s.media, Admission: sfu.NewAdmission(sfu.AdmissionOptions{
 			IngressCapacity: room.Capacity, EgressCapacity: room.Capacity * s.config.MaxViewersPerRoom,
 		})}
+		s.startSFUDNSRefresh(configuration.PublicIP)
 	}
-	go func() {
-		// Report permanent accept failures so an unexpectedly stopped HTTP
-		// listener is visible to the operator.
-		if err := s.httpServer.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
-			s.logger.Error("Piik HTTP server stopped unexpectedly", "errorType", fmt.Sprintf("%T", err))
-			s.logger.Debug("http-listener-failed", diagnostics.Error(err))
-		}
-	}()
-	port := listener.Addr().(*net.TCPAddr).Port
+	for _, listener := range s.listeners {
+		go func() {
+			// Report permanent accept failures so an unexpectedly stopped HTTP
+			// listener is visible to the operator.
+			if err := s.httpServer.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
+				s.mu.Lock()
+				if !s.closing && s.serveErr == nil {
+					s.serveErr = fmt.Errorf("Piik HTTP listener stopped unexpectedly: %w", err)
+					s.acceptingTraffic.Store(false)
+					s.done <- s.serveErr
+				}
+				s.mu.Unlock()
+				s.logger.Error("Piik HTTP server stopped unexpectedly", "errorType", fmt.Sprintf("%T", err))
+				s.logger.Debug("http-listener-failed", diagnostics.Error(err))
+			}
+		}()
+	}
+	port := s.listeners[0].Addr().(*net.TCPAddr).Port
 
 	if err := s.reconcile(); err != nil {
 		// Give the database and the listener back before reporting.
@@ -303,9 +338,13 @@ func (s *Server) start(ctx context.Context) (int, error) {
 // listener afterwards makes the port release synchronous. A second close of an
 // already closed HTTP listener is harmless.
 func (s *Server) stopServing(ctx context.Context) error {
+	if s.stopSFUDNS != nil {
+		s.stopSFUDNS()
+		s.stopSFUDNS = nil
+	}
 	err := s.httpServer.Shutdown(ctx)
-	if s.listener != nil {
-		_ = s.listener.Close()
+	for _, listener := range s.listeners {
+		_ = listener.Close()
 	}
 	if s.stunServer != nil {
 		err = errors.Join(err, s.stunServer.Close())
@@ -333,6 +372,9 @@ func (s *Server) reconcile() error {
 	defer s.mu.Unlock()
 	if s.closing {
 		return nil
+	}
+	if s.serveErr != nil {
+		return s.serveErr
 	}
 	signaling, err := signal.New(s.signalOptions)
 	if err != nil {

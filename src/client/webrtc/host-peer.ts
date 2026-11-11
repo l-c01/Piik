@@ -1,4 +1,5 @@
 import type { CopyKey } from "../ui/copy";
+import { INPUT_CHANNEL } from "../remote-control/input-route";
 import type { IceConfig, SignalPayload } from "../../shared/protocol";
 import { createOpaqueId } from "../lib/opaque-id";
 import { waitForConnectionOperation } from "./connection-operation";
@@ -8,11 +9,11 @@ import { debugError, debugEvent } from "../lib/debug";
 import { debugTrack, observeDebugConnection } from "../lib/debug-webrtc";
 import {
   applyVideoCaptureProfile,
-  configureScreenAudioSender,
+  configureAudioSender,
   configureVideoSender,
   needsStartupVideoProfile,
   screenAudioBitrate,
-  screenAudioSenderCeiling,
+  audioSenderCeiling,
   audioQualitySettingsEqual,
   STARTUP_VIDEO_ENCODED_FRAMES,
   startupVideoProfile,
@@ -20,7 +21,8 @@ import {
   type AudioSenderParameterReadback,
   type QualityProfile,
 } from "../media/quality";
-import { cloneSenderVideoTrack, stopSenderVideoTrack } from "../media/sender-video-track";
+import { cloneSenderVideoTrack, senderCaptureTrack, stopSenderVideoTrack } from "../media/sender-video-track";
+import { retireSenderQualityEvidence } from "../media/sender-quality-evidence";
 import { EMPTY_METRICS, type PeerSnapshot } from "../types";
 import {
   captureMetrics,
@@ -52,6 +54,7 @@ type PeerIceConfig = Pick<RTCConfiguration, "iceServers"> & {
 export interface HostPeerEvents {
   sendSignal: (peerId: string, payload: SignalPayload) => boolean;
   onUpdate: (snapshot: PeerSnapshot) => void;
+  onInputChannel?: (channel: RTCDataChannel, connection: RTCPeerConnection) => void;
 }
 
 /** Common lifecycle contract for Browser and native Host direct edges. */
@@ -97,6 +100,7 @@ export class HostPeer {
     | AudioSenderParameterReadback
     | null = null;
   private readonly lifetime = new AbortController();
+  private readonly releaseDebug: () => void;
   private get disposed(): boolean { return this.lifetime.signal.aborted; }
   private profileRevision = 0;
   private negotiationEpoch = 0;
@@ -135,8 +139,9 @@ export class HostPeer {
       : null;
     this.startupVideoProfilePending = needsStartupVideoProfile(desiredProfile);
     this.encodedStreamsEnabled = !!videoPool && supportsBrowserEncoding();
+    let allocatedConnection: RTCPeerConnection | null = null;
     try {
-      this.connection = new RTCPeerConnection({
+      this.connection = allocatedConnection = new RTCPeerConnection({
         ...(this.encodedStreamsEnabled ? { encodedInsertableStreams: true } : {}),
         iceServers: iceServersWithNatPrediction(
           iceConfig.iceServers,
@@ -144,11 +149,13 @@ export class HostPeer {
           iceConfig.natPredictionStunUrls,
         ),
       });
+      if (events.onInputChannel) events.onInputChannel(this.connection.createDataChannel(INPUT_CHANNEL), this.connection);
     } catch (error) {
+      allocatedConnection?.close();
       stopSenderVideoTrack(this.senderVideoTrack);
       throw error;
     }
-    observeDebugConnection(this.connection, { connectionId, peerId, role: "send" });
+    this.releaseDebug = observeDebugConnection(this.connection, { connectionId, peerId, role: "send" });
     this.localIceCandidates = new NatPredictionCandidateEmitter(
       this.natPredictionEnabled,
       (candidate) => this.sendIceCandidate(candidate),
@@ -513,7 +520,9 @@ export class HostPeer {
     if (this.disposed) {
       return;
     }
+    this.releaseDebug();
     this.lifetime.abort();
+    retireSenderQualityEvidence(this.connectionId);
     this.nextNegotiationEpoch();
     this.ordinaryAnswerEpoch = null;
     this.pendingNegotiation = false;
@@ -746,7 +755,7 @@ export class HostPeer {
         return;
       }
       const audio = this.audioSender;
-      if (audio?.track && screenAudioSenderCeiling(audio.getParameters(),
+      if (audio?.track && audioSenderCeiling(audio.getParameters(),
         screenAudioBitrate(this.desiredProfile.maxAudioBitrate)) !== audio.getParameters().encodings[0]?.maxBitrate) {
         // Never await sender work inside negotiation: source replacement can
         // already be waiting for this negotiation queue to finish.
@@ -756,8 +765,10 @@ export class HostPeer {
           const applied = await this.configureSender(this.videoSender, audio, {
             profile: this.desiredProfile, profileRevision: revision, video: false, audio: true,
           });
-          if (!applied && !this.disposed && revision === this.profileRevision) this.fail();
-        }).catch(error => this.fail(error));
+          // The negotiated ceiling changed independently of the requested
+          // bitrate. Keep the old readback, but let an explicit update retry.
+          if (!applied && !this.disposed && revision === this.profileRevision) this.appliedAudioBitrate = null;
+        }).catch(error => debugError("webrtc", "audio-parameters-failed", error, { connectionId: this.connectionId }));
       }
       await this.flushCandidates();
       if (this.ownsAnswer(epoch)) {
@@ -834,7 +845,9 @@ export class HostPeer {
         },
       ));
       const capture = captureMetrics(captureTrack);
-      debugTrack(captureTrack, { connectionId: this.connectionId, event: "sample" });
+      debugTrack(senderCaptureTrack(captureTrack), {
+        connectionId: this.connectionId, event: "sample", role: "sender-input", senderTrackId: captureTrack.id,
+      });
       const metrics = { ...(await metricsPromise), ...capture };
       if (
         this.disposed ||
@@ -936,7 +949,7 @@ export class HostPeer {
     if (mutation.audio && audioSender) {
       if (audioSender.track) {
         try {
-          audioSenderParameters = await this.waitForOperation(() => configureScreenAudioSender(
+          audioSenderParameters = await this.waitForOperation(() => configureAudioSender(
             audioSender,
             screenAudioBitrate(profile.maxAudioBitrate),
           ));

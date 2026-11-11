@@ -1,6 +1,6 @@
 import { afterEach, expect, test, vi } from "vitest";
 import { CHAT_HISTORY_LIMIT, CHAT_OVERLAY_DURATION_MS, RoomInteractionSession, type RoomInteraction } from "../src/client/lib/room-interactions";
-import { normalizeChatText } from "../src/shared/room-interactions";
+import { REACTION_IDS, normalizeChatText } from "../src/shared/room-interactions";
 import { formatChatTranscript } from "../src/client/lib/room-chat-export";
 
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
@@ -14,6 +14,26 @@ function setup() {
 }
 const message = (id: string): RoomInteraction => ({ type: "room-interaction", id, requestId: "request_1234", occurredAt: Date.now(),
   sender: { peerId: "other_peer_1234", role: "viewer", displayName: "朋友" }, payload: { kind: "chat", text: "Hello" } });
+
+test.each([
+  { advertised: undefined, expected: ["laugh", "eyes", "wow", "wave", "heart", "clap", "party", "fire", "star", "sleep", "tomato", "poop"] },
+  { advertised: ["heart", "thumbsup", "future-effect"], expected: ["thumbsup", "heart"] },
+  { advertised: [], expected: [] },
+])("sends only known Server-supported reactions: $advertised", ({ advertised, expected }) => {
+  const send = vi.fn(() => true);
+  const session = new RoomInteractionSession(send, Date.now, advertised);
+  session.authenticated("self_peer_1234");
+  session.receive({ type: "room-interactions-ready", serverTime: Date.now() });
+  expect(session.getSnapshot().reactionIds).toEqual(expected);
+  for (const reaction of REACTION_IDS.filter(id => !expected.includes(id))) {
+    expect(session.send({ kind: "reaction", reaction, targetPeerId: "other_peer_1234" })).toBe(false);
+  }
+  expect(send).toHaveBeenCalledTimes(1); // Unsupported commands never reach signaling.
+  expect(session.send(advertised?.includes("thumbsup")
+    ? { kind: "reaction", reaction: "thumbsup" }
+    : { kind: "chat", text: "Still here" })).toBe(true);
+  session.close();
+});
 
 test("appearance is local, preserves a running flight, survives re-admission and resets with the room", () => {
   const { session, send } = setup();
@@ -30,19 +50,39 @@ test("appearance is local, preserves a running flight, survives re-admission and
   expect(session.getSnapshot().overlayMessages).toEqual([]);
   session.disconnected();
   session.authenticated("replacement_peer");
-  expect(session.getSnapshot().overlayAppearance).toEqual({ scale: 1.3, opacity: .4 });
+  expect(session.getSnapshot().overlayAppearance).toMatchObject({ scale: 1.3, opacity: .4 });
   session.close();
-  expect(session.getSnapshot().overlayAppearance).toEqual({ scale: 1, opacity: 1 });
+  expect(session.getSnapshot().overlayAppearance).toMatchObject({ scale: 1, opacity: 1 });
   session.setOverlayAppearance({ scale: 1.2, opacity: .5 });
-  expect(session.getSnapshot().overlayAppearance).toEqual({ scale: 1, opacity: 1 });
+  expect(session.getSnapshot().overlayAppearance).toMatchObject({ scale: 1, opacity: 1 });
 });
 
 test("appearance bounds preserve readable text and reject non-finite input", () => {
   const { session } = setup();
   session.setOverlayAppearance({ scale: 100, opacity: -1 });
-  expect(session.getSnapshot().overlayAppearance).toEqual({ scale: 1.3, opacity: .4 });
+  expect(session.getSnapshot().overlayAppearance).toMatchObject({ scale: 1.3, opacity: .4 });
   session.setOverlayAppearance({ scale: NaN, opacity: 1 });
-  expect(session.getSnapshot().overlayAppearance).toEqual({ scale: 1.3, opacity: .4 });
+  expect(session.getSnapshot().overlayAppearance).toMatchObject({ scale: 1.3, opacity: .4 });
+  session.close();
+});
+
+test("new overlay speed owns animation expiry without restarting an active flight", () => {
+  const { session } = setup();
+  session.receive({ type: "room-interactions-ready", serverTime: Date.now() });
+  session.setOverlayEnabled(true);
+  session.setOverlayVisible(true);
+  session.receive(message("original_speed"));
+  const flights = session.getSnapshot().overlayMessages;
+  session.setOverlayAppearance({ speed: .5, colorBySender: true });
+  expect(session.getSnapshot().overlayMessages).toBe(flights);
+  vi.advanceTimersByTime(CHAT_OVERLAY_DURATION_MS);
+  expect(session.getSnapshot().overlayMessages).toEqual([]);
+  session.receive(message("slower_speed"));
+  expect(session.getSnapshot().overlayMessages[0].durationMs).toBe(12000);
+  vi.advanceTimersByTime(6000);
+  expect(session.getSnapshot().overlayMessages).toHaveLength(1);
+  vi.advanceTimersByTime(6000);
+  expect(session.getSnapshot().overlayMessages).toEqual([]);
   session.close();
 });
 
@@ -77,6 +117,7 @@ test("data needs explicit readiness, waits for server echo, and has no offline r
   expect(session.getSnapshot().confirmed?.payload).toEqual({ kind: "chat", text: "Hi" });
   vi.advanceTimersByTime(800);
   expect(session.send({ kind: "reaction", reaction: "tomato", targetPeerId: "other_peer_1234" })).toBe(true);
+  const retired = session.getSnapshot().pending!;
   session.disconnected();
   expect(session.getSnapshot()).toMatchObject({ ready: false, pending: null, error: "unconfirmed", reactions: [] });
   const count = send.mock.calls.length;
@@ -84,6 +125,34 @@ test("data needs explicit readiness, waits for server echo, and has no offline r
   expect(send.mock.calls.slice(count)).toEqual([[{ type: "subscribe-room-interactions" }]]);
   expect(session.getSnapshot().messages).toHaveLength(1);
   expect(session.getSnapshot().error).toBe("unconfirmed");
+  session.receive({ type: "room-interactions-ready", serverTime: Date.now() });
+  session.receive({ ...message("retired_echo"), requestId: retired.requestId, payload: retired.payload,
+    sender: { peerId: "self_peer_1234", role: "host", displayName: "Host" } });
+  expect(session.getSnapshot()).toMatchObject({ confirmed: null, pending: null, error: "unconfirmed" });
+  session.close();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+test("a delayed own confirmation restarts cooldown before the next interaction", () => {
+  const { session } = setup();
+  session.receive({ type: "room-interactions-ready", serverTime: Date.now() });
+  const payload = { kind: "reaction", reaction: "poop", targetPeerId: "other_peer_1234" } as const;
+  expect(session.send(payload)).toBe(true);
+  const first = session.getSnapshot().pending!;
+  vi.advanceTimersByTime(120);
+  const acceptedAt = Date.now();
+  vi.advanceTimersByTime(60);
+  session.receive({ ...message("delayed_reaction"), occurredAt: acceptedAt, requestId: first.requestId, payload,
+    sender: { peerId: "self_peer_1234", role: "viewer", displayName: "Me" } });
+  vi.advanceTimersByTime(620); // The send-time 800ms has elapsed, but acceptance was later.
+  expect(session.getSnapshot()).toMatchObject({ pending: null, coolingDown: true });
+  expect(session.send(payload)).toBe(false);
+  vi.advanceTimersByTime(179);
+  expect(session.send(payload)).toBe(false);
+  vi.advanceTimersByTime(1);
+  expect(session.send(payload)).toBe(true);
+  // Even a second request with no outbound delay now respects the Host's interval.
+  expect(Date.now() - acceptedAt).toBeGreaterThanOrEqual(800);
   session.close();
   expect(vi.getTimerCount()).toBe(0);
 });
@@ -117,10 +186,22 @@ test("rejection and timeout leave delivery unconfirmed without automatic retries
   expect(session.getSnapshot()).toMatchObject({ error: "rate-limited", pending: null, confirmed: null });
   vi.advanceTimersByTime(800);
   session.send({ kind: "chat", text: "Try me" });
+  const pending = session.getSnapshot().pending!;
   const count = send.mock.calls.length;
   vi.advanceTimersByTime(6000);
   expect(session.getSnapshot()).toMatchObject({ error: "unconfirmed", pending: null, confirmed: null });
   expect(send).toHaveBeenCalledTimes(count);
+  const echoed = { ...message("late_confirmed"), requestId: pending.requestId, payload: pending.payload,
+    sender: { peerId: "self_peer_1234", role: "viewer" as const, displayName: "Me" } };
+  session.receive(echoed);
+  expect(session.getSnapshot()).toMatchObject({ error: null, pending: null, coolingDown: true, confirmed: { id: "late_confirmed" } });
+  expect(session.send({ kind: "chat", text: "Next attempt" })).toBe(false);
+  vi.advanceTimersByTime(800);
+  expect(session.send({ kind: "chat", text: "Next attempt" })).toBe(true);
+  const rejected = session.getSnapshot().pending!;
+  vi.advanceTimersByTime(5000);
+  session.receive({ type: "room-interaction-rejected", requestId: rejected.requestId, reason: "busy" });
+  expect(session.getSnapshot()).toMatchObject({ error: "busy", pending: null });
   session.close();
 });
 
@@ -169,8 +250,9 @@ test("late echoes do not confirm a newer same-text request or erase its rejectio
   expect(session.getSnapshot().confirmed).toBeNull();
   expect(session.getSnapshot().pending?.requestId).toBe(next.requestId);
   session.receive({ type: "room-interaction-rejected", requestId: next.requestId, reason: "busy" });
+  vi.advanceTimersByTime(800);
   session.receive({ ...echo, id: "late_event_5678" });
-  expect(session.getSnapshot()).toMatchObject({ confirmed: null, error: "busy" });
+  expect(session.getSnapshot()).toMatchObject({ confirmed: null, error: "busy", coolingDown: false });
   expect(session.getSnapshot().messages).toHaveLength(2);
   session.close();
 });

@@ -15,8 +15,8 @@ import {
 import { CaptureSourcePicker } from "../../../src/client/components/living/CaptureSourcePicker";
 import { RoomInteractions } from "../../../src/client/components/living/RoomInteractions";
 import { RoomInteractionSession } from "../../../src/client/lib/room-interactions";
-import { RoomChatToggle } from "../../../src/client/components/living/RoomChatOverlay";
-import { HostMicrophone } from "../../../src/client/components/living/HostMicrophone";
+import { RoomChatOverlaySettings, RoomChatToggle } from "../../../src/client/components/living/RoomChatOverlay";
+import { HostShareControls } from "../../../src/client/components/living/HostShareControls";
 import { PlaybackControlsView } from "../../../src/client/components/living/PlaybackControls";
 import { StatusIndicator } from "../../../src/client/components/living/StatusIndicator";
 import { Lcd, RoomChip, RoomCodePlaceholder, RoomAdmissionBadge } from "../../../src/client/components/living/RoomChip";
@@ -42,7 +42,7 @@ import {
 } from "../../../src/client/media/viewer-presentation";
 import { gameMarkup, createGame } from "../../assets/game.js";
 import { sketchMarkup } from "../../assets/sketch.js";
-import { BEAT, INVITE_CUES } from "../score.js";
+import { BEAT, INVITE_CUES } from "./score.js";
 import { point } from "./cursor";
 import "../../../src/client/styles.css";
 import "./ui.css";
@@ -194,7 +194,6 @@ function Screen({ shot }: { shot: Shot }) {
       <AppHeader
         homeHref={launcher ? "/client" : "/"}
         atHome={!viewer}
-        showAppConnection={shot !== "picker"}
         led={
           launcher ? undefined : (
             <LedStrip
@@ -208,10 +207,12 @@ function Screen({ shot }: { shot: Shot }) {
       {launcher ? (
         <main className="lr-client-launch">
           <LauncherForm
+            startupSite="" onToggleStartupSite={() => {}}
             mode={shot}
             onModeChange={noop}
-            site=""
+            sites={[]}
             onRemoveSite={noop}
+            onSelectSite={noop}
             localAccessPassword=""
             onLocalAccessPasswordChange={noop}
             onSubmit={(event) => event.preventDefault()}
@@ -234,7 +235,11 @@ function Screen({ shot }: { shot: Shot }) {
                 picture={{ supported: true, active: false, failed: false, toggle: async () => {} }}
                 togglePlayback={noop} toggleFullscreen={noop} toggleMute={noop} setLevel={noop}
                 onToggleTheater={noop} onReconnect={noop} reconnectAvailable
-                extraActions={<RoomChatToggle session={session} />} />}
+                settings={{ pictureFit: "contain", setPictureFit: noop, pictureRotation: 0, setPictureRotation: noop,
+                  route: { preference: "auto", onChange: noop, sfuAvailable: true, sfuOnly: false, peerOnly: false,
+                    disabled: false, rejected: false } }}
+                overlayAction={<RoomChatToggle session={session} />}
+                overlaySettings={<RoomChatOverlaySettings session={session} />} />}
               {shot === "picker" && (
                 <CaptureSourcePicker
                   nativeSources={{
@@ -277,15 +282,13 @@ function Screen({ shot }: { shot: Shot }) {
                 </div>
               )}
             </StageTv>
-            {!viewer && <div className="lr-host-share-controls lr-media-controls" role="group" aria-label={t("host.shareControls")}>
-              <HostMicrophone enabled={false} volume={1} onToggle={noop} />
-              {live && <>
-                <Btn icon="pause" cap="host.pause" title="host.pause" hint="hint-pause" draw="host-share-toggle" />
+            {!viewer && <HostShareControls actions={live ? <>
                 <Btn icon="switchSource" cap="host.switchSource" title="host.switchSource" hint="hint-switch-source" />
-              </>}
-              <Btn icon="sliders" cap="host.settings.button" title="host.advanced" hint="hint-advanced" expanded={false} />
-              {live && <Btn icon="stop" tone="danger" cap="host.stop" title="host.stop" hint="hint-share-stop" />}
-            </div>}
+              </> : null}
+              settings={<Btn icon="sliders" cap="host.settings.button" title="host.advanced" hint="hint-advanced" expanded={false} />}
+              pause={live && <Btn icon="pause" cap="host.pause" title="host.pause" hint="hint-pause" draw="host-share-toggle" />}
+              ending={live && <Btn icon="stop" tone="danger" cap="host.stop" title="host.stop" hint="hint-share-stop" />}
+            />}
             <div className="lr-stage-notices" />
             <RoomInteractions
               session={live ? session : null}
@@ -304,22 +307,22 @@ function Screen({ shot }: { shot: Shot }) {
             />
           </div>
           <div className="lr-deck">
-            <div className={`lr-row${viewer ? " lr-viewer-summary-row" : ""}`}>
-              <div className={`lr-row-group${viewer ? " lr-viewer-room-slot" : ""}`}>
+            <div className={`lr-row ${viewer ? "lr-viewer-summary-row" : "lr-host-summary-row"}`}>
+              <div className={`lr-row-group ${viewer ? "lr-viewer-room-slot" : "lr-host-room-slot"}`}>
                 <FieldCap k="common.roomCode" />
                 {viewer ? <Lcd code={roomId} /> : live ? <>
                   <RoomChip roomId={roomId} onReplace={noop} />
                   <RoomAdmissionBadge policy="private" passwordEnabled={false} />
                 </> : <RoomCodePlaceholder />}
               </div>
-              {viewer ? <div className="lr-row-group lr-viewer-host-slot"><Glyph name="tv" size={18} /><b>{name}</b></div> : <span className="lr-spacer" />}
+              {viewer && <div className="lr-row-group lr-viewer-host-slot"><Glyph name="tv" size={18} /><b>{name}</b></div>}
               <div className={viewer ? "lr-viewer-personal-controls" : "lr-host-personal-controls"}>
                 <div className={`lr-row-group lr-group-name ${viewer ? "lr-viewer-self-slot" : "lr-host-identity-slot"}`}>
                   <NameTag name={viewer ? names[0] : name} identity={viewer ? guests[0] : host} />
-                  <Btn icon="pencil" cap="common.edit" title="host.nameEdit" hint="hint-rename" />
+                  <Btn icon="pencil" cap="common.edit" collapsibleCaption title="host.nameEdit" hint="hint-rename" />
                 </div>
                 <div className={`lr-row-group lr-group-actions ${viewer ? "lr-viewer-actions-slot" : "lr-host-diagnostics-slot"}`}>
-                  <Btn icon="gauge" cap="host.details" title="host.details" hint="hint-details" disabled={!live} />
+                  <Btn icon="gauge" cap="host.details" title="host.details.show" hint="hint-details" disabled={!live} />
                   <Btn icon="network" cap="host.topology" title="host.topology.show" hint="hint-topology" />
                 </div>
               </div>
@@ -365,7 +368,7 @@ function Screen({ shot }: { shot: Shot }) {
                   </div>
                   <span className="lr-divider" aria-hidden="true" />
                   <RowGroup>
-                    <span className="lr-toggle" role="group" aria-label={t("host.policy")} data-selected="private">
+                    <span className="lr-toggle" role="group" aria-label={t("host.policy")}>
                       <button type="button" aria-pressed={false}><Glyph name="globe" size={19} /><Cap k="host.policy.open" /></button>
                       <button type="button" className="is-selected" aria-pressed><Glyph name="lock" size={19} /><Cap k="host.policy.private" /></button>
                     </span>

@@ -14,6 +14,10 @@
 
 #include "portal.h"
 
+// Desktop pixels are square. Constrain the source before downstream scaling
+// advertises a PAR range that PipeWire can fixate to 1/G_MAXINT.
+static const char desktop_source_caps[] = "video/x-raw,pixel-aspect-ratio=1/1";
+
 enum {
   kCaptureProtocol = 7,
   kMaxOutputs = 6,
@@ -74,6 +78,7 @@ struct CaptureRun {
   guint original_output;
   const EncoderInfo *encoder_info;
   const char *restore_token;
+  PiikPortalCapture *portal;
   GMutex lock;
   char *failure;
   gint stopping;
@@ -321,9 +326,10 @@ static int write_probe(void) {
       json,
       "{\"protocol\":%d,\"platform\":\"linux\",\"platformBuild\":%s,"
       "\"videoCapture\":%s,\"softwareVP8\":false,\"processAudio\":false,\"systemAudio\":%s,\"microphone\":%s,"
-      "\"adapters\":[",
+      "\"remoteInput\":%s,\"adapters\":[",
       kCaptureProtocol, build, video ? "true" : "false",
-      audio ? "true" : "false", audio ? "true" : "false");
+      audio ? "true" : "false", audio ? "true" : "false",
+      video && piik_portal_input_available() ? "true" : "false");
   g_free(build);
   if (encoders->len > 0) {
     g_string_append(json,
@@ -538,17 +544,28 @@ static gboolean configure_encoder(VideoOutput *output) {
   }
   set_numeric_property(G_OBJECT(output->encoder), "key-int-max",
                        output->profile.frame_rate * 2);
+  set_numeric_property(G_OBJECT(output->encoder), "gop-size",
+                       output->profile.frame_rate * 2);
   set_numeric_property(G_OBJECT(output->encoder), "b-frames", 0);
+  set_numeric_property(G_OBJECT(output->encoder), "bframes", 0);
   set_numeric_property(G_OBJECT(output->encoder), "ref-frames", 1);
   set_optional_boolean(G_OBJECT(output->encoder), "cabac", FALSE);
   set_optional_boolean(G_OBJECT(output->encoder), "aud", TRUE);
   set_optional_boolean(G_OBJECT(output->encoder), "zerolatency", TRUE);
   set_optional_enum(G_OBJECT(output->encoder), "rate-control", "cbr");
+  set_optional_enum(G_OBJECT(output->encoder), "rc-mode", "cbr");
   guint usage = output->profile.preference == kPreferResolution
                     ? 1
                     : run->profile.preference == kPreferFramerate ? 7 : 4;
   set_numeric_property(G_OBJECT(output->encoder), "target-usage", usage);
   return TRUE;
+}
+
+static gboolean prepare_encoder(VideoOutput *output) {
+  if (configure_encoder(output)) return TRUE;
+  output->failed = TRUE;
+  output->enabled = FALSE;
+  return output->layer != output->run->original_output;
 }
 
 static gboolean supported_h264_profile(guint8 profile, guint8 constraints, guint8 level) {
@@ -702,6 +719,7 @@ static gboolean set_output_active(VideoOutput *output, gboolean enabled) {
 }
 
 static gboolean apply_control(CaptureRun *run, char *line) {
+  if (g_str_has_prefix(line, "I ")) return piik_portal_input(run->portal, line + 2);
   char *values[4] = {0};
   guint count = 0;
   g_auto(GStrv) tokens = g_strsplit_set(line, " \t\r", -1);
@@ -938,10 +956,14 @@ static gboolean bus_message(GstBus *bus, GstMessage *message, gpointer data) {
     } else if (!failed->failed) {
       failed->failed = TRUE;
       set_output_active(failed, FALSE);
+      // A byte limit can split a localized diagnostic's final UTF-8 character.
+      // Keep this optional error valid so the Go reader retains healthy outputs.
+      char *detail = g_utf8_make_valid(cause, MIN(strlen(cause), 512));
       if (!write_frame(6, 0, (guint8)failed->layer, 0, 0, 0, 0,
-                       (const guint8 *)cause, MIN(strlen(cause), 512))) {
+                       (const guint8 *)detail, strlen(detail))) {
         fail_run(run, "native media output closed");
       }
+      g_free(detail);
     }
     g_clear_error(&error);
     g_free(debug);
@@ -1025,9 +1047,10 @@ static GstFlowReturn video_sample(GstAppSink *sink, gpointer data) {
     char *status = g_strdup_printf(
         "{\"state\":\"active\",\"codec\":\"h264\",\"hardwareOnly\":true,"
         "\"profileLevelId\":\"%s\",\"width\":%u,\"height\":%u,"
-        "\"fps\":%u,\"restoreToken\":%s,\"outputs\":%s}",
-        nal.profile_level_id, run->profile.width, run->profile.height,
-        run->profile.frame_rate, token, profiles);
+        "\"fps\":%u,\"restoreToken\":%s,\"outputs\":%s,\"remoteInput\":%s}",
+        nal.profile_level_id, width, height,
+        run->profile.frame_rate, token, profiles,
+        run->portal != NULL && run->portal->remote_input ? "true" : "false");
     g_free(token);
     g_free(profiles);
     gboolean active_written = write_status(status);
@@ -1089,14 +1112,28 @@ static int run_pipeline(CaptureRun *run, const char *starting_status) {
     fail_run(run, "native media output closed");
     goto stopped;
   }
+  for (guint index = 0; index < run->output_count; ++index) {
+    if (run->outputs[index].failed && !write_frame(6, 0, (guint8)index, 0, 0, 0, 0,
+        (const guint8 *)"hardware encoder configuration failed",
+        strlen("hardware encoder configuration failed"))) {
+      fail_run(run, "native media output closed");
+      goto stopped;
+    }
+  }
   GstStateChangeReturn state =
       gst_element_set_state(run->pipeline, GST_STATE_PLAYING);
-  if (state == GST_STATE_CHANGE_FAILURE) {
-    fail_run(run, "GStreamer pipeline failed to start");
-    goto stopped;
-  }
-  if (gst_element_get_state(run->pipeline, NULL, NULL, 5 * GST_SECOND) ==
-      GST_STATE_CHANGE_FAILURE) {
+  if (state == GST_STATE_CHANGE_FAILURE ||
+      gst_element_get_state(run->pipeline, NULL, NULL, 5 * GST_SECOND) ==
+          GST_STATE_CHANGE_FAILURE) {
+    // State changes can fail before the main loop dispatches the queued error.
+    // Preserve the same primary cause and diagnostics as a live pipeline error.
+    GstBus *failed_bus = gst_element_get_bus(run->pipeline);
+    GstMessage *message = gst_bus_pop_filtered(failed_bus, GST_MESSAGE_ERROR);
+    if (message != NULL) {
+      bus_message(failed_bus, message, run);
+      gst_message_unref(message);
+    }
+    gst_object_unref(failed_bus);
     fail_run(run, "GStreamer pipeline failed to start");
     goto stopped;
   }
@@ -1149,6 +1186,12 @@ static char *pipewire_target(const PiikPortalCapture *portal) {
       : g_strdup_printf("path=%u", portal->node_id);
 }
 
+static void portal_closed(XdpSession *session, gpointer data) {
+  (void)session;
+  CaptureRun *run = data;
+  fail_run(run, "desktop sharing permission ended");
+}
+
 static int capture_video(int count, char **values) {
   CaptureRun run = {.last_input_timestamp = GST_CLOCK_TIME_NONE};
   gboolean encoded = count > 1 && strcmp(values[1], "--encoded-video") == 0;
@@ -1165,8 +1208,9 @@ static int capture_video(int count, char **values) {
   const EncoderInfo *encoder_info = g_ptr_array_index(encoders, encoder_index);
   GError *error = NULL;
   PiikPortalCapture portal = {.pipewire_fd = -1};
+  gboolean remote_input = g_strcmp0(g_getenv("PIIK_CAPTURE_REMOTE_INPUT"), "1") == 0;
   if (!encoded && !piik_portal_capture_open(
-          g_getenv("PIIK_XDP_RESTORE_TOKEN"), &portal, &error)) {
+          g_getenv("PIIK_XDP_RESTORE_TOKEN"), remote_input, &portal, &error)) {
     fprintf(stderr, "Piik capture unavailable: %s\n",
             error == NULL ? "screen selection failed" : error->message);
     g_clear_error(&error);
@@ -1184,9 +1228,9 @@ static int capture_video(int count, char **values) {
   } else {
     char *target = pipewire_target(&portal);
     g_string_append_printf(pipeline_text,
-        "pipewiresrc name=source fd=%d %s do-timestamp=true ! "
+        "pipewiresrc name=source fd=%d %s do-timestamp=true ! %s ! "
         "videorate drop-only=true ! video/x-raw,framerate=%u/1 ! tee name=frames ",
-        portal.pipewire_fd, target, run.profile.frame_rate);
+        portal.pipewire_fd, target, desktop_source_caps, run.profile.frame_rate);
     g_free(target);
   }
   for (guint index = 0; index < run.output_count; ++index) {
@@ -1222,6 +1266,8 @@ static int capture_video(int count, char **values) {
   run.pipeline = pipeline;
   run.encoder_info = encoder_info;
   run.restore_token = portal.restore_token;
+  run.portal = &portal;
+  if (portal.session != NULL) g_signal_connect(portal.session, "closed", G_CALLBACK(portal_closed), &run);
   g_mutex_init(&run.lock);
   int result = 2;
   GstElement *source = gst_bin_get_by_name(GST_BIN(pipeline), "source");
@@ -1247,19 +1293,18 @@ static int capture_video(int count, char **values) {
     char *name = g_strdup_printf("encoder%u", index);
     output->encoder = gst_bin_get_by_name(GST_BIN(pipeline), name);
     g_free(name);
-    if (output->encoder == NULL || !configure_encoder(output)) {
-      fprintf(stderr, "Piik capture unavailable: hardware encoder is incompatible\n");
-      write_frame(6, 0, (guint8)index, 0, 0, 0, 0,
-          (const guint8 *)"hardware encoder configuration failed",
-          strlen("hardware encoder configuration failed"));
-      goto cleanup;
-    }
+    if (output->encoder == NULL) goto cleanup;
     output->branch = GST_ELEMENT(gst_object_get_parent(GST_OBJECT(output->encoder)));
     name = g_strdup_printf("gate%u", index);
     output->gate = gst_bin_get_by_name(GST_BIN(pipeline), name);
     g_free(name);
     if (output->branch == NULL || output->branch == pipeline || output->gate == NULL) goto cleanup;
     if (!isolate_output(output)) goto cleanup;
+    if (!prepare_encoder(output)) {
+      fprintf(stderr, "Piik capture unavailable: hardware encoder is incompatible\n");
+      goto cleanup;
+    }
+    if (output->failed) continue;
     name = g_strdup_printf("output%u", index);
     GstElement *sink = gst_bin_get_by_name(GST_BIN(pipeline), name);
     g_free(name);
@@ -1284,8 +1329,9 @@ static int capture_video(int count, char **values) {
       "\"adapterIndex\":0,\"adapterName\":%s,"
       "\"adapterIdentity\":\"gstreamer-hardware-h264\","
       "\"encoderIndex\":%u,\"encoderName\":%s,"
-      "\"encoderIdentity\":%s,\"outputs\":%s}",
-      adapter_name, encoder_index, encoder_name, encoder_identity, profiles);
+      "\"encoderIdentity\":%s,\"outputs\":%s,\"remoteInput\":%s}",
+      adapter_name, encoder_index, encoder_name, encoder_identity, profiles,
+      portal.remote_input ? "true" : "false");
   g_free(adapter_name);
   g_free(encoder_name);
   g_free(encoder_identity);
@@ -1293,6 +1339,7 @@ static int capture_video(int count, char **values) {
   result = run_pipeline(&run, starting);
   g_free(starting);
 cleanup:
+  if (portal.session != NULL) g_signal_handlers_disconnect_by_data(portal.session, &run);
   if (run.encoded_source != NULL) gst_object_unref(run.encoded_source);
   for (guint index = 0; index < run.output_count; ++index) {
     if (run.outputs[index].encoder != NULL) gst_object_unref(run.outputs[index].encoder);

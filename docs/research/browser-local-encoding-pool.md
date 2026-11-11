@@ -101,9 +101,12 @@ around fallback was 271 ms for H264 and 80 ms for VP8. Source-wide fallback
 therefore has a measurable handoff cost, even without a resolution drop or
 connection failure. This does not establish low-end hardware capacity.
 
-An unmatched negotiated codec is instead connection-local. A Chrome 154
-late-Viewer control reproduced all members losing pooling when only the new
-Viewer advertised different codec parameters. Scoped fallback now preserves
+An unmatched negotiated codec or sender attachment failure is connection-local.
+Delayed attachment rejection controls retain the healthy sibling's producer,
+restore only the failing member's ordinary sender, and admit a later member to
+that same producer. A Chrome 154 late-Viewer control reproduced all members
+losing pooling when only the new Viewer advertised different codec parameters.
+Scoped fallback now preserves
 the first Viewer's producer and delivers fresh pictures to both Viewers in
 VP8 1080p and H264 4K controls. Unit counterfactuals cover admission and active
 codec changes; producer failure retains its existing source-wide fallback.
@@ -328,6 +331,55 @@ without Piik's pool, startup guard, quality controller or repeated parameter
 writes. It also reproduced the tab restriction with VP8. Keeping the original
 preview playing and using `resizeMode:none` did not remove it.
 
+Two fresh-process Chrome 154 controls on 2026-10-15 rechecked current ordinary
+and pooled sending with simple Canvas bars, H264 / 1080p30 / balanced / 5 Mbps,
+14 seconds at 400 kbps and 40 seconds after removing the rate limit. Ordinary
+sending recovered from 720p to 1080p about ten seconds after release. The pooled
+connection and its original producer both regained their 5 Mbps target; this
+simple scene stayed at 1080p even while constrained. Neither case refreshed or
+recreated its connection. These controls verify that current Browser budget
+recovery can reach the encoder; they do not invalidate the textured-scene or
+display-capture results.
+
+A periodic variant on the same date used 15 healthy seconds, three one-second
+400 kbps limits separated by nine unconstrained seconds, and a final 35-second
+recovery. Ordinary sending regained a 5 Mbps outgoing estimate six seconds after
+the final release, but decoded 720p persisted until 19 seconds after release.
+Pooled sending also downscaled and recovered, retaining its original producer;
+these single runs do not rank the two paths. A 1 Mbps ordinary control with the
+same timing retained 1080p without observed packet drops or freezes. The simple
+scene used about 600 kbps before shaping; the 400 kbps pulse therefore caused
+real congestion, not merely a harmless estimate change. The receiver negotiated
+32 kbps Opus despite the requested 128 kbps, limiting the audio load covered.
+These controls support interrupted recovery between short disturbances, not a
+universal over-sensitive threshold or permanent lock. Bandwidth recovery and
+encoder resolution recovery must be observed separately.
+
+The later textured-Canvas controls used Chrome 154.0.8037.98, two real Browser
+receivers, the same 1080p30 / balanced / 5 Mbps profile, and three one-second
+400 kbps UDP limits after 30 healthy seconds. Pulses were separated by nine
+unconstrained seconds, followed by 75 seconds of recovery. One Viewer was
+shaped; the other retained 1080p throughout. Recovery below requires five
+consecutive one-second observations, not a single frame or estimate spike.
+
+| Sender | Lowest decoded height | Video target at least 4.5 Mbps after final release | Decoded 1080p at least 20 fps after final release |
+| --- | ---: | ---: | ---: |
+| Product shared encoding | 360p | 15.3 s | 23.5 s |
+| Product ordinary sender | 360p | 6.1 s | 22.5 s |
+| Bare WebRTC sender | 270p | 8.2 s | 32.7 s |
+
+The bare control retains the same source, receiver and shaper while replacing
+HostPeer/pooling with a plain PeerConnection, codec preference and initial sender
+limits. Producer traces show restored allocation reaching the pooled encoder
+before its resolution recovered. All three retained their connections and
+cleaned up. These single runs isolate a mechanism, not a ranking or field
+diagnosis. A separate 2.5 Mbps, one-second shared-encoding control retained
+1080p without packet loss; a 400 kbps limit is severe congestion for this scene,
+even when brief. H264 recovery latency therefore cannot all be attributed to
+Piik's pool, nor can every small network disturbance be called over-sensitive.
+The [coupled Native controls](./webrtc-encoder-pool.md#budget-restoration)
+separate transport recovery from Native encoding and frame assembly.
+
 **Short disturbances can enter the persistent state.** Two one-second rate/loss
 pulses, each followed by 40 unconstrained seconds, took the bare tab sender from
 778p to 418p and then 238p; the actual Piik pool comparison ended at 148p.
@@ -543,8 +595,8 @@ Reapplying exact dimensions to the original track did not unblock it.
 
 The Piik sender boundary now forwards bounded raw display frames using
 [Chromium's track streams](https://developer.chrome.com/docs/capabilities/web-apis/mediastreamtrack-insertable-media-processing),
-without resizing, re-encoding or generated cadence. Camera/received tracks and
-unsupported Browsers keep ordinary clones. In the textured-tab comparison,
+without resizing, re-encoding or generated cadence. Ordinary camera/received
+senders and unsupported Browsers keep ordinary clones. In the textured-tab comparison,
 all but the initial source frame stayed 1904x1048; output escaped 192p through
 262/390p to 524p. It still remained 524p after 125 recovery seconds. This removes
 the reproduced capture lock, not content-dependent encoder hysteresis or every
@@ -640,11 +692,13 @@ Piik regression. The capture and carrier repairs above address their reproduced
 defects, not every content-dependent adaptation state.
 Do not weaken candidate proof, impose output floors or reset encoders periodically.
 
-Use actual source frames, producer/carrier histories and receiver RTCStats
-together; settings and configured ceilings are not frame evidence. Some headless
-runs lost presentation callbacks while decoding continued. Raw traces and fixture
-variants remain ignored. Matched field Host evidence is still needed to separate
-capture feedback, encoder adaptation and a continuing transport limitation.
+Capture diagnostics read the optional [browser track frame counters](https://w3c.github.io/mediacapture-extensions/#mediastreamtrack-statistics)
+alongside producer, carrier and receiver RTCStats. Original-source and isolated
+capture-input tracks keep their own identities; generated sender `media-source`
+statistics describe input after that isolation. Compare cumulative counts within
+one track lifetime using event timestamps. `discardedFrames` counts frames
+discarded to meet the capture frame-rate target. Settings and ceilings describe
+configuration. Raw traces and fixture variants remain ignored.
 
 ## Cost And Accounting
 
@@ -698,6 +752,12 @@ The pool check expects one output owner per compatible allocation, not one
 owner for children with different bandwidth budgets. Set
 `--network --auto --short-pulse` for a 45-second warmup, one-second constraint
 and 40-second recovery instead of the ordinary 14-second constraint. Set
+`--network --auto --repeated-pulses --textured --rate=400000 --preference=balanced`
+with `--1080 --h264 --av` to repeat the textured comparison: 30-second warmup,
+three one-second limits separated by nine seconds, and 75 seconds after the last
+release. It samples stats every second and records each actual rate-change time;
+use `ordinary` and `carrier` serially. `--textured` only changes the synthetic
+picture and also works with the single-pulse controls. Set
 `CHROME_PATH` for another installed Chromium binary. `--auto` extends the
 recovery observation; product code owns all adaptation. Results go to ignored
 `build/browser-local-pool`; summarize with

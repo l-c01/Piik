@@ -13,7 +13,7 @@ export function StatusIndicator({ status, label, onActivate }: {
   const { vis, t } = useCopy();
   const hint = (status.tooltip ?? status.comic)!;
   const text = label ?? t(status.labelKey);
-  const description = onActivate ? `${text} · ${t("shareHelp.open")}` : text;
+  const description = onActivate ? `${text}\n${t("shareHelp.open")}` : text;
   const indicator = (
     <button
       type="button"
@@ -27,6 +27,6 @@ export function StatusIndicator({ status, label, onActivate }: {
       <Glyph name={status.icon} size={17} />
     </button>
   );
-  return <Tooltip toggleOnClick={!onActivate} kind={hint} tone={status.tone} motion={status.pulse ? "progress" : "still"}
+  return <Tooltip toggleOnClick={!onActivate} autoOpen={Boolean(onActivate)} kind={hint} tone={status.tone} motion={status.pulse ? "progress" : "still"}
     text={vis ? undefined : description}>{indicator}</Tooltip>;
 }

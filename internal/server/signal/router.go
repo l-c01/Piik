@@ -63,9 +63,14 @@ type sfuFallback struct {
 // Every hook is called with mu held and must not block. shareGeneration
 // returns "" when no share exists; routesChanged may be nil.
 type routerHooks struct {
-	sendToSession   func(sessionID string, message protocol.ServerMessage)
-	shareGeneration func(roomID string) string
-	routesChanged   func(roomID string)
+	sendToSession       func(sessionID string, message protocol.ServerMessage)
+	shareGeneration     func(roomID string) string
+	routesChanged       func(roomID string)
+	voiceAllowed        func(roomID, peerID string) bool
+	videoGeneration     func(roomID string) string
+	voiceDemandChanged  func(roomID string)
+	voiceCandidateReady func(roomID, connectionID string) bool
+	voiceRouteFailed    func(roomID, peerID string)
 }
 
 // routerOptions supplies the shared mutex and timer factory.
@@ -83,11 +88,12 @@ type routerOptions struct {
 
 // authenticatedRouteParticipant carries admitted identity and optional Host policy.
 type authenticatedRouteParticipant struct {
-	roomID      string
-	role        protocol.Role
-	peerID      string
-	sessionID   string
-	routePolicy *protocol.RoutePolicy
+	roomID          string
+	role            protocol.Role
+	peerID          string
+	sessionID       string
+	routePolicy     *protocol.RoutePolicy
+	routePreference *protocol.ViewerRoutePreference
 }
 
 // hybridAuthenticationState supplies the joining session's route assignment.
@@ -144,14 +150,54 @@ type peerSignalDebugInput struct {
 // deadlineGeneration is bumped by every clearDeadline so
 // a callback that lost the Stop race sees it is stale.
 type roomRuntime struct {
-	hostPeerID string
-	controller *route.Controller
-	// Capacities survive stopRoom in insertion order.
-	advertisedCapacityByViewer ordered.Map[string, int]
-	requested                  bool
-	pumping                    bool
-	deadlineStop               func() bool
-	deadlineGeneration         uint64
+	hostPeerID      string
+	roomCapacity    int
+	controller      *route.Controller
+	revisions       *route.RevisionSequence
+	roomMedia       bool
+	mediaGeneration string
+	pendingMedia    *preparedCandidate
+	// Endpoint choices survive same-session authentication and share replacement.
+	endpointSettings   ordered.Map[string, endpointRouteSettings]
+	requested          bool
+	pumping            bool
+	deadlineStop       func() bool
+	deadlineGeneration uint64
+}
+
+type endpointRouteSettings struct {
+	capacity         int
+	sessionID        string
+	volunteer        bool
+	settings         bool
+	physicalCapacity int
+	// Empty means the page has not opted into route selection.
+	preference protocol.ViewerRoutePreference
+}
+
+func (settings endpointRouteSettings) effectiveCapacity(room, ordinary int) int {
+	if settings.capacityOverride() {
+		return settings.reportedCapacity(ordinary)
+	}
+	return min(settings.reportedCapacity(ordinary), room)
+}
+
+func (settings endpointRouteSettings) capacityOverride() bool {
+	// Published pages keep their existing site/volunteer policy until opting in.
+	return settings.volunteer || !settings.settings
+}
+
+func (settings endpointRouteSettings) reportedCapacity(ordinary int) int {
+	if !settings.settings {
+		if settings.volunteer {
+			return settings.capacity
+		}
+		return min(settings.capacity, ordinary)
+	}
+	if settings.volunteer {
+		return min(settings.capacity, settings.physicalCapacity)
+	}
+	return settings.physicalCapacity
 }
 
 // router applies controller decisions through room signaling and media resources.
@@ -171,7 +217,7 @@ type router struct {
 	resourceWaiters ordered.Map[string, struct{}]
 	sfuDrainTasks   ordered.Map[sfu.SubscriptionFence, *sfuDrainTask]
 	// inflight counts the goroutines that will re-acquire mu: the pump
-	// drivers, fresh SFU config issues and drains.
+	// drivers, fresh SFU config issues, voice negotiations and drains.
 	inflight int
 	closing  bool
 }
@@ -258,6 +304,14 @@ func (r *router) close(ctx context.Context) error {
 func (r *router) connectParticipant(input authenticatedRouteParticipant) hybridAuthenticationState {
 	rm := r.room(input.roomID)
 	if input.role == protocol.RoleHost {
+		if rm.hostPeerID != input.peerID {
+			rm.endpointSettings.Delete(rm.hostPeerID)
+		}
+		settings, _ := rm.endpointSettings.Get(input.peerID)
+		if settings.sessionID != input.sessionID {
+			settings = endpointRouteSettings{capacity: r.capacity, sessionID: input.sessionID}
+		}
+		rm.endpointSettings.Set(input.peerID, settings)
 		if rm.controller != nil && rm.hostPeerID != input.peerID {
 			r.clearDeadline(rm)
 			// rm.hostPeerID always equals the controller's, so this branch
@@ -269,20 +323,35 @@ func (r *router) connectParticipant(input authenticatedRouteParticipant) hybridA
 			r.createController(input.roomID, rm, input)
 		}
 	} else {
-		capacity, _ := rm.advertisedCapacityByViewer.Get(input.peerID)
-		rm.advertisedCapacityByViewer.Set(input.peerID, capacity)
+		settings, _ := rm.endpointSettings.Get(input.peerID)
+		if settings.sessionID != input.sessionID {
+			if settings.settings {
+				settings.capacity, settings.physicalCapacity, settings.settings = 0, 0, false
+			}
+			settings.sessionID, settings.preference, settings.volunteer = input.sessionID, "", false
+		}
+		if input.routePreference != nil {
+			settings.preference = *input.routePreference
+			if !r.viewerRouteAllowed(input.roomID, settings.preference) {
+				settings.preference = protocol.ViewerRouteAuto
+			}
+		}
+		rm.endpointSettings.Set(input.peerID, settings)
 	}
 	if rm.controller != nil {
-		capacity := r.capacity
-		if input.role != protocol.RoleHost {
-			capacity, _ = rm.advertisedCapacityByViewer.Get(input.peerID)
+		if rm.roomMedia && input.role == protocol.RoleViewer && r.videoGeneration(input.roomID) == "" &&
+			(r.hooks.voiceAllowed == nil || !r.hooks.voiceAllowed(input.roomID, input.peerID)) {
+			return hybridAuthenticationState{routeAssignment: emptyAssignment()}
 		}
+		settings, _ := rm.endpointSettings.Get(input.peerID)
 		r.releaseResources(rm.controller.UpsertParticipant(route.ParticipantInput{
 			PeerID:                      input.peerID,
 			Role:                        input.role,
 			SessionID:                   input.sessionID,
-			EffectiveDownstreamCapacity: capacity,
+			EffectiveDownstreamCapacity: settings.reportedCapacity(r.capacity),
+			RoutePreference:             settings.preference,
 		}, r.nowPtr()))
+		rm.controller.SetRelayVolunteer(input.peerID, input.sessionID, settings.capacityOverride(), r.nowPtr())
 	}
 	state := hybridAuthenticationState{routeAssignment: emptyAssignment()}
 	if rm.controller != nil {
@@ -313,7 +382,7 @@ func (r *router) setPaused(roomID string, paused bool) {
 	if rm.controller.Revision() != before {
 		r.broadcastActive(roomID, rm)
 	}
-	if !paused {
+	if !paused || rm.roomMedia {
 		r.requestPump(roomID)
 	}
 }
@@ -328,7 +397,15 @@ func (r *router) routeDiagnosticSnapshot(roomID string) protocol.RouteDiagnostic
 func (r *router) observeQualityEvidence(roomID string, evidence route.RouteQualityEvidenceInput) route.RouteQualityEvidenceResult {
 	result := route.QualityEvidenceRejected
 	if rm, _ := r.rooms.Get(roomID); rm != nil && rm.controller != nil {
+		before, _ := rm.controller.Snapshot().UpstreamByViewer.Get(evidence.ChildPeerID)
 		result = rm.controller.ObserveQualityEvidence(evidence)
+		after, _ := rm.controller.Snapshot().UpstreamByViewer.Get(evidence.ChildPeerID)
+		if !before.VideoReady && after.VideoReady {
+			if r.hooks.routesChanged != nil {
+				r.hooks.routesChanged(roomID)
+			}
+			r.requestPump(roomID)
+		}
 	}
 	if result != route.QualityEvidenceRejected && routeDebugEnabled() {
 		upstream := "sfu"
@@ -369,11 +446,8 @@ func (r *router) observeSenderQualityEvidence(participant authenticatedRoutePart
 	controller := rm.controller
 	snapshot := controller.Snapshot()
 	before := snapshot.Revision
-	endpointCapacity := r.capacity
-	if participant.role != protocol.RoleHost {
-		advertised, _ := rm.advertisedCapacityByViewer.Get(participant.peerID)
-		endpointCapacity = min(advertised, r.capacity)
-	}
+	settings, _ := rm.endpointSettings.Get(participant.peerID)
+	endpointCapacity := settings.effectiveCapacity(rm.roomCapacity, r.capacity)
 	copyContext := r.qualityCopyContext(snapshot, rm.hostPeerID, participant.peerID, endpointCapacity, qualitySample{
 		kind:          route.UpstreamPeer,
 		childPeerID:   message.ChildPeerID,
@@ -451,7 +525,8 @@ func (r *router) observeSfuPublisherQualityEvidence(participant authenticatedRou
 		}
 	}
 	before := snapshot.Revision
-	copyContext := r.qualityCopyContext(snapshot, participant.peerID, participant.peerID, r.capacity, qualitySample{
+	settings, _ := rm.endpointSettings.Get(participant.peerID)
+	copyContext := r.qualityCopyContext(snapshot, participant.peerID, participant.peerID, settings.effectiveCapacity(rm.roomCapacity, r.capacity), qualitySample{
 		kind:                  route.UpstreamSfu,
 		routeRevision:         int64(message.RouteRevision),
 		publicationGeneration: message.PublicationGeneration,
@@ -519,6 +594,19 @@ func (r *router) isActivePeerParentOf(roomID, parentPeerID, childPeerID string) 
 	return ok && activeParent == parentPeerID
 }
 
+// A retained child connection can restart while its parent repairs its own
+// ingress. The full source path need not be ready, but this inbound edge must
+// still own the exact endpoint sessions and connection.
+func (r *router) peerRestartAuthorized(input peerSignalInput) bool {
+	rm, _ := r.rooms.Get(input.roomID)
+	if rm == nil || rm.controller == nil {
+		return false
+	}
+	edge, ok := rm.controller.Snapshot().UpstreamByViewer.Get(input.sourcePeerID)
+	return ok && edge.Kind == route.UpstreamPeer && edge.ParentPeerID == input.targetPeerID &&
+		r.peerSignalAuthorization(input) == signalAuthorizationAllowed
+}
+
 // resolveActivePeerEdge returns false when the child has no active Peer edge.
 func (r *router) resolveActivePeerEdge(roomID, childPeerID string) (revision int64, parentPeerID string, ok bool) {
 	edge, found := r.resolveActiveViewerMediaEdge(roomID, childPeerID)
@@ -544,7 +632,7 @@ func (r *router) resolveActiveViewerMediaEdge(roomID, childPeerID string) (activ
 	}
 	return activeViewerMediaEdge{
 		revision:     snapshot.Revision,
-		connectionID: edge.ConnectionID,
+		connectionID: videoConnectionID(snapshot, edge),
 		upstream:     upstream,
 	}, true
 }
@@ -633,11 +721,15 @@ func (r *router) peerSignalAuthorization(input peerSignalInput) signalAuthorizat
 	if !sessionsMatch {
 		return signalAuthorizationDenied
 	}
+	activeConnectionID := videoConnectionID(snapshot, edge)
+	if rm.roomMedia && (edge.VideoConnectionID == "" || edge.VideoGeneration != snapshot.VideoGeneration || snapshot.VideoGeneration == "") {
+		return signalAuthorizationDenied
+	}
 	if edge.Transport == route.TransportDirect &&
 		parentToChild &&
 		input.signalKind == "description" &&
 		input.descriptionType == "offer" &&
-		input.connectionID != edge.ConnectionID {
+		input.connectionID != activeConnectionID {
 		if strings.HasPrefix(input.connectionID, candidateConnectionIDPrefix) {
 			return signalAuthorizationDenied
 		}
@@ -655,13 +747,15 @@ func (r *router) peerSignalAuthorization(input peerSignalInput) signalAuthorizat
 			r.releaseResources(adopted.Released)
 			if adopted.ActiveRevision != snapshot.Revision {
 				r.broadcastActive(input.roomID, rm)
-				r.requestPump(input.roomID)
+			} else if r.hooks.routesChanged != nil {
+				r.hooks.routesChanged(input.roomID)
 			}
+			r.requestPump(input.roomID)
 			return signalAuthorizationAllowed
 		}
 		return signalAuthorizationDenied
 	}
-	if input.connectionID == edge.ConnectionID {
+	if input.connectionID == activeConnectionID {
 		return signalAuthorizationAllowed
 	}
 	return signalAuthorizationDenied
@@ -691,14 +785,67 @@ func (r *router) debugPeerSignal(input peerSignalDebugInput) {
 		"authorization", authorization)
 }
 
+func (r *router) viewerRouteAllowed(roomID string, preference protocol.ViewerRoutePreference) bool {
+	if rm, ok := r.rooms.Get(roomID); ok && rm.controller != nil {
+		return rm.controller.AllowsViewerRoutePreference(preference)
+	}
+	return (preference != protocol.ViewerRouteSfu || r.sfu != nil) &&
+		(preference != protocol.ViewerRoutePeer || !r.sfuOnly)
+}
+
+func (r *router) setViewerRoutePreference(participant authenticatedRouteParticipant, preference protocol.ViewerRoutePreference) {
+	rm := r.room(participant.roomID)
+	settings, _ := rm.endpointSettings.Get(participant.peerID)
+	accepted := r.viewerRouteAllowed(participant.roomID, preference)
+	if accepted {
+		settings.preference = preference
+	} else if settings.preference == "" {
+		settings.preference = protocol.ViewerRouteAuto
+	}
+	rm.endpointSettings.Set(participant.peerID, settings)
+	if accepted && rm.controller != nil {
+		before := rm.controller.Revision()
+		r.releaseResources(rm.controller.SetViewerRoutePreference(participant.peerID, participant.sessionID, preference, r.nowPtr()))
+		if rm.controller.Revision() != before {
+			r.broadcastActive(participant.roomID, rm)
+		}
+	}
+	r.sendViewerRoutePreference(participant.roomID, participant.peerID, accepted)
+	if accepted {
+		r.requestPump(participant.roomID)
+	}
+}
+
+func (r *router) sendViewerRoutePreference(roomID, peerID string, accepted bool) {
+	rm, ok := r.rooms.Get(roomID)
+	if !ok {
+		return
+	}
+	settings, _ := rm.endpointSettings.Get(peerID)
+	if settings.preference == "" {
+		return // Published clients that did not opt in receive no new event.
+	}
+	if viewer, ok := r.store.GetConnectedViewer(roomID, peerID); ok {
+		r.hooks.sendToSession(viewer.SessionID, protocol.ViewerRoutePreferenceMessage{
+			Type: "viewer-route-preference", Preference: settings.preference, Accepted: accepted,
+		})
+	}
+}
+
 func (r *router) setViewerRelayCapacity(participant authenticatedRouteParticipant, downstreamEdges int) {
 	rm := r.room(participant.roomID)
 	r.debug(participant.roomID, "relay-capacity-received",
 		"participant", r.debugPeer(participant.roomID, participant.peerID),
 		"downstreamEdges", downstreamEdges)
-	rm.advertisedCapacityByViewer.Set(participant.peerID, downstreamEdges)
+	settings, _ := rm.endpointSettings.Get(participant.peerID)
+	if settings.settings {
+		settings.physicalCapacity = downstreamEdges
+	} else {
+		settings.capacity = downstreamEdges
+	}
+	rm.endpointSettings.Set(participant.peerID, settings)
 	if rm.controller != nil &&
-		rm.controller.SetEffectiveCapacity(participant.peerID, participant.sessionID, downstreamEdges, r.nowPtr()) {
+		rm.controller.SetEffectiveCapacity(participant.peerID, participant.sessionID, settings.reportedCapacity(r.capacity), r.nowPtr()) {
 		r.requestPump(participant.roomID)
 	}
 }
@@ -724,13 +871,20 @@ func (r *router) handleRouteReady(participant authenticatedRouteParticipant, mes
 		return
 	}
 	current := operation.Current
+	if rm.roomMedia && rm.pendingMedia != nil && rm.pendingMedia.connectionID == current.ConnectionID {
+		ready := message
+		rm.pendingMedia.videoReady = &ready
+		if r.hooks.voiceCandidateReady != nil && !r.hooks.voiceCandidateReady(participant.roomID, current.ConnectionID) {
+			return
+		}
+	}
 	before := controller.Revision()
 	settled := controller.CandidateReady(route.CandidateGuard{
 		ChildPeerID:    participant.peerID,
 		ChildSessionID: participant.sessionID,
 		Revision:       revision,
 		ConnectionID:   current.ConnectionID,
-	}, r.now(), r.commitReservation, route.CandidateProof{RelativeQualityApproved: message.QualityApproved})
+	}, r.now(), r.commitReservation, route.CandidateProof{RelativeQualityApproved: message.QualityApproved, VideoGeneration: operation.VideoGeneration})
 	r.debug(participant.roomID, "route-ready-settled",
 		"participant", r.debugPeer(participant.roomID, participant.peerID),
 		"revision", revision,
@@ -883,16 +1037,28 @@ func (r *router) handleRouteFailed(participant authenticatedRouteParticipant, me
 	if revision > snapshot.Revision || (revision != snapshot.Revision && connectionID == "") {
 		return
 	}
-	if participant.role == protocol.RoleHost {
-		if connectionID != "" && controller.InvalidateDirectEdgeFromParent(route.ParentEdgeGuard{
+	if connectionID != "" {
+		logicalConnectionID := connectionID
+		if snapshot.RoomMedia {
+			logicalConnectionID = ""
+		}
+		for _, edge := range snapshot.UpstreamByViewer.Values() {
+			if edge.Kind == route.UpstreamPeer && edge.ParentPeerID == participant.peerID && videoConnectionID(snapshot, edge) == connectionID {
+				logicalConnectionID = edge.ConnectionID
+				break
+			}
+		}
+		if logicalConnectionID != "" && controller.InvalidateDirectEdgeFromParent(route.ParentEdgeGuard{
 			ParentPeerID:    participant.peerID,
 			ParentSessionID: participant.sessionID,
 			RouteRevision:   snapshot.Revision,
-			ConnectionID:    connectionID,
+			ConnectionID:    logicalConnectionID,
 		}, r.nowPtr()) {
 			r.requestPump(participant.roomID)
 			return
 		}
+	}
+	if participant.role == protocol.RoleHost {
 		publication := snapshot.HostPublication
 		if publication == nil || publication.HostSessionID != participant.sessionID ||
 			(connectionID != "" && connectionID != publication.ConnectionID) {
@@ -904,12 +1070,14 @@ func (r *router) handleRouteFailed(participant authenticatedRouteParticipant, me
 			Generation:    publication.Generation,
 			ConnectionID:  publication.ConnectionID,
 		}, r.nowPtr())
-		r.releaseResources(controller.RetireHostPublication(route.PublicationGuard{
-			HostSessionID: participant.sessionID,
-			RouteRevision: controller.Revision(),
-			Generation:    publication.Generation,
-			ConnectionID:  publication.ConnectionID,
-		}))
+		if !snapshot.RoomMedia {
+			r.releaseResources(controller.RetireHostPublication(route.PublicationGuard{
+				HostSessionID: participant.sessionID,
+				RouteRevision: controller.Revision(),
+				Generation:    publication.Generation,
+				ConnectionID:  publication.ConnectionID,
+			}))
+		}
 		r.broadcastActive(participant.roomID, rm)
 		r.requestPump(participant.roomID)
 		return
@@ -917,7 +1085,7 @@ func (r *router) handleRouteFailed(participant authenticatedRouteParticipant, me
 
 	edge, hasEdge := snapshot.UpstreamByViewer.Get(participant.peerID)
 	if !hasEdge || edge.ChildSessionID != participant.sessionID ||
-		(connectionID != "" && connectionID != edge.ConnectionID) {
+		(connectionID != "" && connectionID != videoConnectionID(snapshot, edge)) {
 		return
 	}
 	guard := route.EdgeGuard{
@@ -954,34 +1122,25 @@ func (r *router) disconnectParticipant(roomID, peerID, sessionID string) {
 func (r *router) removeViewer(roomID, peerID string) {
 	rm, _ := r.rooms.Get(roomID)
 	if rm != nil {
-		rm.advertisedCapacityByViewer.Delete(peerID)
+		rm.endpointSettings.Delete(peerID)
 	}
 	if rm != nil && rm.controller != nil && rm.controller.ConfirmDeparture(peerID, r.nowPtr()) {
 		r.requestPump(roomID)
-	} else if rm != nil && rm.controller == nil && rm.advertisedCapacityByViewer.Len() == 0 {
-		r.rooms.Delete(roomID)
 	}
 }
 
-// stopRoom preserves advertised capacities across shares.
+// stopRoom preserves endpoint settings and the room's revision sequence across shares.
 func (r *router) stopRoom(roomID string) {
-	type capacity struct {
-		peerID string
-		value  int
+	rm, _ := r.rooms.Get(roomID)
+	if rm == nil {
+		return
 	}
-	var capacities []capacity
-	if rm, _ := r.rooms.Get(roomID); rm != nil {
-		for peerID, value := range rm.advertisedCapacityByViewer.All() {
-			capacities = append(capacities, capacity{peerID, value})
-		}
+	if rm.roomMedia && rm.controller != nil {
+		r.setVideoPublication(roomID, "", false)
+		return
 	}
 	r.clearRoom(roomID)
-	if len(capacities) > 0 {
-		rm := r.room(roomID)
-		for _, current := range capacities {
-			rm.advertisedCapacityByViewer.Set(current.peerID, current.value)
-		}
-	}
+	r.rooms.Set(roomID, &roomRuntime{hostPeerID: rm.hostPeerID, roomCapacity: rm.roomCapacity, revisions: rm.revisions, endpointSettings: rm.endpointSettings})
 }
 
 func (r *router) deleteRoom(roomID string) {
@@ -991,7 +1150,7 @@ func (r *router) deleteRoom(roomID string) {
 func (r *router) room(roomID string) *roomRuntime {
 	rm, ok := r.rooms.Get(roomID)
 	if !ok {
-		rm = &roomRuntime{}
+		rm = &roomRuntime{roomCapacity: r.capacity, revisions: &route.RevisionSequence{}}
 		r.rooms.Set(roomID, rm)
 	}
 	return rm
@@ -1006,6 +1165,7 @@ func (r *router) createController(roomID string, rm *roomRuntime, host authentic
 	}
 	rm.controller = route.New(route.Options{
 		HostPeerID:                host.peerID,
+		Revisions:                 rm.revisions,
 		DebugRoomID:               roomID,
 		DebugLog:                  routeDebugSink(),
 		EndpointMediaCopyCapacity: r.capacity,
@@ -1015,20 +1175,37 @@ func (r *router) createController(roomID string, rm *roomRuntime, host authentic
 		QualityConvergenceEnabled: routePolicy != nil && routePolicy.TopologyOptimization,
 		NatPredictionEnabled:      routePolicy != nil && routePolicy.NatPrediction,
 	})
+	if rm.roomMedia {
+		rm.controller.SetVideoPublication(r.videoGeneration(roomID), false, r.now())
+	}
+	rm.controller.SetDefaultCapacity(rm.roomCapacity, r.nowPtr())
+	hostSettings, _ := rm.endpointSettings.Get(host.peerID)
 	rm.controller.UpsertParticipant(route.ParticipantInput{
 		PeerID:                      host.peerID,
 		Role:                        protocol.RoleHost,
 		SessionID:                   host.sessionID,
-		EffectiveDownstreamCapacity: r.capacity,
+		EffectiveDownstreamCapacity: hostSettings.reportedCapacity(r.capacity),
 	}, r.nowPtr())
+	rm.controller.SetRelayVolunteer(host.peerID, host.sessionID, hostSettings.capacityOverride(), r.nowPtr())
 	for _, viewer := range r.store.GetConnectedViewers(roomID) {
-		capacity, _ := rm.advertisedCapacityByViewer.Get(viewer.PeerID)
+		if rm.roomMedia && r.videoGeneration(roomID) == "" &&
+			(r.hooks.voiceAllowed == nil || !r.hooks.voiceAllowed(roomID, viewer.PeerID)) {
+			continue
+		}
+		settings, _ := rm.endpointSettings.Get(viewer.PeerID)
+		if settings.preference != "" && !r.viewerRouteAllowed(roomID, settings.preference) {
+			settings.preference = protocol.ViewerRouteAuto
+			rm.endpointSettings.Set(viewer.PeerID, settings)
+			r.sendViewerRoutePreference(roomID, viewer.PeerID, true)
+		}
 		rm.controller.UpsertParticipant(route.ParticipantInput{
 			PeerID:                      viewer.PeerID,
 			Role:                        protocol.RoleViewer,
 			SessionID:                   viewer.SessionID,
-			EffectiveDownstreamCapacity: capacity,
+			EffectiveDownstreamCapacity: settings.reportedCapacity(r.capacity),
+			RoutePreference:             settings.preference,
 		}, r.nowPtr())
+		rm.controller.SetRelayVolunteer(viewer.PeerID, viewer.SessionID, settings.capacityOverride(), r.nowPtr())
 	}
 }
 
@@ -1089,6 +1266,9 @@ func (r *router) assignments(
 	edges := &ordered.Map[string, assignmentEdge]{}
 	for childPeerID, edge := range snapshot.UpstreamByViewer.All() {
 		if !edge.PhysicalActive {
+			continue
+		}
+		if snapshot.RoomMedia && (edge.VideoConnectionID == "" || edge.VideoGeneration != snapshot.VideoGeneration || snapshot.VideoGeneration == "") {
 			continue
 		}
 		if edge.Kind == route.UpstreamPeer {
@@ -1189,6 +1369,12 @@ func (r *router) assignments(
 // broadcastActive sends to the host first, then viewers in store order,
 // with one routesChanged call at the end.
 func (r *router) broadcastActive(roomID string, rm *roomRuntime) {
+	if rm.roomMedia && r.videoGeneration(roomID) == "" {
+		if r.hooks.routesChanged != nil {
+			r.hooks.routesChanged(roomID)
+		}
+		return
+	}
 	if rm.controller == nil {
 		return
 	}
@@ -1248,6 +1434,9 @@ func (r *router) pathIsPhysical(roomID string, snapshot route.RouteSnapshot, chi
 		seen[current] = struct{}{}
 		edge, ok := snapshot.UpstreamByViewer.Get(current)
 		if !ok || !edge.PhysicalActive || !edge.Usable {
+			return false
+		}
+		if snapshot.RoomMedia && (edge.VideoConnectionID == "" || edge.VideoGeneration != snapshot.VideoGeneration || snapshot.VideoGeneration == "") {
 			return false
 		}
 		if edge.Kind == route.UpstreamSfu {
@@ -1450,6 +1639,15 @@ func (r *router) sendRoomError(roomID, code, message string) {
 }
 
 func (r *router) sendViewerRouteStatus(roomID, viewerPeerID string, message protocol.RouteStatusMessage) {
+	if rm, _ := r.rooms.Get(roomID); rm != nil && rm.roomMedia && rm.controller != nil {
+		snapshot := rm.controller.Snapshot()
+		if snapshot.VideoGeneration == "" || snapshot.VideoPaused {
+			if message.State == "failed" && r.hooks.voiceRouteFailed != nil {
+				r.hooks.voiceRouteFailed(roomID, viewerPeerID)
+			}
+			return
+		}
+	}
 	if viewer, ok := r.store.GetConnectedViewer(roomID, viewerPeerID); ok {
 		r.hooks.sendToSession(viewer.SessionID, message)
 	}

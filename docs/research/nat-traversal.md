@@ -1,6 +1,6 @@
 # Browser And Native NAT Traversal
 
-Last reviewed: 2026-10-12
+Last reviewed: 2026-10-16
 
 This document owns evidence for improving direct ICE without adding a
 new relay or a custom transport. The current product contract remains standard
@@ -25,6 +25,17 @@ official STUN endpoint while the machine used TUN and fake-IP DNS. With both
 configured, Chromium emitted one deduplicated srflx candidate. No raw address or
 port was retained. This proves endpoint reachability and candidate
 deduplication; it does not classify the NAT or prove another direct path.
+
+### ICE Recovery Boundaries
+
+Connection recovery needs explicit negotiation ownership, stale-connection and
+old-ICE-generation rejection, and complete signaling delivery. A duplicate
+restart already performed since a reported failure should not create another
+operation. Piik owns these concerns in
+[ordinary recovery](#ordinary-ice-and-media-recovery); increasing retry counts
+or adding another restart controller does not repair those boundaries.
+Endpoint names and packaged class names alone do not establish active relay
+behavior or a measured connection-success advantage.
 
 ### Public-Link Discovery Redundancy
 
@@ -137,9 +148,11 @@ supports an opt-in mechanism, not a default or a participant-wide classifier.
 Ordinary STUN remains the discovery service. A Site may enable same-host
 STUN-only listeners on 3479 and 3480. Public-link App mode supplies three ordinary
 public destinations and reuses them for prediction, so disabling prediction
-does not remove discovery redundancy; pure LAN mode supplies none.
-Available authorities expose the same per-share Host switch,
-which defaults on and remains locked while sharing.
+does not remove discovery redundancy. LAN mode uses its local STUN endpoint
+without a prediction survey.
+Current pages automatically request that capability on P2P-first sites. The
+server's accepted share policy keeps Host, Viewer and relay behavior aligned;
+the published 2.x field still accepts older pages' per-share preferences.
 
 The accepted adapter is deliberately connection-local and additive. It waits for a
 clear three-point arithmetic `srflx` shape in one ICE generation, and appends a
@@ -150,7 +163,7 @@ route-controller input, or SFU preference. Browser candidates are filtered by
 their reported STUN URL. Native uses Pion's STUN client over its ordinary UDP
 mux, so every fresh observation and subsequent media packet uses one socket.
 Only explicitly marked Native survey observations feed prediction;
-the independently mapped-port candidate does not. The switch applies to Host,
+the independently mapped-port candidate does not. The policy applies to Host,
 Viewer upstream, and Viewer relay P2P connections. Its exact scope is recorded in
 [ADR-0009](../adr/0009-optional-nat-prediction.md).
 
@@ -226,7 +239,13 @@ Packet-level loopback regressions cover reassignment, renewal, deletion,
 cancellation and the existing PCPv6 combination. They do not establish physical
 router coverage or a higher field connection-success rate.
 
-Piik bounds a mapping caller's wait to three seconds. Connection retirement
+Piik bounds a mapping caller's wait to three seconds. Optional PCPv6 operations
+have a two-second bound in both gateway adapters, leaving time to return a
+successful IPv4 mapping before that caller deadline. Joining the optional work
+at the same deadline could otherwise discard IPv4 success and suppress renewal.
+The regression uses the real budgets with a silent IPv6 gateway; IPv6-only
+mapping retains the caller's full budget. This trades away late optional IPv6
+responses, not ordinary IPv6 ICE candidates. Connection retirement
 cancels both discovery and pending creation; a canceled owner cannot start a
 later mapping request. Cleanup has its own deadline because it must still run
 after cancellation. PCPv6 rollback can
@@ -257,9 +276,9 @@ On 2026-09-01, Chrome 151 on the flagship Windows network gathered one `srflx`
 candidate independently from the self-hosted endpoint, Xiaomi, Bilibili, and
 Cloudflare within a five-second bound. `stun.qq.com:3478` produced none in the
 same ordered run. Candidate events and local candidate stats preserved the exact
-STUN `url`, but the destinations supplied no selected-path benefit. They remain
-research evidence only; the product has no independent or third-party STUN
-configuration.
+STUN `url`, but that run established no selected-path benefit. The current
+[STUN configuration](../standards/configuration.md#piik-app-configuration)
+is independent of this dated reachability probe.
 
 A second real-Chrome loopback rewrote only one remote candidate foundation to
 `sp1`, established the data channel, and read `sp1` from the selected remote
@@ -406,6 +425,70 @@ No new transport or universal success-rate claim is accepted by this review.
 The [retired Go experiment](#integration-cost-and-recovery-controls) establishes
 reuse feasibility and its cost, not a Browser-compatible reachability gain.
 
+### External Forwarding And Participant Relays
+
+The October 19 review and isolated Linux check of
+[frp v0.71.1](https://github.com/fatedier/frp/releases/tag/v0.71.1)
+establish fixed-UDP forwarding feasibility, not an integrated Piik provider:
+
+- HTTP/WebSocket can use a normal reverse-proxy entry with the correct HTTPS
+  public origin. A fixed SFU UDP forward is a deployment candidate when
+  `SFU_PUBLIC_IP` advertises the reachable frps address and the external and local
+  ports both match `SFU_UDP_PORT`; Piik does not separately advertise a remote port.
+- Do not expose Piik's STUN listeners through ordinary frp UDP forwarding. Its
+  [forwarder opens a local socket](https://github.com/fatedier/frp/blob/v0.71.1/pkg/proto/udp/udp.go)
+  for each remote endpoint, so the backend observes frpc's address instead of the
+  participant's mapping. Piik's STUN listener does not parse Proxy Protocol.
+  Keep STUN directly reachable.
+- The [UDP proxy](https://github.com/fatedier/frp/blob/v0.71.1/client/proxy/udp.go)
+  frames datagrams into a work connection; choosing QUIC does not turn this into
+  QUIC DATAGRAM or establish immunity to ordered-stream blocking. App edge
+  sockets also remain dynamic: forwarding the page alone is not media integration.
+  [XTCP requires frpc at both ends](https://gofrp.org/en/docs/examples/xtcp/), so
+  it cannot replace ICE for an ordinary Browser invitation.
+
+The direct/frp control used Piik's embedded SFU with one Pion publisher and two
+subscribers. Both paths delivered at least 30 complete, byte-identical VP8 frames
+and 30 Opus packets per subscriber, with an explicit Viewer PLI reaching the
+publisher. The frp arm blocked direct backend-to-client traffic, used the default
+TCP work connection, and preserved a sibling when one subscriber retired.
+The same check against Piik's STUN listener returned the actual client mapping
+directly and frpc's backend socket through frp, confirming the STUN limitation
+above. These loopback controls do not establish Browser decoding, audible audio,
+public-network performance, loss recovery or QUIC behavior.
+
+The October 20 review also checked frp's [VirtualNet example](https://gofrp.org/en/docs/examples/virtualnet/).
+It describes a TUN-based private network between clients and visitors, which is
+closer to the virtual-LAN approach than fixed-port forwarding. The official guide
+still marks it Alpha and unsuitable for production. It requires frp setup on
+participating endpoints as well as a reachable frps service; it is not part of
+Piik's tested forwarding recipe or a default campus-network recommendation.
+
+A well-connected participant already can help through the existing Viewer relay.
+The normal integration candidate now exposes an explicit voluntary fanout
+override through that controller, bounded by actual endpoint capability and
+the room's 20-Viewer limit. This is not a new SFU worker or a guarantee that the
+participant is reachable. Browser room-voice checks cover a real three-person
+relay and local-mute isolation; external networks remain the next evidence step.
+Browser relays reuse WebRTC senders; Native relays can forward suitable encoded
+media. Any voluntary capacity control should feed the existing room controller,
+with its endpoint cap and current-edge retirement. Bandwidth alone does not prove
+reachability. A separate App-hosted SFU would need remote-worker admission,
+authorized commands and capacity/retirement ownership that the current embedded
+SFU does not expose. [Tailscale Peer Relays](https://tailscale.com/docs/features/peer-relay)
+likewise require configured reachability and authorization; they are not arbitrary
+high-bandwidth peers. This review does not accept a second graph or relay service.
+
+A controlled Native relay check blocked only Host-to-target traffic in Pion
+vnet. The unmodified controller retired that silent candidate after its existing
+five-second head start, selected a friend and committed only after 30 received
+VP8 frames decoded. Reverse PLI reached the Host. Friend departure retired the
+Native Source/Edge/Receiver path; the ordinary Host recovery exhausted its
+existing 20-second budget. A new friend session restored decoded video and PLI;
+old reports and media writes were rejected, with no remaining edges or sockets.
+This establishes controller/transport composition, not room WebSocket admission,
+Browser relay behavior or a field NAT success rate.
+
 ### Coordinated Native Punching Assessment
 
 The October 12, 2026 scope includes optional Native transport at both ends when
@@ -429,16 +512,15 @@ Mature implementations provide a concrete comparison:
   and random-port paths. Its implementation is evidence that these are real
   mechanisms, not evidence that replacing Piik's media stack improves coverage.
 
-An isolated Go prototype now compares ordinary ICE, the current eight-candidate
+An isolated Go prototype compared ordinary ICE, the current eight-candidate
 prediction policy, an ordered first tuple, a coordinated eight-socket pool and
 ordinary ICE over eight preallocated sockets. The pool authenticates generation-
 specific STUN transactions, closes its losing sockets and passes its actual
 winning socket to stock Pion WebRTC. Success requires bidirectional SRTP payload
 delivery and reverse RTCP feedback. All strategies share a four-second overall
 deadline; no relay, OS socket or external network is used in these controls.
-The retained implementation is commit `807c7390` on
-`spike/magicsock-assessment`, under `scripts/magicsock-probe/native_punch.go`
-and its tests; it is not part of the product module.
+The prototype is retired; the current transport and retry owners are described
+in [routing and transport](../standards/routing-transport.md).
 
 In Pion's sequential endpoint-dependent NAT fixture, coordinated first sends
 connect the otherwise timing-sensitive bilateral tuple. Three unrelated mappings
@@ -475,8 +557,10 @@ than replacing it with a later, destination-dependent STUN mapping. Other
 controls cover early/late cancellation, source/Engine retirement, premature
 commit, resource limits, stale signaling and Browser decline. These establish
 bounded composition, not a physical difficult-network success-rate improvement.
-The candidate's send window is 800 ms within a 1.1-second hard bound; the earlier
-isolated experiment's shorter window is not its product timing.
+The candidate's initial send window is 800 ms; readers serve the full existing
+1.1-second check bound. Initial fanout reserves capacity for authenticated
+peer-triggered checks within the same 64-request budget. The earlier isolated
+experiment's shorter window is not its product timing.
 
 Stable observations now use the exact survey socket in that same preparation;
 reopening a socket would invalidate the observed address. Mixed stable/sequential
@@ -492,6 +576,16 @@ retransmitter and the cancellation callback finish before a socket transfers.
 Blocked initial/retransmission writes and unused stable-socket retirement have
 regression coverage. The shared wire decoder requires an explicit zero step;
 missing/null fields cannot silently select this behavior.
+
+A focused in-memory preparation check on 2026-10-17 retained the existing
+sequential-NAT fixture and three ordered destinations. Losing the first request
+to one destination recovered through Pion retransmission in 300 ms; delaying
+one response by 250 ms completed preparation in 250 ms. A silent destination
+returned no prediction at the existing 1.5-second survey deadline. The Browser
+caller supplies exactly three destinations, so skipping a failed destination
+cannot supply the three successful observations required by this preparation.
+Keep the current failure-to-ordinary-ICE behavior; these controls establish
+bounded recovery and failure, not a physical-network success-rate benefit.
 
 The Windows Browser-to-App fanout gate also exercises the actual room retry,
 both Native control preparations and ordinary ICE continuation when the mapping
@@ -565,11 +659,25 @@ against that same endpoint pair and relay policy.
 
 #### Stable Pion Interoperability
 
-The candidate uses Pion WebRTC v4.2.23 / ICE v4.4.7. The
-[upstream changes](https://github.com/pion/ice/compare/v4.4.0...v4.4.7) include
+The candidate uses Pion WebRTC v4.2.24 / ICE v4.4.8. The
+[upstream changes](https://github.com/pion/ice/compare/v4.4.0...v4.4.8) include
 STUN retransmission, gathering-generation ownership, Chromium mDNS compatibility
 and pre-created mux lifetime corrections. This updates the shared Native/SFU
 composition; ordinary Browser-to-Browser ICE remains Browser-owned.
+
+ICE v4.4.8 also [corrects Binding-request PRIORITY](https://github.com/pion/ice/pull/1026)
+to use the peer-reflexive preference instead of the source candidate's preference.
+The old value could tie a peer-reflexive pair with a host pair and add an
+unnecessary acceptance wait. The upstream regression fails with the old pin and
+passes with the correction, as do Piik's existing Native, STUN and SFU checks.
+This corrects candidate selection; it does not establish a new reachable NAT
+class or a field success rate.
+
+WebRTC's DTLS v3.1.13 dependency also includes
+[queued-buffer ownership and handshake-retransmission corrections](https://github.com/pion/dtls/compare/v3.1.10...v3.1.13).
+They address loss/reordering during transport establishment and strengthen
+handshake validation; they do not add reachable NAT paths or another Piik retry
+owner.
 
 A controlled Chrome 152 check reproduced the
 [mDNS query incompatibility](https://github.com/pion/mdns/commit/5b0a717e4ff6e81300d54ce2fef53e635b95fe3c):
@@ -593,8 +701,8 @@ control. No new automatic renomination, probing loop or retry budget is enabled.
 Keep Piik's fresh-interface mux and connection-owned STUN/mapping repairs: the
 newer framework still snapshots its default interface view and caches successful
 universal-mux observations. An upstream release-note match is not sufficient to
-remove these protections. Physical network/device coverage remains in
-[verification status](../verification-status.md#remaining-device-and-network-acceptance).
+remove these protections. [Verification status](../verification-status.md#interpretation)
+summarizes how local evidence applies to device and network claims.
 
 #### Pion Renomination Preflight
 
@@ -619,31 +727,15 @@ recovery loop or a Browser fork to enable this option.
 
 ### Integration Cost And Recovery Controls
 
-**Current candidate excludes Magicsock; optional-helper adoption needs a matched gain.**
-This composition requires Native App transport at both ends of the enhanced
-edge. Those participants can still use the existing Browser UI and local media
-bridge; Native transport does not require a separate desktop interface. A
-Browser-only endpoint continues to use ordinary WebRTC.
+**Magicsock integration is not planned.** The tested composition required
+Native App transport at both ends and established no additional reachable NAT
+class worth its integration cost. Piik retains WebRTC with its existing
+NAT preparation and virtual-LAN support.
 
-The background-App proposal is an optional transport helper for the same Web
-workflow. The existing standby and saved Site approval can reduce repeated
-setup, but do not remove first-use authorization, Browser local-network
-permissions, or the integration costs below. Reassess adoption against that
-optional-helper scope, preserving ordinary ICE when the helper is absent or
-unavailable. The controls established no additional reachable NAT class;
-background availability alone is not reachability evidence or acceptance of
-DERP media fallback. Add it to the release candidate only after a matched benefit
-and the integration boundaries below are established.
+The experiment has been removed. The dated controls below record the decision's
+technical basis, not a maintained module or a future integration checklist.
 
-The isolated experiment remains at `cc6f9d0d` on
-`spike/magicsock-assessment`, outside Piik's production dependency graph.
-The `scripts/magicsock-probe/README.md` and `scripts/tailcat-probe/README.md`
-files at that commit own rerun commands, fixture boundaries and opt-in
-dependency patches. The complete earlier experimental
-observations remain in `git show 82e3f253:docs/research/nat-traversal.md`.
-Its internal package is retired, not a current 2.0 test deliverable.
-
-#### Current Stable Direct-Transport Control
+#### October 12 Direct-Transport Control
 
 On October 12, 2026, the isolated raw-Bind module was refreshed to
 [Tailscale v1.104.1](https://github.com/tailscale/tailscale/releases/tag/v1.104.1)
@@ -668,9 +760,8 @@ Raw Bind also consumed bare inner STUN, requiring a test-only packet prefix.
 After peer removal it could still deliver UDP without peer identity; raw
 reception is not authentication. A product adapter would need supported
 framing and existing room/cryptographic authorization, not just another socket.
-The refreshed full probe suite and longer-window matrix passed, including
-controls that expect connection failure. They do not establish a new reason
-to include Magicsock in this candidate.
+The refreshed probe suite and longer-window matrix passed, including controls
+that expect connection failure. These results did not establish a product benefit.
 
 #### Reachability And Cost
 
@@ -697,8 +788,7 @@ Native mapping, prediction and dual-stack controls are retained
 
 #### Integration Boundaries
 
-The experimental composition exposed costs that a future adoption must address
-without another retry owner, timeout extension or silent relay policy change:
+The experimental composition exposed these integration costs:
 
 - **Relay policy:** the reviewed upstream API has no direct-only media policy
   retaining discovery. An isolated overlay filtered encrypted data in both
@@ -734,7 +824,7 @@ without another retry owner, timeout extension or silent relay policy change:
   and delayed end-of-candidates. Its multi-mux also needed a correction for
   newly enumerated child addresses. These remain experimental dependency changes.
 
-#### Scope Of The Retained Evidence
+#### Scope Of The Historical Evidence
 
 The isolated overlays exercised real Pion/LiveKit forwarding, H264/VP8 and Opus,
 Browser decoding, Native control and room authorization. Bounded rendered checks
@@ -747,8 +837,8 @@ candidates withheld, while ordinary Web edges retained ICE.
 Those checks established local composition and ownership behavior. They did
 not establish physical capture, difficult-network benefit, broad mobile support
 or sustained field reliability. The experiment's detailed intermediate controls,
-failed counterfactuals and package evidence remain in Git rather than this
-candidate's work ledger. Independent ordinary-media findings are retained here
+failed counterfactuals and package evidence belong to historical research.
+Independent ordinary-media findings are retained here
 and in their existing owners.
 
 ## Ordinary ICE And Media Recovery
@@ -800,7 +890,49 @@ while keeping the Browser connection, instead reported connected without fresh
 pictures in a counterfactual. The tests therefore support standard ICE restart,
 not unilateral reconstruction or a claim of physical roaming coverage.
 
+### Candidate Generations Across App Control
+
+A controlled Browser-Host/Native-Viewer restart on 2026-10-24 reproduced lost
+trickle candidates. The room WebSocket delivered a restart offer before the App
+WebSocket delivered an already-written completion from the previous gathering.
+The Viewer had replaced its candidate batch on the SDP exchange, so the old
+completion closed the new batch and all three new survey candidates were lost.
+The Go writer's existing current-owner check correctly protected unwritten
+events; it could not recall an event already delivered to the socket.
+
+Native Viewer now reuses the Browser candidate emitter across SDP exchanges.
+Each Native collector captures Pion's actual ICE username fragment and includes
+it on ordinary, survey and gateway candidates. Completion is conveyed for that
+generation rather than as an unscoped null, following
+[RFC 8838](https://www.rfc-editor.org/rfc/rfc8838.html#section-13) and the
+[WebRTC candidate algorithm](https://www.w3.org/TR/webrtc/#dom-rtcpeerconnection-addicecandidate).
+The delayed-event control retains new candidates with prediction enabled or
+disabled. The real H264/VP8 receiver control checks initial and restarted
+candidates against the corresponding SDP while preserving its encoded source
+and downstream connection. No new generation field, retry owner or timeout is
+introduced.
+
+The same restart control exposed a second queue inside pinned Pion ICE: replacing
+its handler does not discard candidates and unscoped completion already queued
+by the previous gathering. Holding the old callback across restart delivered both
+generations to the new handler. Native collectors now read the candidate's own
+ICE fragment before accepting it and associate completion with that ordered
+source generation. A real Pion control retains every new-generation candidate
+and excludes the old ones. Trickled answers also omit Pion's embedded
+`end-of-candidates`: only the merged collector can complete the additional STUN
+and gateway observations. H264 and VP8 retained-source renegotiation exercise
+that SDP path.
+
 ### Recovery Ownership And Forwarding
+
+A same-connection Native ICE restart also reproduced an input stall: Pion's
+asynchronous `connecting` callback arrived after transport and SCTP readiness had
+recovered, leaving the input bridge unavailable. State projections now check the
+current PeerConnection at consumption. Historical loss still clears permission;
+the recovered bridge requests fresh readiness. The control delays that real
+callback until after one input packet round trip, then verifies another fresh
+handshake and packet delivery after release. Host grant controls retain their
+existing revocation behavior.
 
 A real Viewer-owner fixture retained sockets and external conditions through
 interruption and replacement. It exposed recovery counts being renewed with a
@@ -870,11 +1002,18 @@ attempts also do not represent four full 20-second product operation timeouts.
 
 The correction keeps Pion's ordinary UDP mux and uses the existing Pion STUN
 client for each observation. Only concurrent in-flight queries to the same
-destination are shared; completed addresses are not cached. Pion owns request
-transaction matching and retransmission within the existing five-second survey
-bound. A caller can stop waiting independently; connection retirement ends discovery.
+destination within one gathering are shared; completed addresses are not cached.
+Pion owns request transaction matching and retransmission within the existing
+five-second survey bound. Gathering retirement cancels its observations;
+retaining the socket does not retain those transactions for a successor.
 ICE restart retains its socket. The separate overlap correction below isolates
 replacement connections without adding a retry loop, periodic probe or new transport.
+
+A retained-socket delayed-response control found that connection-wide in-flight
+sharing could still supply a retired query's mapping to a new gathering. The
+old response was valid for its transaction but described the previous public
+port. Query coalescing now belongs to each survey, so restart sends a fresh
+Binding request while preserving ordinary duplicate-destination sharing.
 
 The same review reproduced acceptance of an unmatched STUN response in the old
 universal cache path. Stock STUN transactions reject it and recover a dropped
@@ -946,6 +1085,58 @@ The cost is one ephemeral UDP socket and, when enabled, one gateway mapping per
 physical connection instead of per Engine. Existing connection/copy limits bound
 their number. This changes no public wire format, fixed service port or route
 policy, and is not evidence that any unmatched field report has been resolved.
+
+## Routed Virtual LAN Discovery
+
+A two-Windows-device UU virtual-LAN trial on 2026-10-20 established HTTP,
+WebSocket and decoded video transport. Ordinary LAN ICE stalled with the remote
+Browser's `.local` candidates. A test-only substitution with that verified
+peer's virtual IP restored picture; removing it and restarting the share
+reproduced the stall. This isolates address discovery rather than proving that
+the virtual LAN blocks media UDP.
+
+The subsequent control removed candidate substitution and supplied a local
+STUN endpoint through the temporary signaling fixture. The Browser then
+advertised a server-reflexive candidate on the virtual address; the Native
+sender selected it and the remote Viewer decoded 1920×1080 at about 20 fps,
+with roughly 32 ms RTT and no loss in the sampled windows. This follows the
+[mDNS candidate guidance](https://rtcweb-wg.github.io/mdns-ice-candidates/draft-ietf-mmusic-mdns-ice-candidates.html),
+which retains numeric reflexive candidates even when host candidates are hidden.
+[mDNS itself is local-link discovery](https://www.rfc-editor.org/rfc/rfc6762).
+
+Pure LAN configuration therefore reuses the existing Binding-only STUN service
+on its selected address and App UDP port. Public-link discovery, NAT prediction,
+media routing and authorization retain their owners. The test's temporary HTTP
+proxy used an already firewall-permitted executable; that initial control alone
+did not establish direct packaged-App reachability.
+
+A same-day follow-up used the packaged App's ordinary Local invitation directly.
+The remote Browser initially timed out before reaching Piik. The host listened
+on the selected virtual address, but Windows classified the adapter as Public,
+blocked inbound traffic by default and had no rule for the new executable path;
+new-app notifications were disabled. With the owner's approval, inbound rules
+were limited to that App, virtual adapter and subnet: TCP on the web port and
+UDP for discovery/media. The remote TCP connection then reached the App process,
+and the owner confirmed both page and picture worked. No proxy, candidate
+substitution or Browser privacy change was used. This closes the direct
+App-to-Browser trial without claiming universal campus-network compatibility.
+
+### Startup Resource Transfer
+
+The later title-only loading report concerns Web startup, before ICE or STUN.
+The entry modules and bootstrap API use the same origin. Static compression
+reduced the main script from about 674 KB to 194 KB and a 64 KiB/s controlled
+page load from 11.0 to 3.2 seconds.
+
+A 2026-10-26 isolated TCP control used the installed virtual adapter's 1470-byte
+MTU at both endpoints, with a hidden 1280-byte link and no ICMP feedback. The
+712-byte HTML arrived, but the compressed 194 KB script received zero bytes in
+18 seconds with repeated retransmissions. Changing only the isolated SYN MSS
+to 1240 restored the complete script in about 8 ms. This reproduces
+[TCP path-MTU black holes](https://www.rfc-editor.org/rfc/rfc2923), including why
+compression or an endpoint MTU below 1500 is insufficient. The field report
+still needs its actual resource transfer and route evidence to distinguish this
+case from tunnel interruption, filtering or Browser execution failure.
 
 ## Primary Sources
 

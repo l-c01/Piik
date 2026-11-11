@@ -6,12 +6,36 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { pullRequestNotes, releaseNotes } from "../scripts/release-notes.mjs";
+import { splitReleaseHeadline } from "../scripts/release-headline.mjs";
 
 const planner = fileURLToPath(new URL("../scripts/release-version.mjs", import.meta.url));
 const publisher = fileURLToPath(new URL("../scripts/publish-release.mjs", import.meta.url));
 const sha = (value: string) => createHash("sha256").update(value).digest("hex");
 
 describe("release automation", () => {
+  it("shares only an authored leading bilingual headline with the website", () => {
+    const opening = "**Play together. Your turn!**\n\n**远程同乐，轮到你啦！**";
+    expect(splitReleaseHeadline(`${opening}\n\n### 中文\n\n修复开播。`)).toEqual({
+      headline: { "zh-CN": { title: "远程同乐，轮到你啦！", description: "" }, en: { title: "Play together. Your turn!", description: "" } },
+      notes: "### 中文\n\n修复开播。",
+    });
+    expect(splitReleaseHeadline(opening.replaceAll("\n\n", "\r\n\r\n\r\n")).headline)
+      .toEqual({ "zh-CN": { title: "远程同乐，轮到你啦！", description: "" }, en: { title: "Play together. Your turn!", description: "" } });
+    const explained = "**Play together. Your turn!**\n\nPiik now supports remote control and remote co-play.\n\n" +
+      "**远程同乐，轮到你啦！**\n\nPiik 现已支持远程控制与远程同乐。";
+    expect(splitReleaseHeadline(`${explained}\n\n### English\n\nSharing fixes.`)).toEqual({
+      headline: {
+        en: { title: "Play together. Your turn!", description: "Piik now supports remote control and remote co-play." },
+        "zh-CN": { title: "远程同乐，轮到你啦！", description: "Piik 现已支持远程控制与远程同乐。" },
+      },
+      notes: "### English\n\nSharing fixes.",
+    });
+    for (const body of [undefined, "旧版本说明", "**只有一句**", "**   **\n\n**English**",
+      "**Fixed** **disconnects**\n\n**Details**", `本次更新\n\n${opening}`, `### 中文\n\n${opening}`]) {
+      expect(splitReleaseHeadline(body)).toEqual({ headline: null, notes: body ?? "" });
+    }
+  });
+
   it("validates the PR body against its net product diff before the squash", () => {
     const root = mkdtempSync(join(tmpdir(), "piik-pr-notes-"));
     const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
@@ -87,19 +111,27 @@ describe("release automation", () => {
         cwd: root, encoding: "utf8", env: { ...process.env, PIIK_BUILD_VERSION: "v1.0.1" },
       }));
       expect(candidate).toMatchObject({ version: "v1.0.1", publish: false });
-      commit("fix: repair playback\n\n## Release notes\n- Playback resumes after reconnecting.");
-      const next = commit("feat: add a sharing option\n\n## Release notes\n- Choose a window to share.");
+      commit("fix: repair playback\n\n## Release notes\n**Earlier theme**\n\n**旧主题**\n\n- Playback resumes after reconnecting.");
+      const opening = "**Play together. Your turn!**\n\nPiik now supports remote control and remote co-play.\n\n" +
+        "**远程同乐，轮到你啦！**\n\nPiik 现已支持远程控制与远程同乐。";
+      const next = commit(`feat: add a sharing option\n\n## Release notes\n${opening}\n\n- Choose a window to share.`);
       const notes = releaseNotes(root, "v1.1.0", next, "fixture/Piik");
+      expect(notes.startsWith(opening)).toBe(true);
+      expect(notes).not.toMatch(/旧主题|Earlier theme/);
       expect(notes).toContain("- Playback resumes after reconnecting.\n\n- Choose a window to share.");
       expect(notes).toContain(`/compare/v1.0.0...${next}`);
       expect(notes).not.toContain("开始分享");
       expect(notes).not.toContain("redesign");
-      git("tag", "v1.1.0");
+      const omitted = commit("fix: reconnect\n\n## Release notes\n- Reconnect reliably.");
+      const plain = releaseNotes(root, "v1.1.0", omitted, "fixture/Piik");
+      expect(splitReleaseHeadline(plain).headline).toBeNull();
+      expect(plain).toContain("- Playback resumes after reconnecting.\n\n- Choose a window to share.\n\n- Reconnect reliably.");
+      git("tag", "v1.1.0", next);
       expect(releaseNotes(root, "v1.1.0", next, "fixture/Piik")).toBe(notes);
       // A checkout may have advanced; generation still uses the requested SHA.
       expect(releaseNotes(root, "v1.0.0", launch, "fixture/Piik")).toBe(first);
       for (const section of ["", "## Release notes", "## Release notes\n<!-- Fill in -->\n### Changes",
-        "## Release notes\n- One\n## Release notes\n- Two"]) {
+        "## Release notes\n- One\n## Release notes\n- Two", `## Release notes\n${opening}`]) {
         git("checkout", "--quiet", "--detach", next);
         const invalid = commit(`chore: maintenance\n\n${section}`);
         expect(() => releaseNotes(root, "v1.1.1", invalid, "fixture/Piik")).toThrow("one nonempty");
@@ -142,13 +174,17 @@ describe("release automation", () => {
         "scripts/build-website.mjs", "scripts/check-docs.mjs", "scripts/check-container.mjs", "scripts/markdown-slug.mjs", "scripts/release-notes.mjs",
         "scripts/publish-container.mjs",
         "scripts/app-gate-endpoint.ts", "scripts/client-gate-endpoint.ts",
+        "scripts/network-lab.ts", "scripts/network-lab/endpoint.ts", "scripts/network-lab/stun/main.go",
         "tests/room.test.ts", ".agents/skills/ponytail/SKILL.md", ".github/workflows/website.yml",
-        ".github/workflows/gitee-mirror.yml", "scripts/release-mirror-source.mjs"]) {
+        ".github/workflows/atomgit-mirror.yml", ".github/workflows/gitee-mirror.yml", "mobile/README.md", "scripts/release-mirror-source.mjs"]) {
         mkdirSync(dirname(join(root, path)), { recursive: true });
         writeFileSync(join(root, path), "Peripheral content");
       }
       git("add", ".");
       git("commit", "-m", "feat(site)!: redesign the website\n\nBREAKING CHANGE: website layout only");
+      expect(plan()).toMatchObject({ version: "development", publish: false });
+      git("rm", ".github/workflows/gitee-mirror.yml");
+      git("commit", "-m", "chore(mirror): remove retired workflow");
       expect(plan()).toMatchObject({ version: "development", publish: false });
       commit("fix: repair playback\n\nExample text:\nfeat: is not this commit's type");
       expect(plan().version).toBe("v1.0.1");
@@ -212,9 +248,10 @@ describe("release automation", () => {
     const revision = "a".repeat(40);
     const run = () => spawnSync(process.execPath, [publisher, root, version, revision, "--dry-run"], { encoding: "utf8" });
     try {
-      for (const target of ["server", "server-linux-arm64", "windows-amd64", "linux-amd64", "linux-arm64", "darwin-arm64", "darwin-amd64"]) {
+      for (const target of ["server", "server-linux-arm64", "server-windows-amd64", "windows-amd64", "linux-amd64", "linux-arm64", "darwin-arm64", "darwin-amd64", "android-universal"]) {
         const server = target.startsWith("server");
-        const artifact = `${target}.${server ? "tar.gz" : "zip"}`;
+        const archive = target === "android-universal" ? "apk" : target === "server-windows-amd64" ? "zip" : server ? "tar.gz" : "zip";
+        const artifact = `${target}.${archive}`;
         writeFileSync(join(root, artifact), target);
         const descriptor = { schema: 2, version, revision, artifact, artifactSha256: sha(target),
           target, ...(server ? { manifest: `${target}.manifest.tsv`, manifestSha256: sha("manifest") } : {}) };
@@ -224,8 +261,13 @@ describe("release automation", () => {
       }
       const complete = run();
       expect(complete.status, complete.stderr).toBe(0);
-      expect(JSON.parse(complete.stdout).targets).toHaveLength(7);
-      expect(JSON.parse(complete.stdout).files).toBe(7);
+      expect(JSON.parse(complete.stdout).targets).toHaveLength(9);
+      expect(JSON.parse(complete.stdout).files).toBe(9);
+      const androidDescriptor = join(root, "android-universal.release.json");
+      const androidMetadata = readFileSync(androidDescriptor, "utf8");
+      rmSync(androidDescriptor);
+      expect(run().stderr).toContain("every registered Server and App target");
+      writeFileSync(androidDescriptor, androidMetadata);
       const checksum = join(root, "windows-amd64.zip.sha256");
       const originalChecksum = readFileSync(checksum, "utf8");
       writeFileSync(checksum, "wrong checksum");

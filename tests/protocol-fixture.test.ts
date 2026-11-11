@@ -132,15 +132,20 @@ describe("shared wire fixture", () => {
         "client:route-transport-connected",
         "client:send-room-interaction",
         "client:sender-quality-evidence",
+        "client:set-co-play-presence",
         "client:set-display-name",
         "client:set-quality-settings",
         "client:set-sharing-paused",
+        "client:set-viewer-route-preference",
         "client:sfu-publisher-quality-evidence",
         "client:sfu-signal",
         "client:signal",
         "client:signaling-challenge",
         "client:stop-sharing",
+        "client:subscribe-co-play-presence",
         "client:subscribe-room-interactions",
+        "client:subscribe-room-voice",
+        "client:room-voice-command",
         "client:viewer-quality-evidence",
         "createRoomRequest",
         "replaceRoomRequest",
@@ -169,6 +174,7 @@ describe("shared wire fixture", () => {
     );
     expect([...covered].sort()).toEqual([
       "authenticated",
+      "co-play-presence",
       "error",
       "host-status",
       "pause-sharing-source",
@@ -190,6 +196,7 @@ describe("shared wire fixture", () => {
       "viewer-grant-revoked",
       "viewer-presence",
       "viewer-quality-evidence",
+      "viewer-route-preference",
     ]);
   });
 
@@ -201,4 +208,15 @@ describe("shared wire fixture", () => {
       );
     },
   );
+
+  it("rejects diagnostic fanout beyond the room resource bound", () => {
+    const sample = fixture.serverMessages.find(
+      sample => sample.name === "room-relay-video-attachment-diagnostic",
+    )!;
+    for (const field of ["effectiveCapacity", "childCount"]) {
+      const message = JSON.parse(sample.json);
+      message.snapshot.children[0][field] = MAX_VIEWERS_PER_ROOM_LIMIT + 1;
+      expect(serverMessageSchema.safeParse(message).success).toBe(false);
+    }
+  });
 });

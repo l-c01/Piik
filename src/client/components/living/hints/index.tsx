@@ -7,7 +7,7 @@
 // by the tsx preview harness, which uses the classic JSX runtime.
 
 import { createElement, memo, type CSSProperties } from "react";
-import type { HintKind, HintScene, MetricHintKind, InteractionHintKind } from "../../../ui/visual-kinds";
+import type { HintKind, HintScene, MetricHintKind, InteractionHintKind, RemoteHintKind, VoiceHintKind } from "../../../ui/visual-kinds";
 import { SET1_SCENES } from "./set1";
 import { SET2_SCENES } from "./set2";
 import { SET3_SCENES } from "./set3";
@@ -17,11 +17,18 @@ import { CONTROL_SCENES } from "./controls";
 import { METRIC_SCENES } from "./metrics";
 import { ADMISSION_SCENES } from "./admission";
 import { INTERACTION_SCENES } from "./interactions";
+import { REMOTE_SCENES } from "./remote-control";
+import { RELAY_SCENES } from "./relay";
+import { VOICE_SCENES } from "./voice";
 import { comicStyle, getComicPresentation, type ComicTone, type ComicMotion } from "../comic-presentation";
 
 export type { HintKind, HintScene };
 
 export const HINT_KINDS: readonly HintKind[] = [
+  "hint-fit-contain",
+  "hint-fit-cover",
+  "hint-fit-fill",
+  "hint-picture-rotation",
   "hint-share-start",
   "hint-share-stop",
   "hint-microphone-on",
@@ -39,6 +46,7 @@ export const HINT_KINDS: readonly HintKind[] = [
   "hint-reconnect",
   "hint-copy-code",
   "hint-shuffle-code",
+  "hint-create-room",
   "hint-copy-invite",
   "hint-invite-link",
   "hint-client-link",
@@ -63,6 +71,7 @@ export const HINT_KINDS: readonly HintKind[] = [
   "hint-topology",
   "hint-close",
   "hint-rename",
+  "hint-help",
   "hint-theme-light",
   "hint-theme-dark",
   "hint-collapse",
@@ -77,11 +86,12 @@ export const HINT_KINDS: readonly HintKind[] = [
   "hint-join-go",
   "hint-theater",
   "hint-theater-exit",
+  "hint-route-auto",
   "hint-route-p2p",
   "hint-route-p2p-required",
+  "hint-route-sfu-required",
   "hint-route-sfu",
-  "hint-nat-prediction",
-  "hint-nat-unavailable",
+  "hint-relay-volunteer",
   "hint-client-local",
   "hint-app-ready",
   "hint-client-site",
@@ -104,6 +114,8 @@ export const HINT_KINDS: readonly HintKind[] = [
   "hint-pip-unavailable",
   ...Object.keys(METRIC_SCENES) as MetricHintKind[],
   ...Object.keys(INTERACTION_SCENES) as InteractionHintKind[],
+  ...Object.keys(REMOTE_SCENES) as RemoteHintKind[],
+  ...Object.keys(VOICE_SCENES) as VoiceHintKind[],
 ];
 
 export const HINT_SCENES: Record<HintKind, HintScene> = {
@@ -116,6 +128,9 @@ export const HINT_SCENES: Record<HintKind, HintScene> = {
   ...METRIC_SCENES,
   ...ADMISSION_SCENES,
   ...INTERACTION_SCENES,
+  ...REMOTE_SCENES,
+  ...RELAY_SCENES,
+  ...VOICE_SCENES,
 };
 
 const HINT_KIND_SET: ReadonlySet<string> = new Set(HINT_KINDS);
@@ -140,7 +155,7 @@ export const HintComic = memo(function HintComic({
   const resolvedTone = tone ?? defaults.tone;
   const resolvedMotion = motion ?? defaults.motion;
   const style: CSSProperties = {
-    ...comicStyle(resolvedTone, resolvedMotion),
+    ...comicStyle(resolvedTone),
     width: size != null ? `${size}px` : "min(320px, 86%)",
     height: "auto",
     display: "block",

@@ -9,6 +9,9 @@ if (process.argv.length !== 6 || !image) {
   throw new Error("Usage: node scripts/publish-container.mjs <local-image-prefix> <artifacts> <version> <full-SHA>");
 }
 const { servers } = readReleaseArtifacts(directory, version, revision);
+// Only the Linux Server packages have a container image; a Windows Server
+// package shares the `amd64` arch but is a ZIP with no image of its own.
+const linuxServers = servers.filter(server => server.goos === "linux");
 const repository = process.env.GITHUB_REPOSITORY || "TNTcraftHIM/Piik";
 const destination = `ghcr.io/${repository.toLowerCase()}`;
 const run = (command, ...args) => execFileSync(command, args, {
@@ -27,7 +30,7 @@ for (const server of servers) {
 }
 
 function verifyImage(reference, server) {
-  const metadata = JSON.parse(run("docker", "image", "inspect", reference))[0];
+  const metadata = JSON.parse(run("docker", "image", "inspect", "--platform", `linux/${server.arch}`, reference))[0];
   assert.equal(metadata.Os, "linux");
   assert.equal(metadata.Architecture, server.arch);
   const labels = metadata.Config.Labels;
@@ -37,30 +40,34 @@ function verifyImage(reference, server) {
 }
 const tag = `${destination}:${version}`;
 function manifest(reference) {
-  try { return JSON.parse(run("docker", "manifest", "inspect", reference)); }
+  // manifest inspect reconstructs the list and drops descriptor annotations.
+  try { return JSON.parse(run("docker", "buildx", "imagetools", "inspect", "--raw", reference)); }
   catch (error) {
     // Authentication/network failures are not evidence that a tag is absent.
-    if (!/manifest unknown|no such manifest/i.test(String(error.stderr ?? ""))) throw error;
+    if (String(error.stderr ?? "").trim().replace(/^ERROR: /, "") !== `${reference}: not found`) throw error;
     return null;
   }
 }
 
 function verifyIndex(reference, index) {
-  assert.deepEqual(index.manifests.map(item => `${item.platform.os}/${item.platform.architecture}`).sort(),
-    servers.map(server => `linux/${server.arch}`).sort(), "Container platforms differ from the release");
-  for (const server of servers) {
+  const platforms = index.manifests
+    .filter(item => item.annotations?.["vnd.docker.reference.type"] !== "attestation-manifest")
+    .map(item => `${item.platform.os}/${item.platform.architecture}`).sort();
+  assert.deepEqual(platforms,
+    linuxServers.map(server => `linux/${server.arch}`).sort(), "Container platforms differ from the release");
+  for (const server of linuxServers) {
     run("docker", "pull", "--platform", `linux/${server.arch}`, reference);
     verifyImage(reference, server);
   }
 }
 
-for (const server of servers) verifyImage(`${image}-${server.arch}`, server);
+for (const server of linuxServers) verifyImage(`${image}-${server.arch}`, server);
 const existing = manifest(tag);
 if (existing) {
   verifyIndex(tag, existing);
   process.stdout.write(`${tag} already exists; retained without replacement.\n`);
 } else {
-  const parts = servers.map(server => ({ server, tag: `${tag}-${server.arch}` }));
+  const parts = linuxServers.map(server => ({ server, tag: `${tag}-${server.arch}` }));
   // Validate every existing platform before publishing any missing sibling.
   for (const part of parts) {
     part.exists = manifest(part.tag) !== null;

@@ -24,6 +24,13 @@ room identity, current state, roster, and one manual media-reconnect action.
 Controls and text must remain usable without overlap or horizontal overflow on
 desktop and mobile viewports.
 
+Personal room-tool presentation and incoming-route preferences are remembered
+within the same Browser origin across rooms and reloads. Their existing domain
+owners still apply capability and room-policy constraints. Remote-control
+shortcut choices follow this same boundary; App applies them only in memory.
+Restoring preferences never restores room admission, control grants, actual held input, passwords or
+message drafts, and never starts capture or remote control.
+
 A capable, opted-in authenticated room session
 outlives its current publication. Stopping capture retires media, not chat;
 restoring an existing room joins it without starting capture. Entering the page
@@ -34,24 +41,51 @@ is absent, provided the room service and their admitted sessions remain availabl
 [Rooms and access](./rooms-access.md#room-interactions) owns interaction authority
 and retention; [status](../status.md#accepted-interaction-phase) owns release readiness.
 
-On capable desktop browsers, chat can move to a Document Picture-in-Picture
-window. It remains one presentation of the admitted room session, with the same
-draft and history. Read visibility and guidance follow its current document.
-Closing the window returns chat to the page; room retirement or opener teardown
+The Host can explicitly **Create room** before sharing.
+Chat and voice use tabs in the existing interaction window, including its
+detached presentation. Closing or changing that window does not leave voice or
+stop capture. Microphone, admission and connection states stay literal; an
+enabled microphone is not proof that someone is speaking. The
+[room voice contract](./rooms-access.md#room-voice) owns channel activation and
+membership, independently of the window and picture publication.
+The visible voice roster follows connected room members immediately; the
+server's reconnect grace does not keep a departed person on screen.
+
+On capable desktop browsers, the interaction window can move to a Document
+Picture-in-Picture window. It retains the admitted room session's messages,
+reactions and draft. Read visibility and guidance follow its current document.
+Closing the window returns it to the page; room retirement or opener teardown
 closes it, including a late asynchronous open. Browser window support does not
 promise game-overlay transparency, click-through or exclusive-fullscreen coverage.
 
-Piik App opens this same application in the system Browser. Its startup surface
+Desktop Piik App opens this same application in the system Browser. Its startup surface
 offers Local and temporary public invitation; the running App is already
-available to its approved Site before either mode starts. A Site's explicit App
-action discovers the local approval page, where the user confirms its exact
-origin. The launcher shows and revokes that approval. Activating a page supplies
+available to its approved Sites before either mode starts. Browser pages share
+one App entry across platforms; discovery and authorized health determine its
+connection state. Android adds an explicit wake action. Browser and camera
+actions retain their own capability checks.
+A Site's explicit App action discovers the local approval
+page, where the user confirms its exact origin. The launcher lists approvals and
+revokes each independently. Starring one approved Site makes an ordinary App launch open it;
+without a star, the launcher opens. This preference grants no access and starts
+no room. Revoking that Site clears its star; other approvals leave it intact. Explicit CLI entry keeps
+precedence. The ready App button and terminal launcher address return to its
+management page in every mode. A pending or healthy Local/public room keeps its
+startup selection; reopening the launcher does not stop or replace that room.
+After a failed attempt has fully retired, the launcher can retry or select the
+other mode in the same App run. Changing a healthy room's mode requires restarting App.
+An App-launched tab selects that process's control endpoint and retains the
+selection through reloads in its Browser session. If that endpoint becomes
+unavailable, discovery stays with it; a new explicit launch selects another App.
+Endpoint selection does not grant Site access or capture permission.
+Activating a page supplies
 native capability without restarting its room or healthy media session.
-The source selector exposes that same connection action before sharing; a
-successful connection refreshes its current list. An already approved exact
+The shared App entry stays in the header while selecting a source; a successful
+connection refreshes the open selector's list. An already approved exact
 origin needs no repeat confirmation, but the page still verifies authorized App
-health. Closing the selector cancels its pending connection action. Existing
-Browser shares retain their capture implementation until sharing ends.
+health. Closing the selector does not cancel the separate site approval. Existing
+Browser shares stay unchanged when App connects; explicit source replacement
+uses the current share's source transaction.
 App-created Local/public-invite Host pages open at their automatically approved
 loopback origin. The shared App button reflects verified authorized health,
 including activation through another entry and return to an activated page;
@@ -61,7 +95,14 @@ Viewer links opened at that activated origin may use the same running App
 without changing the Viewer UI. Starting a share offers the
 Browser picker and any exact App-owned native windows. It never chooses a
 window automatically. A reproduced Browser-window, capture, or background
-failure is required before introducing an embedded Web runtime.
+failure is required before introducing an embedded Web runtime on desktop.
+The Android App uses that same system-browser workflow. Recording consent and
+foreground services remain platform-owned. Its startup page and site management
+reuse the shared launcher. Waking App or navigating to a site
+never grants native permission. A pending system permission stays with its
+current native request while the user enters App and returns to the browser.
+App returns after the requested capture preparation completes, including source
+audio; video readiness alone does not complete that operation.
 
 Opening the system Browser is an asynchronous convenience action. One pending
 OS handoff is allowed; a slow or failed handler cannot block readiness or App
@@ -78,9 +119,12 @@ versions of the product UI.
 A remembered App activation permits discovery when choosing a source or
 receiving media; it does not make App a prerequisite for sharing. Idle Host
 pages hold no App control session. The shared source selector orders Browser,
-Camera, Window and Screen, defaulting to Window after App detection. Without an
-App it shows only Browser and Camera, defaulting to Browser. Discovery never
-blocks Browser selection or overrides an explicitly chosen tab. Refresh remains
+Camera, Window and Screen, defaulting to Window after App detection. An App that
+provides only a system picker gets one combined choice in place of Window and
+Screen. Browser and Camera choices require their respective Browser APIs;
+temporary restrictions keep a supported choice disabled. Without an App,
+the selector defaults to the first supported Browser or Camera choice. Discovery
+never blocks Browser selection or overrides an explicitly chosen tab. Refresh remains
 reachable after failed App discovery; pending attempts are shared, completed failures
 do not suppress later discovery. Cancelling the selector or ending a share
 releases its unused control session; an obsolete operation cannot install or
@@ -97,9 +141,10 @@ share ownership and required audio tracks come from the accepted App response.
 Browser initialization failure remains distinct from capture permission failure.
 
 A reachable Piik App with an incompatible control protocol is distinct from an
-absent App. Discovery continues looking for a compatible process before reporting
-the mismatch; the source selector retains Browser operation and offers update/
-refresh guidance. Discovery metadata may grow, while known identity and capability
+absent App. Without an explicitly selected endpoint, discovery continues looking
+for a compatible process before reporting the mismatch. The source selector
+retains Browser operation and offers update/refresh guidance. Discovery metadata
+may grow, while known identity and capability
 types remain validated. Missing optional capabilities are unavailable; control
 commands and responses retain their strict protocol contract.
 An empty source list means enumeration succeeded for the selected category.
@@ -142,6 +187,23 @@ or disconnected. Theater and fullscreen are separate modes. Page-element
 fullscreen includes the playback bar; Safari's video-only fullscreen uses
 system controls and native video events to reflect playback and exit.
 Identity, connection details and topology stay in the deck.
+Room tools outside the fullscreen player close when it enters fullscreen.
+Returning a detached tool during fullscreen keeps it closed in the page; leaving
+fullscreen allows reopening it with its session and draft intact. The fullscreen
+bar retains the danmaku toggle, not an interaction-window entry.
+
+Viewer playback settings reuse shared controls in an anchored popover;
+placement follows the [visual language](./visual-language.md) without resizing video. Local picture
+fit defaults to contain; cover preserves proportions and may crop edges, while
+stretch fills the player by changing proportions. These choices do not change
+capture or encoding. Each rotation action advances the local picture 90° clockwise,
+returning to its original direction after four turns. This preference does not
+depend on device auto-rotation and applies to page
+playback, including theater and DOM fullscreen. System video presentations
+retain their browser-owned behavior. Remote input and magnification use the same rendered
+picture geometry. Incoming-route choice follows the
+[routing contract](./routing-transport.md#viewer-route-choice); its selected value
+is server-acknowledged intent, not evidence of the currently playing route.
 
 Replacement video bindings do not consult Viewer-local pause: when the Host is
 playing, they attempt playback subject to browser autoplay permission. There is
@@ -153,24 +215,42 @@ audio consumer; it preserves current-frame proof and Viewer-local playback.
 A pending `play()` canceled by pause or rebinding is not a media failure;
 cancellation alone must not invalidate frame proof or disable local playback.
 
-The bar spans the screen's lower edge, preferring one row. Narrow screens shorten
-the volume slider and compact horizontal spacing and button widths, retaining
-44px control height and all actions; the percentage readout hides on narrow
-screens. If the control groups cannot fit, they wrap without overlapping.
+The bar floats at the picture's lower edge. Separate playback and sound, remote
+input, viewing options, and window actions; on-screen chat belongs with viewing
+options. Keep PiP, theater and fullscreen together at the trailing edge.
+Frequent viewing actions stay directly
+reachable; on-screen chat appearance and connection preferences stay in playback
+settings, while chat settings own records. Picture fit uses one cycling control.
+Narrow players keep volume, PiP, theater and fullscreen directly available.
+Keep one translucent capsule at the lower edge. Narrow players shorten the
+volume slider, hide its percentage and move picture fit/rotation into the
+attached settings, reusing those controls. Playback, sound, remote input and
+window actions stay on one row under the same visibility owner.
 Playing video hides the bar
 after two idle seconds, following [Media Chrome's default](https://github.com/muxinc/media-chrome/blob/main/docs/src/pages/docs/en/components/media-controller.md#autohide).
 Pause or unavailable playback keeps it visible. Control hover, keyboard focus,
-dragging and an open tooltip hold it open; mouse movement reveals it, and a
-touch tap on the picture toggles only visibility. One presentation-only idle
-timer owns visibility; it never changes playback or route state. Controls
+dragging and an open tooltip hold it open. Mouse movement reveals it;
+a touch tap on the picture toggles only visibility. Remote input owns picture
+clicks and movement, so use the bezel pull during control; pointer-locked input
+also never reveals the toolbar through mouse movement.
+One presentation hook owns visibility for the current player, using one idle
+timer; it never changes playback or route state. Controls
 follow the shared [motion grammar](./visual-language.md#motion-grammar).
 
-A desktop primary click on the picture toggles local playback after a brief
-double-click window; double-click toggles the available fullscreen action without
-first toggling playback. Controls, overlays and keyboard actions keep their own
-immediate behavior.
+A picture click does not pause playback; the playback button and focused-video
+keyboard shortcut own that action. Desktop double-click toggles the available
+fullscreen action. Remote-control input consumes its own clicks and key presses;
+controls and overlays keep their own immediate behavior.
 
-Volume starts on native audio output. An explicit setting away from 100% activates
+Host source-audio feedback describes the selected source independently of room
+voice. Viewer picture-sound controls require a received audio track and,
+when the Host supplies input availability, an available source or microphone
+input, including explicitly enabled source commentary. With no input, sound controls are disabled with the no-audio explanation;
+the Viewer's volume and mute preferences remain intact for audio returning.
+Older Hosts without this fact retain received-track feedback. These controls do
+not infer input presence from silence or change capture, transport or relay audio.
+
+Viewer volume starts on native audio output. An explicit setting away from 100% activates
 a local Web Audio stream source and gain, from silence to 200% amplitude. This also
 avoids iPhone's system-owned `video.volume`. This output
 exclusively owns sound while running, follows video pause and user mute, and
@@ -182,6 +262,13 @@ native controls at at most 100%, rather than running two outputs.
 This uses the standard [Web Audio stream-source and gain nodes](https://www.w3.org/TR/webaudio/).
 The gain is amplitude scaling, so loud source peaks can clip above 100%.
 
+The Host reuses this bar, but its sound controls own outgoing source volume,
+0–200%, initially 100%. Preview sound remains muted. Browser capture applies
+gain before its outgoing track; Native capture applies it before the shared
+Opus encoder. Source replacement retains volume, a new share resets it, and
+room voice is independent. Older Apps without source-volume capability retain
+sharing but disable this control with an update hint.
+
 Picture-in-picture uses the browser's native video window, including Safari's
 presentation-mode API. Native enter/leave events own its displayed state; closing
 the window or replacing the received stream does not create another playback
@@ -191,9 +278,17 @@ an explanation. The native window contains video and system controls, not page
 overlays or the custom bar. See the [PiP specification](https://w3c.github.io/picture-in-picture/)
 and [Safari integration](https://developer.apple.com/documentation/webkitjs/adding_picture_in_picture_to_your_safari_media_controls).
 
-Local playback actions never change Host capture or another Viewer. Reconnect
-retains the existing route-operation owner. The Host preview remains muted and
-has no media controls; explicit Host actions own authoritative pause and stop.
+Viewer-local playback actions never change Host capture or another Viewer.
+Reconnect retains the existing route-operation owner. The Host preview reuses
+the picture controls and starts muted. Local pause, fit, rotation,
+theater and fullscreen affect only that preview; the separately labelled sharing
+controls own authoritative pause and stop. Its speaker control adjusts the shared
+output for Viewers, as defined by [source audio](./media-quality.md#screen-audio);
+it does not enable local monitoring. By default, a hidden or unfocused Host page
+suspends local preview, except while its video is in Picture-in-Picture. The Host
+can disable this in playback settings to keep watching on another monitor;
+the choice is remembered at the same Browser origin. Returning to the page or
+changing this preference preserves an explicit local pause.
 
 Autoplay rejection exposes the play action. A connection, track object,
 or `playing` event alone is not proof that the current route is visible. The
@@ -232,8 +327,9 @@ black screen, ICE-connected state, or unproved `playing` event.
   cannot turn an unproved frame into playback or ordinary quality into failure.
 - The Host's couch and Viewer overview share the
   [participant projection](./media-status.md#projection-rules). The
-  Host's own pawn has no additional lamp. Committed `mediaReady` owns readiness;
+  Host's own pawn has no additional lamp. Committed `mediaReady` owns picture readiness;
   transport diagnostics and quality samples cannot override it in either direction.
+  Room presence and a committed voice route remain valid without a picture.
 - Viewers do not infer another Viewer's quality or diagnose missing readiness
   as terminal failure; roster readiness and quality evidence remain distinct.
 - An overlay explains the absence of a usable picture, authoritative Host pause,
@@ -286,6 +382,8 @@ at most 24 Unicode code points, and rejects unsafe control or bidirectional
 characters. It is a label, not an account, authorization identity, or routing
 input. Duplicate names are allowed and receive a room-scoped peer suffix only
 when disambiguation is needed.
+Chat applies the same labeling rule to recorded sender names; repeated messages
+from one peer do not create another identity. Media readiness never owns identity.
 
 Connection details are progressive and use one card shape for P2P, peer relay,
 and SFU Viewers. Summary fields prioritize actual resolution, FPS, bitrate, and
@@ -308,8 +406,9 @@ ordinary connection details do not collect or expose that report.
 
 Current scope includes Web Host, Web Viewer, Browser relay, and optional Native
 Host/Viewer media beneath those same pages. Desktop and mobile Browsers are
-Viewer targets; mobile Web capture, reliable background relay, App-owned SFU,
-and physical non-Windows native acceptance remain later platform work.
+Viewer targets. Android screen capture is implemented in the system-browser App
+candidate; public delivery awaits its platform acceptance. Reliable background
+relay, App-owned SFU and physical non-Windows native acceptance remain later work.
 
 ## Primary References
 

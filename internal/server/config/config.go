@@ -3,6 +3,7 @@
 package config
 
 import (
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"math"
@@ -78,6 +79,8 @@ type Config struct {
 	Port          int
 	ListenHost    string
 	PublicBaseURL *url.URL
+	// TLS is optional direct HTTPS. Reverse-proxy deployments leave it nil.
+	TLS *tls.Config
 	// AllowedOrigins is a membership test only; map order is not observable.
 	AllowedOrigins            map[string]struct{}
 	SiteAccessPassword        string
@@ -87,8 +90,8 @@ type Config struct {
 	EndpointMediaCopyCapacity int
 	SFU                       *SFUConfig
 	STUNURLs                  []string
-	// STUNListenAddresses is populated only by Hosted configuration. Local
-	// discovery URLs do not make the Client an externally reachable STUN server.
+	// STUNListenAddresses belongs to the application lifecycle. Pure LAN binds
+	// its selected interface; public-link discovery URLs never create listeners.
 	STUNListenAddresses  []string
 	NATPredictionEnabled bool
 	// NATPredictionSTUNURLs is nil when unset, which IceConfig distinguishes
@@ -152,7 +155,7 @@ func Load(env map[string]string) (Config, error) {
 			return Config{}, errors.New("ROOM_EMPTY_TIMEOUT_SECONDS must be an integer between 0 and 31536000")
 		}
 	}
-	stunURLs, err := parseStunURLList(env["STUN_URLS"], "STUN_URLS")
+	stunURLs, err := ParseSTUNURLs(env["STUN_URLS"], "STUN_URLS")
 	if err != nil {
 		return Config{}, err
 	}
@@ -200,12 +203,17 @@ func Load(env map[string]string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	transportTLS, err := loadTLS(env, publicBaseURL)
+	if err != nil {
+		return Config{}, err
+	}
 
 	return Config{
 		Env:                       environment,
 		Port:                      int(port),
 		ListenHost:                listenHost,
 		PublicBaseURL:             publicBaseURL,
+		TLS:                       transportTLS,
 		AllowedOrigins:            allowedOrigins,
 		SiteAccessPassword:        siteAccessPassword,
 		RoomDatabasePath:          roomDatabasePath,
@@ -307,8 +315,21 @@ func parseSFU(env map[string]string) (*SFUConfig, error) {
 	}
 	publicIP := strings.TrimSpace(env["SFU_PUBLIC_IP"])
 	if publicIP != "" {
-		if address, err := netip.ParseAddr(publicIP); err != nil || !address.Is4() {
-			return nil, errors.New("SFU_PUBLIC_IP must be an IPv4 address")
+		if address, err := netip.ParseAddr(publicIP); err == nil {
+			if !address.Is4() {
+				return nil, errors.New("SFU_PUBLIC_IP must be an IPv4 address or DNS hostname")
+			}
+			publicIP = address.String()
+		} else {
+			host, err := url.Parse("http://" + publicIP)
+			if err == nil && host.Host == publicIP && !strings.Contains(publicIP, ":") {
+				publicIP = normalizedHost(host)
+			} else {
+				publicIP = ""
+			}
+			if publicIP == "" {
+				return nil, errors.New("SFU_PUBLIC_IP must be an IPv4 address or DNS hostname")
+			}
 		}
 	}
 	return &SFUConfig{
@@ -335,8 +356,8 @@ func parseURLList(value string, name string) ([]string, error) {
 	return list, nil
 }
 
-// parseStunURLList validates the bounded ordinary-STUN list.
-func parseStunURLList(value string, name string) ([]string, error) {
+// ParseSTUNURLs validates a comma-separated discovery list for Server or App.
+func ParseSTUNURLs(value string, name string) ([]string, error) {
 	values, err := parseURLList(value, name)
 	if err != nil {
 		return nil, err

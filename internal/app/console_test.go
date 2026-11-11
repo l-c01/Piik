@@ -15,9 +15,41 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/TNTcraftHIM/Piik/internal/app/buildinfo"
+	"github.com/TNTcraftHIM/Piik/internal/app/failure"
 	"github.com/TNTcraftHIM/Piik/internal/diagnostics"
 	"github.com/charmbracelet/x/ansi"
 )
+
+func TestConsoleLocalizesFailureAtRenderWithoutLosingCause(t *testing.T) {
+	cause := errors.New("cloudflared exit status 7")
+	problem := errors.Join(failure.TunnelExited, cause)
+	model := consoleModel{language: "en", width: 120, view: consoleView{state: "setup", problem: problem}}
+	for _, language := range []string{"en", "zh", "vis"} {
+		updated, _ := model.Update(consoleLanguage(language))
+		model = updated.(consoleModel)
+		content := model.content(false)
+		if !strings.Contains(strings.Join(strings.Fields(content), ""), strings.Join(strings.Fields(model.text("failure.tunnel-exited")), "")) || !strings.Contains(content, cause.Error()) {
+			t.Fatalf("%s failure presentation: %s", language, content)
+		}
+		if !errors.Is(model.view.problem, cause) {
+			t.Fatal("console lost original cause")
+		}
+		if language == "vis" && !strings.Contains(content, "\n!\n\n!\n"+problem.Error()) {
+			t.Fatalf("known failure was not shown as a visual error: %s", content)
+		}
+	}
+	model.language = "en"
+	model.view.problem = errors.New("unclassified technical failure")
+	if content := model.content(false); !strings.Contains(content, "Could not continue") || !strings.Contains(content, "unclassified technical failure") {
+		t.Fatalf("unknown failure presentation: %s", content)
+	}
+	updated, _ := model.Update(consoleDiagnostic("raw diagnostic line"))
+	content := updated.(consoleModel).content(false)
+	if !strings.Contains(content, "raw diagnostic line") || strings.Contains(content, "Could not continue") {
+		t.Fatalf("diagnostic changed: %s", content)
+	}
+}
 
 func TestConsoleRetainsTheSavedDiagnosticPathAfterRestoration(t *testing.T) {
 	for _, scenario := range []string{"normal", "terminal-ended-before-export", "terminal-read-failed", "manual-result-after-terminal", "failed-export", "failed-export-keeps-path"} {
@@ -193,10 +225,10 @@ func TestBrowserOpenFeedbackBelongsToTheCurrentEntry(t *testing.T) {
 func TestConsoleEntryKeepsAppActivationWithoutExposingCredentials(t *testing.T) {
 	model := consoleModel{width: 80, language: "en", view: consoleView{
 		mode: "link", state: "ready",
-		entry:  "http://user:private-secret@localhost:8787/?token=private-secret#client-access=private-secret&piik-client=1",
+		entry:  "http://user:private-secret@localhost:8787/?token=private-secret&piik-client-port=39730#client-access=private-secret&piik-client=1",
 		invite: "https://room.example/?token=private-secret#v=private-secret",
 	}}
-	want := []string{"http://localhost:8787/#piik-client=1", "https://room.example/"}
+	want := []string{"http://localhost:8787/?piik-client-port=39730#piik-client=1", "https://room.example/"}
 	for _, styled := range []bool{false, true} {
 		content := model.content(styled)
 		var addresses []string
@@ -222,10 +254,32 @@ func TestConsoleEntryKeepsAppActivationWithoutExposingCredentials(t *testing.T) 
 	}
 }
 
+func TestLauncherEntrySurvivesRoomViewsUntilAppExit(t *testing.T) {
+	model := consoleModel{width: 80, language: "en"}
+	launcherURL := "http://127.0.0.1:12345/client"
+	updated, _ := model.Update(consoleLauncher(launcherURL))
+	model = updated.(consoleModel)
+	for _, mode := range []string{"site", "local", "link"} {
+		updated, _ = model.Update(consoleView{mode: mode, state: "ready", entry: "http://127.0.0.1:8787/"})
+		model = updated.(consoleModel)
+		if !strings.Contains(model.content(false), launcherURL) {
+			t.Fatalf("%s view lost the resident App launcher", mode)
+		}
+	}
+	updated, _ = model.Update(consoleView{state: "setup", entry: launcherURL})
+	if count := strings.Count(updated.(consoleModel).content(false), launcherURL); count != 1 {
+		t.Fatalf("setup repeats the launcher address: %d", count)
+	}
+	updated, _ = model.Update(consoleFinished{})
+	if strings.Contains(updated.(consoleModel).content(false), launcherURL) {
+		t.Fatal("exited App retained its launcher address")
+	}
+}
+
 func TestConsolePresentationAndShutdown(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	model := consoleModel{cancel: cancel, view: consoleView{
+	model := consoleModel{cancel: cancel, launcher: "http://127.0.0.1:12345/client", view: consoleView{
 		mode: "link", state: "ready", protected: true,
 		entry:  "http://localhost:8787/#client-access=private-secret",
 		invite: "https://a-long-public-link-name.example.test/",
@@ -320,9 +374,9 @@ func TestConsolePresentationAndShutdown(t *testing.T) {
 }
 
 func TestConsoleBuildVersionAndRevision(t *testing.T) {
-	previousVersion, previousRevision := BuildVersion, BuildRevision
-	t.Cleanup(func() { BuildVersion, BuildRevision = previousVersion, previousRevision })
-	BuildRevision = strings.Repeat("a", 40)
+	previousVersion, previousRevision := buildinfo.Release, buildinfo.Revision
+	t.Cleanup(func() { buildinfo.Release, buildinfo.Revision = previousVersion, previousRevision })
+	buildinfo.Revision = strings.Repeat("a", 40)
 	for _, test := range []struct{ version, want string }{
 		{"v1.2.3", "v1.2.3"},
 		{"development", "development"},
@@ -332,9 +386,9 @@ func TestConsoleBuildVersionAndRevision(t *testing.T) {
 		{"v1.2.3-preview.1", "development"},
 		{"v1.2.3+build", "development"},
 	} {
-		BuildVersion = test.version
+		buildinfo.Release = test.version
 		content := (consoleModel{width: 80, language: "en", view: consoleView{state: "ready"}}).content(false)
-		if !strings.Contains(content, test.want) || !strings.Contains(content, "aaaaaaa") || strings.Contains(content, BuildRevision) {
+		if !strings.Contains(content, test.want) || !strings.Contains(content, "aaaaaaa") || strings.Contains(content, buildinfo.Revision) {
 			t.Fatalf("console identity for %q: %s", test.version, content)
 		}
 	}

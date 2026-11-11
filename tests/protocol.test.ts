@@ -28,6 +28,17 @@ const token = "a".repeat(43);
 const roomId = "1234";
 const viewerGrant = `${"b".repeat(21)}g`;
 
+it("keeps audio availability nullable for older Hosts and generation-scoped for updates", () => {
+  expect(clientMessageSchema.safeParse({ type: "subscribe-audio-presence" }).success).toBe(true);
+  for (const available of [false, true, null]) {
+    expect(serverMessageSchema.safeParse({ type: "audio-presence", available }).success).toBe(true);
+    expect(clientMessageSchema.safeParse({ type: "set-audio-presence", shareGeneration: "audio_share_generation", available }).success)
+      .toBe(available !== null);
+  }
+  expect(serverMessageSchema.safeParse({ type: "audio-presence" }).success).toBe(false);
+  expect(clientMessageSchema.safeParse({ type: "set-audio-presence", shareGeneration: "bad", available: true }).success).toBe(false);
+});
+
 it("accepts bounded future reaction events while keeping commands and known prop targets strict", () => {
   const event = { type: "room-interaction", id: "event_future_1234", requestId: "request_future_1234", occurredAt: 1,
     sender: { peerId: "sender_peer_1234", role: "viewer", displayName: "Friend" },
@@ -56,24 +67,41 @@ const qualitySettings = {
 
 describe("runtime capabilities", () => {
   it("defaults missing capabilities off and ignores unknown descriptors", () => {
-    expect(runtimeCapabilitiesSchema.parse({})).toEqual({ sfu: false, natPrediction: false, roomInteractions: false, hostRoomSession: false });
+    expect(runtimeCapabilitiesSchema.parse({})).toEqual({ sfu: false, natPrediction: false, roomInteractions: false, hostRoomSession: false, remoteInput: false, viewerRouteSelection: false, audioPresence: false, coPlayPresence: false, roomVoice: false, roomVoiceListeningPresence: false, relayVolunteer: false });
     expect(runtimeCapabilitiesSchema.parse({ sfu: true, extra: { enabled: true } }))
-      .toEqual({ sfu: true, natPrediction: false, roomInteractions: false, hostRoomSession: false });
+      .toEqual({ sfu: true, natPrediction: false, roomInteractions: false, hostRoomSession: false, remoteInput: false, viewerRouteSelection: false, audioPresence: false, coPlayPresence: false, roomVoice: false, roomVoiceListeningPresence: false, relayVolunteer: false });
     expect(runtimeCapabilitiesSchema.parse({ natPrediction: true, SFU: true }))
-      .toEqual({ sfu: false, natPrediction: true, roomInteractions: false, hostRoomSession: false });
+      .toEqual({ sfu: false, natPrediction: true, roomInteractions: false, hostRoomSession: false, remoteInput: false, viewerRouteSelection: false, audioPresence: false, coPlayPresence: false, roomVoice: false, roomVoiceListeningPresence: false, relayVolunteer: false });
     expect(runtimeCapabilitiesSchema.parse({ sfu: true, natPrediction: true }))
-      .toEqual({ sfu: true, natPrediction: true, roomInteractions: false, hostRoomSession: false });
+      .toEqual({ sfu: true, natPrediction: true, roomInteractions: false, hostRoomSession: false, remoteInput: false, viewerRouteSelection: false, audioPresence: false, coPlayPresence: false, roomVoice: false, roomVoiceListeningPresence: false, relayVolunteer: false });
     expect(runtimeCapabilitiesSchema.parse({ sfu: true, sfuOnly: true }).sfuOnly).toBe(true);
-
+    expect(runtimeCapabilitiesSchema.parse({ roomRelayCapacity: true }).roomRelayCapacity).toBe(true);
+    expect(runtimeCapabilitiesSchema.parse({ roomReactionIds: ["heart", "future-effect"] }).roomReactionIds)
+      .toEqual(["heart", "future-effect"]);
+    expect(runtimeCapabilitiesSchema.parse({ roomReactionIds: [] }).roomReactionIds).toEqual([]);
   });
 
   it("rejects malformed known capabilities and non-object responses", () => {
     for (const value of [null, [], true, { sfu: null }, { sfu: "true" },
       { natPrediction: null }, { natPrediction: 1 }, { sfuOnly: null }, { sfuOnly: "true" },
+      { roomReactionIds: null }, { roomReactionIds: "heart" }, { roomReactionIds: ["bad id"] },
+      { roomReactionIds: [true] }, { roomReactionIds: [""] },
+      { roomVoiceListeningPresence: null }, { roomVoiceListeningPresence: "true" },
     ]) {
       expect(runtimeCapabilitiesSchema.safeParse(value).success).toBe(false);
     }
   });
+});
+
+it("validates opt-in capacity settings without changing legacy messages", () => {
+  const base = { type: "set-relay-volunteer", enabled: true, capacity: 0 };
+  expect(clientMessageSchema.parse(base)).toEqual(base);
+  expect(clientMessageSchema.parse({ ...base, settings: true, physicalCapacity: 20 }))
+    .toEqual({ ...base, settings: true, physicalCapacity: 20 });
+  expect(clientMessageSchema.safeParse({ ...base, settings: true }).success).toBe(false);
+  expect(clientMessageSchema.safeParse({ ...base, physicalCapacity: 20 }).success).toBe(false);
+  expect(serverMessageSchema.safeParse({ type: "relay-volunteer", enabled: false, capacity: 3, roomCapacity: 20 }).success).toBe(true);
+  expect(serverMessageSchema.safeParse({ type: "relay-volunteer", enabled: false, capacity: 3, roomCapacity: 0 }).success).toBe(false);
 });
 
 const qualitySettingsWithAudio = {
@@ -1549,12 +1577,7 @@ describe("server signaling protocol", () => {
         ...peerAssisted,
         routeAssignment: {
           ...peerAssisted.routeAssignment,
-          childPeerIds: [
-            "viewer_12345678",
-            "viewer_87654321",
-            "viewer_third_1234",
-            "viewer_overflow_1",
-          ],
+          childPeerIds: Array.from({ length: MAX_VIEWERS_PER_ROOM_LIMIT + 1 }, (_, index) => `viewer_overflow_${index}`),
         },
       }).success,
     ).toBe(false);
@@ -1675,12 +1698,7 @@ describe("server signaling protocol", () => {
     expect(
       participantRouteAssignmentSchema.safeParse({
         ...assignment,
-        childPeerIds: [
-          "child_12345678",
-          "child_87654321",
-          "child_third_1234",
-          "child_overflow_1",
-        ],
+        childPeerIds: Array.from({ length: MAX_VIEWERS_PER_ROOM_LIMIT + 1 }, (_, index) => `child_${String(index).padStart(8, "0")}`),
       }).success,
     ).toBe(false);
     expect(

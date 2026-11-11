@@ -6,12 +6,16 @@ import {
   type DisplayName,
   type QualitySettings,
   type RoutePolicy,
+  type ViewerRoutePreference,
   type ServerMessage,
+  type IceConfig,
+  type CoPlayGrant,
 } from "../../shared/protocol";
 import type { SignalConnectionState } from "../types";
 import { qualitySettingsEqual } from "../media/quality";
 import { debugEvent } from "./debug";
 import { RoomInteractionSession } from "./room-interactions";
+import { RoomVoiceSession } from "../room-voice/session";
 import { getSiteAccess } from "./api";
 
 type WithoutProtocolEnvelope<T> = T extends {
@@ -77,7 +81,14 @@ function signalUrl(): string {
 }
 
 export class SignalingClient {
+  private remoteInputEnabled = false;
+  private audioPresenceEnabled = false;
+  private hostAudioAvailable: boolean | null = null;
+  private coPlayPresenceEnabled = false;
+  private coPlayGrants: CoPlayGrant[] = [];
   interactions: RoomInteractionSession | null = null;
+  roomVoice: RoomVoiceSession | null = null;
+  private voiceIceConfig: IceConfig = { iceServers: [] };
   private socket: WebSocket | null = null;
   private stopped = false;
   private authenticatedPeerId: string | null = null;
@@ -96,25 +107,116 @@ export class SignalingClient {
   private visibilityListenerAttached = false;
   private hostQualityIntent: HostQualityIntent | null = null;
   private pendingShareGeneration: string | null = null;
+  private relayVolunteerIntent: Omit<Extract<ClientMessage, { type: "set-relay-volunteer" }>, "type"> | null = null;
 
   constructor(
     private readonly identity: SignalingIdentity,
     private readonly events: SignalingEvents,
     private readonly now: () => number = Date.now,
-    capabilities: { roomInteractions?: boolean } = {},
+    capabilities: { roomInteractions?: boolean; roomReactionIds?: readonly string[] } = {},
   ) {
-    if (capabilities.roomInteractions) this.enableRoomInteractions();
+    if (capabilities.roomInteractions) this.enableRoomInteractions(capabilities.roomReactionIds);
   }
 
   // Capability discovery may finish after media authentication. Enabling room
   // data must not replace the signaling connection or its healthy media.
-  enableRoomInteractions(): RoomInteractionSession | null {
+  enableRoomInteractions(reactionIds?: readonly string[]): RoomInteractionSession | null {
     if (this.stopped) return null;
     if (!this.interactions) {
-      this.interactions = new RoomInteractionSession(message => this.send(message), this.now);
+      this.interactions = new RoomInteractionSession(message => this.send(message), this.now, reactionIds);
       if (this.authenticatedPeerId) this.interactions.authenticated(this.authenticatedPeerId);
+    } else {
+      this.interactions.setSupportedReactions(reactionIds);
     }
     return this.interactions;
+  }
+
+  enableRemoteInput(): void {
+    if (this.stopped || this.identity.role !== "host") return;
+    this.remoteInputEnabled = true;
+    if (this.authenticatedPeerId) this.send({ type: "subscribe-remote-input" });
+  }
+
+  enableCoPlayPresence(): void {
+    if (this.stopped || this.coPlayPresenceEnabled) return;
+    this.coPlayPresenceEnabled = true;
+    this.flushCoPlayPresence();
+  }
+
+  setCoPlayGrants(grants: CoPlayGrant[]): void {
+    if (this.identity.role !== "host") return;
+    this.coPlayGrants = grants;
+    this.flushCoPlayPresence();
+  }
+
+  private flushCoPlayPresence(): void {
+    if (!this.coPlayPresenceEnabled || !this.authenticatedPeerId) return;
+    if (this.identity.role === "viewer") this.send({ type: "subscribe-co-play-presence" });
+    else if (this.identity.shareGeneration && this.pendingShareGeneration === null) {
+      this.send({ type: "set-co-play-presence", shareGeneration: this.identity.shareGeneration, grants: this.coPlayGrants });
+    }
+  }
+
+  enableRoomVoice({ listeningPresence = false, bitrate = false }: { listeningPresence?: boolean; bitrate?: boolean } = {}): RoomVoiceSession | null {
+    if (this.stopped) return null;
+    if (!this.roomVoice) {
+      this.roomVoice = new RoomVoiceSession(message => this.send(message), this.voiceIceConfig, listeningPresence, bitrate);
+      if (this.authenticatedPeerId) {
+        this.roomVoice.authenticated(this.authenticatedPeerId, this.identity.role);
+        this.roomVoice.subscribeRoom();
+      }
+    }
+    return this.roomVoice;
+  }
+
+  enableAudioPresence(): void {
+    if (this.stopped) return;
+    this.audioPresenceEnabled = true;
+    this.flushAudioPresence();
+  }
+
+  setAudioAvailable(available: boolean): void {
+    if (this.identity.role !== "host") return;
+    this.hostAudioAvailable = available;
+    this.flushAudioPresence();
+  }
+
+  private flushAudioPresence(): void {
+    if (!this.audioPresenceEnabled || !this.authenticatedPeerId) return;
+    if (this.identity.role === "viewer") this.send({ type: "subscribe-audio-presence" });
+    else if (this.identity.shareGeneration && this.pendingShareGeneration === null && this.hostAudioAvailable !== null) {
+      this.send({ type: "set-audio-presence", shareGeneration: this.identity.shareGeneration, available: this.hostAudioAvailable });
+    }
+  }
+
+  enableViewerRouteSelection(preference: ViewerRoutePreference = "auto"): void {
+    if (this.stopped || this.identity.role !== "viewer") return;
+    this.identity.routePreference ??= preference;
+    if (this.authenticatedPeerId) this.setViewerRoutePreference(this.identity.routePreference);
+  }
+
+  setViewerRoutePreference(preference: ViewerRoutePreference): boolean {
+    if (this.identity.role !== "viewer" || this.identity.routePreference === undefined ||
+      !this.send({ type: "set-viewer-route-preference", preference })) return false;
+    // Replies describe applied policy; reconnect retains the personal request,
+    // including when its acknowledgement is lost or an older reply arrives late.
+    this.identity.routePreference = preference;
+    return true;
+  }
+
+  get relayVolunteerRequest(): Readonly<NonNullable<typeof this.relayVolunteerIntent>> | null {
+    return this.relayVolunteerIntent;
+  }
+
+  setRelayVolunteer(enabled: boolean, capacity: number, physicalCapacity?: number): boolean {
+    if (this.stopped) return false;
+    this.relayVolunteerIntent = { enabled, capacity,
+      ...(physicalCapacity === undefined ? {} : { settings: true, physicalCapacity }) };
+    return this.authenticatedPeerId === null || this.flushRelayVolunteerIntent();
+  }
+
+  private flushRelayVolunteerIntent(): boolean {
+    return this.relayVolunteerIntent !== null && this.send({ type: "set-relay-volunteer", ...this.relayVolunteerIntent });
   }
 
   start(): void {
@@ -129,6 +231,7 @@ export class SignalingClient {
 
   stop(): void {
     this.interactions?.close();
+    this.roomVoice?.close();
     this.stopped = true;
     this.authenticatedPeerId = null;
     this.clearTimers();
@@ -136,6 +239,7 @@ export class SignalingClient {
     this.terminalMessage = null;
     this.hostQualityIntent = null;
     this.pendingShareGeneration = null;
+    this.relayVolunteerIntent = null;
     const socket = this.socket;
     this.socket = null;
     if (socket && socket.readyState < WebSocket.CLOSING) {
@@ -210,6 +314,7 @@ export class SignalingClient {
       return false;
     }
     this.identity.roomOnly = undefined;
+    if (this.identity.shareGeneration !== shareGeneration) this.coPlayGrants = [];
     this.identity.shareGeneration = shareGeneration;
     this.identity.sharingPaused = sharingPaused;
     this.identity.qualitySettings = { ...qualitySettings };
@@ -231,6 +336,8 @@ export class SignalingClient {
     this.identity.roomOnly = true;
     this.pendingShareGeneration = null;
     this.hostQualityIntent = null;
+    this.hostAudioAvailable = null;
+    this.coPlayGrants = [];
     return sent;
   }
 
@@ -296,6 +403,7 @@ export class SignalingClient {
     debugEvent("signal", "connecting", { role: this.identity.role, generation });
     const socket = new WebSocket(signalUrl());
     this.socket = socket;
+    let routeSelectionRequestedAtAuth = false;
 
     socket.addEventListener("open", () => {
       if (
@@ -310,6 +418,7 @@ export class SignalingClient {
         protocol: SIGNALING_PROTOCOL,
         ...this.identity,
       };
+      routeSelectionRequestedAtAuth = authenticate.role === "viewer" && authenticate.routePreference !== undefined;
       socket.send(JSON.stringify(authenticate));
       this.authenticationTimer = window.setTimeout(() => {
         if (!this.authenticatedPeerId && this.socket === socket) {
@@ -383,11 +492,28 @@ export class SignalingClient {
         debugEvent("signal", "authenticated", { role: this.identity.role, generation });
         this.refreshSignalingWatchdog();
         this.interactions?.authenticated(message.peerId);
+        this.voiceIceConfig = message.iceConfig;
+        if (this.roomVoice) {
+          this.roomVoice.updateIceConfig(message.iceConfig);
+          this.roomVoice.authenticated(message.peerId, this.identity.role);
+          this.roomVoice.subscribeRoom();
+        }
+        if (this.remoteInputEnabled) this.send({ type: "subscribe-remote-input" });
+        // Discovery can complete after the authentication request was sent.
+        if (!routeSelectionRequestedAtAuth && this.identity.role === "viewer" && this.identity.routePreference !== undefined) {
+          this.setViewerRoutePreference(this.identity.routePreference);
+        }
         this.reconcileHostShareState(message);
+        this.flushAudioPresence();
+        this.flushCoPlayPresence();
       }
       if ((message.type === "sharing-started" || message.type === "sharing-start-failed") &&
         this.pendingShareGeneration === message.shareGeneration) {
         this.pendingShareGeneration = null;
+        if (message.type === "sharing-started") {
+          this.flushAudioPresence();
+          this.flushCoPlayPresence();
+        }
       }
       if (message.type === "sharing-start-failed" && this.identity.role === "host" &&
         this.identity.shareGeneration === message.shareGeneration) {
@@ -397,6 +523,7 @@ export class SignalingClient {
         this.hostQualityIntent = null;
       }
       if (this.interactions?.receive(message)) return;
+      if (this.roomVoice?.receive(message)) return;
       if (
         message.type === "host-status" &&
         this.identity.role === "host" &&
@@ -407,6 +534,9 @@ export class SignalingClient {
       }
       this.events.onMessage(message);
       if (message.type === "authenticated") {
+        // The page first sends its ordinary relay report. Restore only this
+        // page's explicit intent after that legacy report, in wire order.
+        this.flushRelayVolunteerIntent();
         this.reconcileHostQualityIntent(message);
       }
     });
@@ -421,6 +551,7 @@ export class SignalingClient {
       this.socket = null;
       this.authenticatedPeerId = null;
       this.interactions?.disconnected();
+      this.roomVoice?.disconnected();
       debugEvent("signal", "closed", { role: this.identity.role, code: event.code,
         reconnecting: !this.stopped && shouldReconnectSignaling(event.code) });
       this.clearSignalingWatchdog();
@@ -729,6 +860,7 @@ export class SignalingClient {
     this.socket = null;
     this.authenticatedPeerId = null;
     this.interactions?.disconnected();
+    this.roomVoice?.disconnected();
     this.clearAuthenticationTimer();
     this.clearSignalingWatchdog();
     if (socket && socket.readyState < WebSocket.CLOSING) {

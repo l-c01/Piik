@@ -3,6 +3,7 @@ package launcher
 import (
 	"errors"
 	"os"
+	"slices"
 	"strings"
 )
 
@@ -28,6 +29,28 @@ func SaveMode(configPath string, mode Mode) error {
 		return errors.New("invalid launcher mode")
 	}
 	return os.WriteFile(configPath+".mode", []byte(string(mode)+"\n"), 0o600)
+}
+
+// Startup preference selects one approved origin; it never grants access.
+func LoadStartupSite(configPath string, approvedSites ...string) (string, error) {
+	payload, err := os.ReadFile(configPath + ".startup-site")
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	site := strings.TrimSpace(string(payload))
+	if site == "" || slices.Contains(approvedSites, site) {
+		return site, nil
+	}
+	// CLI/config changes also retire the old choice, rather than letting a
+	// later approval of that same address resurrect it.
+	return "", SaveStartupSite(configPath, "")
+}
+
+func SaveStartupSite(configPath, site string) error {
+	return os.WriteFile(configPath+".startup-site", []byte(site+"\n"), 0o600)
 }
 
 func validMode(mode Mode) bool {

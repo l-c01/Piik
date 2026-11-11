@@ -4,7 +4,7 @@
 - Date: 2026-08-20
 - Last updated: 2026-08-30
 
-The current candidate replaces this ADR's external LiveKit room/token lifecycle
+ADR-0013 replaces this ADR's external LiveKit room/token lifecycle
 with admitted in-process SFU resources under [ADR-0013](./0013-embedded-node-local-media.md).
 Exact physical subscription closure now releases its reservation. The graph,
 capacity and serial-operation decisions below remain; external-service details
@@ -39,24 +39,27 @@ behavior are unchanged.
 ### One Capacity Rule
 
 Every non-server endpoint uses one server-authoritative steady outbound media-
-copy cap `C`: default `2`, configurable only as `1`, `2`, or `3`.
+copy cap. The site's initial default is `2`, configurable as `1`, `2`, or `3`.
+Room defaults, personal choices and published-client behavior follow the
+[endpoint capacity contract](../standards/routing-transport.md#endpoint-and-server-capacity).
 
 - one ordinary peer child consumes one copy;
 - the Host's single SFU publication consumes one copy;
 - upstream receive consumes none;
 - role, Browser, UA, device, visibility, codec, and room Viewer limit do not
   create another tier;
-- a client may advertise only `0..C` currently available copies, producing the
-  controller's effective capacity.
+- endpoint capability bounds the controller's applied policy.
 
 That advertised capacity belongs to the connected endpoint, not one sharing
 generation. Replacing the room graph retains it; Viewer departure or room
 deletion clears it.
 
-One transition-overlap reservation may temporarily raise a producer to
-`min(C + 1, 3)`. Commit or abort releases it. A fourth endpoint copy is never
-authorized. SFU ingress and subscription egress are independent server resources
-and are not inferred from endpoint child counts.
+One admitted transition-overlap reservation may temporarily add a copy within
+the endpoint's physical capability. Commit or abort releases it; a backend
+reporting at most three copies never receives a fourth. SFU ingress and
+subscription egress are independent server resources and are not inferred from
+endpoint child counts. Increasing an endpoint's limit retains ordinary Peer
+forwarding rather than creating a separate SFU worker.
 
 ### One Graph And Reconcile Loop
 
@@ -77,6 +80,15 @@ Disconnected childless participants are removed naturally. A disconnected
 relay or a relay with reduced capacity accepts no new children; only its
 deterministic overflow children are reassigned. A relay whose ingress fails is
 itself reparented while its descendants remain attached.
+
+### Room Media Lifetime
+
+Room voice keeps this graph at room lifetime, with independent
+picture generations and voice publications. Its existing serial operation also
+owns video attachment and composite picture/voice readiness; physical facets
+have distinct identities so retiring one cannot remove the others. The
+[room-media contract](../standards/routing-transport.md#room-media) owns that
+extension. No second graph, all-pairs mesh or generic transport framework is added.
 
 ### Deterministic Candidates
 
@@ -133,6 +145,10 @@ and pending route revisions, and one candidate connection identity. SFU routes
 also carry a publication generation. Duplicate current messages are idempotent;
 stale asynchronous results fail closed.
 
+Revision allocation belongs to the room's lifetime, including stopped shares and
+replacement controllers. Releasing a controller does not make its revisions
+available again; ending room authority releases the sequence.
+
 The old committed route remains authoritative while the candidate prepares.
 Parent and child prepare the same server-issued connection identity. Standard
 ICE connected is progress only. For availability work, the exact candidate child
@@ -171,6 +187,10 @@ same serial scheduler starts the next operation after rollback and resource
 release. Each operation retains its full original deadline; neither a failed
 candidate nor a retry extends a running operation. Untried parents precede
 repeat attempts, and waiting Viewers with fewer started Peer attempts go first.
+Operation expiry consumes only its visited candidate prefix. An untried suffix
+remains eligible after rollback; an untried SFU opportunity precedes repeated
+Peer attempts, without displacing a fresh Peer parent. Transport-connected
+progress cannot consume a fallback that was never attempted.
 The foreground SFU window is unchanged. SFU commitment carries the same
 remaining Peer budget into the existing round-robin direct continuations, not
 another retry ledger. No usable SFU route is interrupted by these attempts.

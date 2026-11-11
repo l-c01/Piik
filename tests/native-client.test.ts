@@ -1,28 +1,41 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 
 import { discoverNativeConnect, discoverNativeHealth, NativeClient, NativeCompatibilityError, notifyNativePresentation } from "../src/client/native/client";
 import { DEFAULT_QUALITY_SETTINGS } from "../src/shared/protocol";
+import { AppQualityPreference } from "../src/client/native/quality-preference";
+import { NATIVE_CLIENT_PORT_START, NATIVE_CLIENT_PORT_END } from "../src/client/native/discovery-ports";
 
 import {
   nativeEventSchema,
   nativeHealthSchema,
+  nativeRelayCapacity,
   NATIVE_CLIENT_PROTOCOL,
-  NATIVE_CLIENT_PORT_START,
-  NATIVE_CLIENT_PORT_END,
   nativeCaptureTargetSchema,
   shareSourceReplacedResponseSchema,
   shareStartedResponseSchema,
   shareUpdatedResponseSchema,
   sourcePreviewResponseSchema,
   receiveAnswerResponseSchema,
+  requestFailedResponseSchema,
 } from "../src/client/native/wire";
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
 describe("native App private wire", () => {
+  it("preserves the published strict failure reader for requests without cancellation opt-in", () => {
+    const published = z.object({ version: z.literal(10), id: z.string(), type: z.literal("request-failed"), code: z.literal("operation-failed") }).strict();
+    const legacy = { version: 10, id: "request_start", type: "request-failed", code: "operation-failed" };
+    expect(published.safeParse(legacy).success).toBe(true);
+    expect(requestFailedResponseSchema.safeParse(legacy).success).toBe(true);
+    const optedIn = { ...legacy, code: "source-canceled" };
+    expect(published.safeParse(optedIn).success).toBe(false);
+    expect(requestFailedResponseSchema.safeParse(optedIn).success).toBe(true);
+  });
   const health = {
     protocol: NATIVE_CLIENT_PROTOCOL,
     service: "piik-client",
@@ -30,6 +43,77 @@ describe("native App private wire", () => {
     instanceToken: "a".repeat(43),
     nativeMedia: { video: true, hardwareH264: true },
   };
+
+  it("discovers with caller cancellation when AbortSignal.any is unavailable", async () => {
+    vi.spyOn(AbortSignal, "any").mockImplementation(() => { throw new TypeError("AbortSignal.any is not a function"); });
+    vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("http://127.0.0.1:8787/") });
+    const fetcher = vi.fn(async (url: string) => {
+      if (new URL(url).port !== String(health.port)) throw new TypeError("No listener");
+      return new Response(JSON.stringify(health));
+    });
+    vi.stubGlobal("fetch", fetcher);
+    await expect(discoverNativeHealth({ signal: new AbortController().signal })).resolves.toMatchObject({ port: health.port });
+    expect(fetcher).toHaveBeenCalled();
+  });
+
+  it.each(["localhost", "127.0.0.1", "[::1]"])("discovers and updates presentation from %s without an address-space hint", async hostname => {
+    vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL(`http://${hostname}:8787/`) });
+    const query = vi.fn().mockResolvedValue({ state: "prompt" });
+    vi.stubGlobal("navigator", { permissions: { query } });
+    const fetcher = vi.fn((url: string, init: RequestInit) => {
+      if ("targetAddressSpace" in init) throw new TypeError("loopback is not a valid IPAddressSpace enum value");
+      return Promise.resolve(new Response(JSON.stringify(url.endsWith("quality-preference") ? DEFAULT_QUALITY_SETTINGS
+        : url.endsWith("connect-discovery") ? { ...health, connectURL: "http://127.0.0.1:54321/client" }
+          : { ...health, qualityPreference: true })));
+    });
+    vi.stubGlobal("fetch", fetcher);
+    await expect(discoverNativeHealth({ waitForPermission: false })).resolves.toMatchObject({ port: health.port });
+    await expect(discoverNativeConnect()).resolves.toContain("http://127.0.0.1:54321/client?");
+    await notifyNativePresentation("en", new AbortController().signal);
+    const preference = await AppQualityPreference.connect(new AbortController().signal);
+    await expect(preference!.read()).resolves.toEqual(DEFAULT_QUALITY_SETTINGS);
+    expect(query).not.toHaveBeenCalled();
+    expect(fetcher).toHaveBeenCalledWith(`http://127.0.0.1:${health.port}/presentation`, expect.objectContaining({ method: "POST" }));
+    expect(fetcher.mock.calls.every(([, init]) => !("targetAddressSpace" in init))).toBe(true);
+  });
+
+  it("retains the address-space hint for hosted discovery and presentation without a no-hint fallback", async () => {
+    vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("https://piik.example/") });
+    vi.stubGlobal("navigator", { permissions: { query: vi.fn().mockResolvedValue({ state: "granted" }) } });
+    const fetcher = vi.fn(async (url: string, _init: RequestInit) => new Response(JSON.stringify(
+      url.endsWith("quality-preference") ? DEFAULT_QUALITY_SETTINGS : { ...health, qualityPreference: true })));
+    vi.stubGlobal("fetch", fetcher);
+    await notifyNativePresentation("en", new AbortController().signal);
+    const preference = await AppQualityPreference.connect(new AbortController().signal);
+    await expect(preference!.read()).resolves.toEqual(DEFAULT_QUALITY_SETTINGS);
+    expect(fetcher.mock.calls.every(call => (call[1] as RequestInit & { targetAddressSpace: string }).targetAddressSpace === "loopback")).toBe(true);
+    expect(fetcher).toHaveBeenCalledWith(`http://127.0.0.1:${health.port}/presentation`, expect.objectContaining({ targetAddressSpace: "loopback" }));
+    fetcher.mockImplementation(() => { throw new TypeError("Unsupported IPAddressSpace"); });
+    fetcher.mockClear();
+    await expect(discoverNativeHealth()).resolves.toBeNull();
+    expect(fetcher).toHaveBeenCalledTimes(NATIVE_CLIENT_PORT_END - NATIVE_CLIENT_PORT_START + 1);
+    expect(fetcher.mock.calls.every(call => (call[1] as RequestInit & { targetAddressSpace: string }).targetAddressSpace === "loopback")).toBe(true);
+  });
+
+  it("requires the controlled App platform in remote-control state", () => {
+    const event = { version: NATIVE_CLIENT_PROTOCOL, type: "remote-control-state", shareId: "share_123456", mode: "off", requests: [] };
+    expect(nativeEventSchema.safeParse(event).success).toBe(false);
+    for (const platform of ["windows", "darwin", "linux"]) {
+      expect(nativeEventSchema.parse({ ...event, platform })).toMatchObject({ platform });
+    }
+    expect(nativeEventSchema.safeParse({ ...event, platform: "unknown" }).success).toBe(false);
+  });
+
+  it.each(["prompt", "denied"])("background App preferences do not request local access when permission is %s", async (state) => {
+    vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("https://piik.example/") });
+    vi.stubGlobal("navigator", { permissions: { query: vi.fn().mockResolvedValue({ state }) } });
+    const fetcher = vi.fn(async () => new Response(JSON.stringify(health)));
+    vi.stubGlobal("fetch", fetcher);
+    const controller = new AbortController();
+    await notifyNativePresentation("en", controller.signal);
+    expect(await AppQualityPreference.connect(controller.signal)).toBeNull();
+    expect(fetcher).not.toHaveBeenCalled();
+  });
 
   it("discovers only a local approval page without opening native control", async () => {
     vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("https://piik.example/r/9527") });
@@ -54,8 +138,12 @@ describe("native App private wire", () => {
     await expect(discoverNativeConnect()).resolves.toBeNull();
   });
 
-  it("cancels the whole approval scan with its caller", async () => {
+  it.each([false, true])("cancels the whole approval scan with its caller (permission prompt: %s)", async prompting => {
+    vi.spyOn(AbortSignal, "any").mockImplementation(() => { throw new TypeError("AbortSignal.any is not a function"); });
     vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("https://piik.example/") });
+    if (prompting) vi.stubGlobal("navigator", { permissions: {
+      query: vi.fn().mockResolvedValue(Object.assign(new EventTarget(), { state: "prompt" })),
+    } });
     const signals: AbortSignal[] = [];
     vi.stubGlobal("fetch", vi.fn((_url: string, init: RequestInit) => new Promise((_resolve, reject) => {
       const signal = init.signal!;
@@ -64,6 +152,7 @@ describe("native App private wire", () => {
     })));
     const controller = new AbortController();
     const result = discoverNativeConnect(controller.signal);
+    await vi.waitFor(() => expect(signals).toHaveLength(NATIVE_CLIENT_PORT_END - NATIVE_CLIENT_PORT_START + 1));
     controller.abort();
     await expect(result).resolves.toBeNull();
     expect(signals).toHaveLength(NATIVE_CLIENT_PORT_END - NATIVE_CLIENT_PORT_START + 1);
@@ -76,15 +165,22 @@ describe("native App private wire", () => {
     expect(nativeHealthSchema.parse({ ...health, nativeMedia }).nativeMedia).toMatchObject(nativeMedia);
     const stronger = { ...nativeMedia, maxVideoResolution: { width: 32768, height: 32768 },
       maxVideoPixels: 32768 ** 2, maxVideoFramerate: 120, maxVideoBitrate: 100_000_000,
-      maxAudioBitrate: 960_000 };
-    expect(nativeHealthSchema.parse({ ...health, nativeMedia: stronger }).nativeMedia).toMatchObject(stronger);
+      maxAudioBitrate: 960_000, maxRelayChildren: 32 };
+    const strongerHealth = nativeHealthSchema.parse({ ...health, nativeMedia: stronger });
+    expect(strongerHealth.nativeMedia).toMatchObject(stronger);
+    expect(nativeRelayCapacity(20, strongerHealth)).toBe(20);
     expect(nativeHealthSchema.safeParse({ ...health, nativeMedia: { ...nativeMedia, maxVideoPixels: 0 } }).success).toBe(false);
     expect(nativeHealthSchema.safeParse({ ...health, nativeMedia: { ...nativeMedia, maxVideoMacroblocksPerSecond: -1 } }).success).toBe(false);
+    expect(nativeHealthSchema.parse({ ...health, nativeMedia: { ...nativeMedia, maxRelayChildren: 20 } })
+      .nativeMedia.maxRelayChildren).toBe(20);
+    for (const maxRelayChildren of [0, 0x1_0000_0000, 1.5]) {
+      expect(nativeHealthSchema.safeParse({ ...health, nativeMedia: { ...nativeMedia, maxRelayChildren } }).success).toBe(false);
+    }
   });
 
   it.each(["opening", "hello", "close"])("retires App acquisition during %s without waiting for its timeout", async stage => {
     vi.useFakeTimers();
-    vi.stubGlobal("window", { setTimeout, clearTimeout });
+    vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("https://piik.example/") });
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(health))));
     const sockets: Socket[] = [];
     class Socket extends EventTarget {
@@ -146,7 +242,7 @@ describe("native App private wire", () => {
       }
     }
     vi.stubGlobal("WebSocket", Socket);
-    vi.stubGlobal("window", { setTimeout, clearTimeout });
+    vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("https://piik.example/") });
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(health))));
     const controller = new AbortController();
     const client = (await NativeClient.connect({ signal: controller.signal }))!;
@@ -185,11 +281,11 @@ describe("native App private wire", () => {
 
   it("still lets explicit source discovery ask for local permission", async () => {
     vi.stubGlobal("window", { setTimeout, clearTimeout, location: { hostname: "piik.example" } });
-    const query = vi.fn().mockResolvedValue({ state: "prompt" });
+    const query = vi.fn().mockResolvedValue(Object.assign(new EventTarget(), { state: "prompt" }));
     vi.stubGlobal("navigator", { permissions: { query } });
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(health))));
     await expect(discoverNativeHealth()).resolves.toMatchObject({ port: health.port });
-    expect(query).not.toHaveBeenCalled();
+    expect(query).toHaveBeenCalledOnce();
   });
 
   it.each(["localhost", "127.0.0.1", "[::1]"])("keeps App Local reception on %s available without cross-address-space consent", async (hostname) => {
@@ -226,7 +322,7 @@ describe("native App private wire", () => {
   it.each([NATIVE_CLIENT_PROTOCOL - 1, NATIVE_CLIENT_PROTOCOL + 1])(
     "reports observed Piik App protocol %s without opening control or presentation",
     async (protocol) => {
-      vi.stubGlobal("window", { setTimeout, clearTimeout });
+      vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("http://127.0.0.1/") });
       const socket = vi.fn();
       vi.stubGlobal("WebSocket", socket);
       const fetcher = vi.fn(async (url: string) => url === `http://127.0.0.1:${health.port}/health`
@@ -245,7 +341,7 @@ describe("native App private wire", () => {
   );
 
   it("prefers a compatible App on a later port after observing an incompatible App", async () => {
-    vi.stubGlobal("window", { setTimeout, clearTimeout });
+    vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("https://piik.example/") });
     const fetcher = vi.fn(async (url: string) => {
       const port = Number(new URL(url).port);
       return new Response(JSON.stringify({ ...health, port,
@@ -261,7 +357,7 @@ describe("native App private wire", () => {
 
   it("keeps discovery alive while local access takes longer than 400 ms", async () => {
     vi.useFakeTimers();
-    vi.stubGlobal("window", { setTimeout, clearTimeout });
+    vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("https://piik.example/") });
     vi.stubGlobal("fetch", vi.fn(async (url: string, options: RequestInit) => {
       if (new URL(url).port !== String(health.port)) throw new TypeError("No listener");
       await new Promise<void>((resolve, reject) => {
@@ -279,8 +375,37 @@ describe("native App private wire", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("does not spend the discovery deadline while the user decides local permission", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("https://piik.example/") });
+    const permission = Object.assign(new EventTarget(), { state: "prompt" as PermissionState });
+    const query = vi.fn().mockResolvedValue(permission);
+    const remove = vi.spyOn(permission, "removeEventListener");
+    vi.stubGlobal("navigator", { permissions: { query } });
+    let respond!: (response: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((url: string, options: RequestInit) => {
+      if (Number(new URL(url).port) !== health.port) return Promise.reject(new TypeError("No listener"));
+      return new Promise<Response>((resolve, reject) => {
+        respond = resolve;
+        options.signal!.addEventListener("abort", () => reject(options.signal!.reason), { once: true });
+      });
+    }));
+    const settled = vi.fn();
+    const discovery = discoverNativeHealth().then(settled);
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(settled).not.toHaveBeenCalled();
+    permission.state = "granted";
+    permission.dispatchEvent(new Event("change"));
+    respond(Response.json(health));
+    await discovery;
+    expect(settled).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ port: health.port }));
+    expect(query).toHaveBeenCalledOnce();
+    expect(remove).toHaveBeenCalledWith("change", expect.any(Function));
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("finds a later App without waiting for a silent port and aborts the unused probe", async () => {
-    vi.stubGlobal("window", { setTimeout, clearTimeout });
+    vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("https://piik.example/") });
     let silentSignal: AbortSignal | undefined;
     vi.stubGlobal("fetch", vi.fn(async (url: string, options: RequestInit) => {
       const port = Number(new URL(url).port);
@@ -297,17 +422,27 @@ describe("native App private wire", () => {
     expect(silentSignal?.aborted).toBe(true);
   });
 
-  it("bounds all silent discovery ports with one deadline", async () => {
+  it.each(["unsupported", "grant", "response"])("bounds silent discovery ports with one network deadline after %s", async mode => {
     vi.useFakeTimers();
-    vi.stubGlobal("window", { setTimeout, clearTimeout });
+    vi.spyOn(AbortSignal, "any").mockImplementation(() => { throw new TypeError("AbortSignal.any is not a function"); });
+    vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("https://piik.example/") });
+    const permission = Object.assign(new EventTarget(), { state: "prompt" as PermissionState });
+    if (mode !== "unsupported") vi.stubGlobal("navigator", { permissions: { query: vi.fn().mockResolvedValue(permission) } });
     const signals: AbortSignal[] = [];
-    vi.stubGlobal("fetch", vi.fn(async (_url: string, options: RequestInit) => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string, options: RequestInit) => {
       signals.push(options.signal!);
+      if (mode === "response" && Number(new URL(url).port) === health.port) return new Response(null, { status: 403 });
       return new Promise<Response>((_resolve, reject) => {
         options.signal!.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
       });
     }));
-    const discovery = discoverNativeHealth();
+    const discovery = discoverNativeHealth({ signal: new AbortController().signal });
+    if (mode === "grant") {
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(signals.every(signal => !signal.aborted)).toBe(true);
+      permission.state = "granted";
+      permission.dispatchEvent(new Event("change"));
+    }
     await vi.advanceTimersByTimeAsync(8_000);
     await expect(discovery).resolves.toBeNull();
     expect(signals).toHaveLength(NATIVE_CLIENT_PORT_END - NATIVE_CLIENT_PORT_START + 1);
@@ -315,8 +450,22 @@ describe("native App private wire", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("does not wait for a permission decision when every discovery port rejects", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("https://piik.example/") });
+    const permission = Object.assign(new EventTarget(), { state: "prompt" });
+    const remove = vi.spyOn(permission, "removeEventListener");
+    vi.stubGlobal("navigator", { permissions: { query: vi.fn().mockResolvedValue(permission) } });
+    const fetcher = vi.fn().mockRejectedValue(new TypeError("No listener"));
+    vi.stubGlobal("fetch", fetcher);
+    await expect(discoverNativeHealth()).resolves.toBeNull();
+    expect(fetcher).toHaveBeenCalledTimes(NATIVE_CLIENT_PORT_END - NATIVE_CLIENT_PORT_START + 1);
+    expect(remove).toHaveBeenCalledWith("change", expect.any(Function));
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("identifies an incompatible App even when that protocol uses different token or media metadata", async () => {
-    vi.stubGlobal("window", { setTimeout, clearTimeout });
+    vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("https://piik.example/") });
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
       ...health, protocol: NATIVE_CLIENT_PROTOCOL + 1,
       instanceToken: { format: "different-protocol" }, nativeMedia: "different-protocol",
@@ -327,7 +476,7 @@ describe("native App private wire", () => {
   });
 
   it("treats denied, absent and malformed endpoints as ordinary Browser-only operation", async () => {
-    vi.stubGlobal("window", { setTimeout, clearTimeout });
+    vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("https://piik.example/") });
     const malformed = [
       { ...health, service: "another-service" },
       { ...health, protocol: "8" },
@@ -349,6 +498,7 @@ describe("native App private wire", () => {
     vi.stubGlobal("window", {
       setTimeout: globalThis.setTimeout,
       clearTimeout: globalThis.clearTimeout,
+      location: new URL("http://127.0.0.1/"),
     });
     const fetcher = vi.fn(async (url: string) => url.endsWith("/health")
       ? new Response(JSON.stringify({
@@ -362,10 +512,10 @@ describe("native App private wire", () => {
     const staleNotification = notifyNativePresentation("zh", stale.signal);
     stale.abort();
     await staleNotification;
-    expect(fetcher).toHaveBeenCalledTimes(NATIVE_CLIENT_PORT_END - NATIVE_CLIENT_PORT_START + 1);
-    expect(fetcher).toHaveBeenCalledWith("http://127.0.0.1:39721/health", expect.anything());
+    expect(fetcher).not.toHaveBeenCalled();
     const current = new AbortController();
     await notifyNativePresentation("vis", current.signal);
+    expect(fetcher).toHaveBeenCalledWith("http://127.0.0.1:39721/health", expect.anything());
     expect(fetcher).toHaveBeenLastCalledWith("http://127.0.0.1:39721/presentation", expect.objectContaining({
       method: "POST", body: JSON.stringify({language: "vis"}), signal: current.signal,
     }));
@@ -374,6 +524,7 @@ describe("native App private wire", () => {
   it("notifies the owner once on an unexpected close and stays silent on cleanup", async () => {
     const sockets: FakeWebSocket[] = [];
     const token = "a".repeat(43);
+    let failureCode = "operation-failed";
     class FakeWebSocket extends EventTarget {
       static readonly OPEN = 1;
       static readonly CLOSING = 2;
@@ -400,7 +551,7 @@ describe("native App private wire", () => {
               version: 10,
               id: request.id,
               type: request.type === "hello" ? "ready" : request.type === "ping" ? "pong" : "request-failed",
-              ...(request.type === "update-share" ? { code: "operation-failed" } : {}),
+              ...(request.type === "update-share" ? { code: failureCode } : {}),
             }),
           });
           this.dispatchEvent(event);
@@ -416,6 +567,7 @@ describe("native App private wire", () => {
     vi.stubGlobal("window", {
       setTimeout: globalThis.setTimeout,
       clearTimeout: globalThis.clearTimeout,
+      location: new URL("https://piik.example/"),
     });
     vi.stubGlobal("fetch", vi.fn(async () =>
       new Response(JSON.stringify({
@@ -439,6 +591,9 @@ describe("native App private wire", () => {
     client!.onClose(unexpected);
     await expect(client!.updateShare("share_123456", DEFAULT_QUALITY_SETTINGS))
       .rejects.toMatchObject({ name: "NativeRequestError", reason: "rejected", operation: "update-share" });
+    failureCode = "source-canceled";
+    await expect(client!.updateShare("share_123456", DEFAULT_QUALITY_SETTINGS))
+      .rejects.toMatchObject({ name: "NotAllowedError" });
     await client!.ping();
     expect(sockets[0]!.close).not.toHaveBeenCalled();
     expect(unexpected).not.toHaveBeenCalled();
@@ -518,15 +673,17 @@ describe("native App private wire", () => {
     ]) expect(nativeHealthSchema.safeParse({ ...health, ...invalid }).success).toBe(false);
   });
 
-  it.each([undefined, false, true])("gates capture-border commands on advertised support: %s", async (supported) => {
+  it.each([undefined, false, true])("gates optional capture commands on advertised support: %s", async (supported) => {
     const requests: Record<string, unknown>[] = [];
     class CaptureSocket extends EventTarget {
+      static current: CaptureSocket;
       static readonly OPEN = 1;
       static readonly CLOSING = 2;
       readyState = CaptureSocket.OPEN;
       protocol = `piik-client-v10.${health.instanceToken}`;
       constructor() {
         super();
+        CaptureSocket.current = this;
         queueMicrotask(() => this.dispatchEvent(new Event("open")));
       }
       close() { this.readyState = CaptureSocket.CLOSING; }
@@ -546,9 +703,9 @@ describe("native App private wire", () => {
       }
     }
     vi.stubGlobal("WebSocket", CaptureSocket);
-    vi.stubGlobal("window", { setTimeout, clearTimeout });
+    vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("https://piik.example/") });
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
-      ...health, nativeMedia: { ...health.nativeMedia, captureBorderControl: supported },
+      ...health, nativeMedia: { ...health.nativeMedia, captureBorderControl: supported, remoteInput: supported, sourceCancellation: supported, captureFailureDetails: supported },
     }))));
     const client = await NativeClient.connect();
     expect(client).not.toBeNull();
@@ -560,17 +717,40 @@ describe("native App private wire", () => {
     };
     try {
       for (const showCaptureBorder of [undefined, false, true]) {
-        await client!.startShare({ ...input, showCaptureBorder });
+        const onRequested = vi.fn(() => expect(requests.at(-1)?.type).toBe("start-share"));
+        let acknowledged = false;
+        const starting = client!.startShare({ ...input, showCaptureBorder }, onRequested);
+        void starting.then(() => { acknowledged = true; });
+        expect(onRequested).toHaveBeenCalledOnce();
+        expect(acknowledged).toBe(false);
+        await starting;
         await client!.replaceShareSource(input.shareId, input.source, input.audio, input, showCaptureBorder);
-        const extension = supported ? { showCaptureBorder: showCaptureBorder ?? false } : {};
+        const extension = supported ? { showCaptureBorder: showCaptureBorder ?? false, reportSourceCancellation: true } : {};
         expect(requests.at(-2)).toEqual({
           version: NATIVE_CLIENT_PROTOCOL, id: expect.any(String), type: "start-share", ...input, ...extension,
+          ...(supported ? { reportCaptureFailure: true } : {}),
+          ...(supported ? { remoteInput: true } : {}),
         });
         expect(requests.at(-1)).toEqual({
           version: NATIVE_CLIENT_PROTOCOL, id: expect.any(String), type: "replace-share-source",
           shareId: input.shareId, source: input.source, audio: true, adapterIndex: 0, encoderIndex: 0, ...extension,
         });
       }
+      const onEvent = vi.fn(), onClose = vi.fn();
+      client!.onEvent(onEvent);
+      client!.onClose(onClose);
+      const ended = { version: NATIVE_CLIENT_PROTOCOL, type: "share-ended", shareId: input.shareId, failed: true,
+        ...(supported ? { failure: { stage: "windows-runtime", hresult: "0x887a0005", exitCode: 2 } } : {}) };
+      CaptureSocket.current.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(ended) }));
+      expect(onEvent).toHaveBeenCalledWith(ended);
+      expect(onClose).not.toHaveBeenCalled();
+      const unsent = vi.fn();
+      vi.spyOn(CaptureSocket.prototype, "send").mockImplementationOnce(() => { throw new Error("send failed"); });
+      await expect(client!.startShare(input, unsent)).rejects.toMatchObject({ reason: "send-failed" });
+      expect(unsent).not.toHaveBeenCalled();
+      client!.close();
+      await expect(client!.startShare(input, unsent)).rejects.toMatchObject({ reason: "unavailable" });
+      expect(unsent).not.toHaveBeenCalled();
     } finally { client!.close(); }
   });
 
@@ -596,7 +776,7 @@ describe("native App private wire", () => {
       }
     }
     vi.stubGlobal("WebSocket", Socket);
-    vi.stubGlobal("window", { setTimeout, clearTimeout });
+    vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("https://piik.example/") });
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ ...health,
       nativeMedia: { ...health.nativeMedia, microphone: true, ...(supported ? { processAudioExclusion: true } : {}) },
     }))));
@@ -622,7 +802,12 @@ describe("native App private wire", () => {
     } finally { client.close(); }
   });
 
-  it.each([false, true])("gates microphone mixing and coalesces volume without delaying Stop (%s)", async (supported) => {
+  it.each([
+    { microphone: false, shareVolume: false },
+    { microphone: true, shareVolume: true },
+    { microphone: false, shareVolume: true },
+  ])("gates audio mixing and coalesces volume without delaying Stop (%j)", async ({ microphone, shareVolume }) => {
+    const supported = microphone || shareVolume;
     const requests: Record<string, unknown>[] = [];
     let socket!: Socket;
     class Socket extends EventTarget {
@@ -638,7 +823,7 @@ describe("native App private wire", () => {
       send(payload: string) {
         const request = JSON.parse(payload) as Record<string, unknown>;
         requests.push(request);
-        if (request.type === "set-microphone") return;
+        if (request.type === "set-microphone" || request.type === "set-share-volume") return;
         if (request.type === "list-microphones") {
           queueMicrotask(() => this.ack(request, "microphone-list", { devices: [{ id: "headset", label: "USB Headset" }] }));
           return;
@@ -649,9 +834,9 @@ describe("native App private wire", () => {
       }
     }
     vi.stubGlobal("WebSocket", Socket);
-    vi.stubGlobal("window", { setTimeout, clearTimeout });
+    vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("https://piik.example/") });
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
-      ...health, nativeMedia: { ...health.nativeMedia, ...(supported ? { microphone: true } : {}) },
+      ...health, nativeMedia: { ...health.nativeMedia, microphone, shareVolume },
     }))));
     const client = (await NativeClient.connect())!;
     try {
@@ -662,11 +847,32 @@ describe("native App private wire", () => {
       expect(started.audio).toBe(supported);
       if (!supported) {
         await expect(client.setMicrophone("share_123456", true, 1)).rejects.toThrow();
+        await expect(client.setShareVolume("share_123456", 2)).rejects.toThrow();
         await expect(client.microphones()).rejects.toThrow();
+        expect(requests.some(request => request.type === "set-microphone")).toBe(false);
+        expect(requests.some(request => request.type === "set-share-volume")).toBe(false);
+        return;
+      }
+      if (microphone) expect(await client.microphones()).toEqual([{ id: "headset", label: "USB Headset" }]);
+      else await expect(client.microphones()).rejects.toThrow();
+      const volume = client.setShareVolume("share_123456", .5);
+      expect(client.setShareVolume("share_123456", 2)).toBe(volume);
+      const shareVolumeRequest = requests.at(-1)!;
+      const microphoneVolume = microphone ? client.setMicrophoneVolume("share_123456", .4) : null;
+      if (microphone) expect(client.setMicrophoneVolume("share_123456", .9)).toBe(microphoneVolume);
+      const microphoneVolumeRequest = requests.at(-1)!;
+      socket.ack(shareVolumeRequest, "share-volume-set");
+      await vi.waitFor(() => expect(requests.at(-1)).toMatchObject({ type: "set-share-volume", volume: 2 }));
+      socket.ack(requests.at(-1)!, "share-volume-set");
+      await volume;
+      if (!microphone) {
         expect(requests.some(request => request.type === "set-microphone")).toBe(false);
         return;
       }
-      expect(await client.microphones()).toEqual([{ id: "headset", label: "USB Headset" }]);
+      socket.ack(microphoneVolumeRequest, "microphone-set");
+      await vi.waitFor(() => expect(requests.at(-1)).toMatchObject({ type: "set-microphone", volume: .9 }));
+      socket.ack(requests.at(-1)!, "microphone-set");
+      await microphoneVolume;
       const choosing = client.setMicrophone("share_123456", true, 1, "headset");
       expect(requests.at(-1)).toMatchObject({ type: "set-microphone", deviceId: "headset", enabled: true });
       socket.ack(requests.at(-1)!, "microphone-set");
@@ -707,7 +913,7 @@ describe("native App private wire", () => {
       }
     }
     vi.stubGlobal("WebSocket", Socket);
-    vi.stubGlobal("window", { setTimeout, clearTimeout });
+    vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("https://piik.example/") });
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
       ...health, nativeMedia: { ...health.nativeMedia, ...(supported ? { receiverReuse: true } : {}) },
     }))));
@@ -912,7 +1118,7 @@ describe("native App private wire", () => {
       }
     }
     vi.stubGlobal("WebSocket", Socket);
-    vi.stubGlobal("window", { setTimeout, clearTimeout });
+    vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("https://piik.example/") });
     vi.stubGlobal("fetch", vi.fn(async () => Response.json(health)));
     const client = (await NativeClient.connect())!;
     const received = vi.fn();

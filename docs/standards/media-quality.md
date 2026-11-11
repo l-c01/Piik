@@ -11,6 +11,35 @@ contract. [Status](../status.md) indexes delivery and remaining acceptance.
 
 ## Capture And Controls
 
+Room voice handles Host and Viewer conversation microphones, separate
+from source sound and optional Host source commentary. Its Browser capture owner supplies device selection, input
+gain and optional speech processing, including on App-backed pages. Settings
+remain local to the Browser origin; joining and microphone activation are never
+remembered. Stopping picture capture does not stop room voice. Source audio stays
+with the picture; room voice prioritizes interactive latency and is not promised
+to remain synchronized with a delayed picture.
+Microphone gain, master voice listening volume and each person's local volume
+range from 0% to 200%, defaulting to 100%. Master and per-person listening gains
+multiply. Per-person levels belong to the current participant identity and retire
+with it. Listening gain, deafen and per-person mute affect only local playback,
+never forwarding or the picture's source audio.
+
+Room voice defaults to 64 kbps mono, with Saver/Standard/Clear shortcuts at
+32/64/96 kbps and a custom 6..320 kbps sender ceiling in the Host's voice settings.
+Microphone and Peer-relay voice senders use the same room ceiling; WebRTC may send
+less as speech or network conditions change. Receive SDP accepts Opus's full 6..510 kbps
+range independently of that sender setting. Published older pages can join
+without the optional bitrate extension; their senders and negotiated receive
+limits may retain the earlier 32 kbps bound.
+
+The Host may enable **Sharing settings → Sound → Include my microphone** to mix
+commentary into the picture's audio. It starts off for each new share and retires
+with that share. Browser capture reuses the stable HostAudio source/microphone
+output; Native capture reuses its mixer and microphone API. Room voice has its
+own room lifetime. Both microphones may be enabled intentionally; the UI warns
+that listeners may hear the same speech twice through the separate deliveries.
+Piik does not automatically mute either microphone or switch between them.
+
 - The Web Host may share a display, application window, Browser tab or camera and may
   stop, synchronously pause/resume audio and video, or switch source.
 - An App-launched Host explicitly chooses either that Browser capture path or
@@ -20,19 +49,17 @@ contract. [Status](../status.md) indexes delivery and remaining acceptance.
 - Camera is a peer source choice in the same picker, including on phones. Only
   the chosen source requests permission. Camera input and thumbnails request
   an uncropped device format; sender constraints own later scaling.
-  Browser/camera Host microphone capture
-  is explicit and defaults to Browser voice processing, separately from screen audio.
-  The Host may turn that processing off for music or virtual audio inputs;
-  the input change preserves the existing mixed output and leaves the previous
-  input usable on failure. This requests Browser processing settings, not a
-  bypass of device/system effects. Native PCM capture uses device/system settings.
-  The mixer produces one audio output for the existing media routes. Muting or losing the
-  microphone must not stop healthy video. Share retirement releases its devices
-  and rejects late permission results. Native App capture mixes source and
-  microphone PCM before its existing Opus encoder, preserving one output track
-  through mute, pause and source replacement. A capable App/page pair opts into
-  this output at startup; source sound and microphone state remain independent
-  facts. Browser preview audio never becomes the native mixing source.
+  Camera capture does not implicitly open a microphone. Source commentary and
+  room voice require their own explicit activation. A microphone device/processing change keeps the previous input
+  on failure and does not replace picture media. Browser processing preferences
+  do not bypass device/system effects.
+- Source-audio availability belongs to the Host capture owner. A live source
+  input makes source audio available; a retained Native output track alone does
+  not. This describes input presence, not measured
+  loudness; quiet content, share pause and Viewer-local mute remain separate facts.
+  Source replacement and source-audio changes update this fact without rebuilding
+  the output or media route. An opted-in room session carries it for the current
+  publication, including late joins and signaling reconnects.
 - An audio-only update with the same capture video preserves the Browser video
   sender, encoding state and startup evidence on both direct and SFU paths.
   A new video source owns a new startup baseline; audio changes do not.
@@ -72,6 +99,9 @@ contract. [Status](../status.md) indexes delivery and remaining acceptance.
   default. Missing audio is reported clearly but does not block video-only
   sharing. Native screen capture can include system playback audio and native
   window capture can include selected-process audio when the platform exposes it.
+- Shared Browser encoders normalize capture orientation into pixels before
+  reusing encoded frames across receivers. Ordinary senders retain Browser-owned
+  orientation handling; missing normalization APIs select that existing path.
 - Authoritative Browser pause disables the current source and sender-owned tracks
   while retaining the room and established routes. The connection owns its
   encoded-output pause even when shared encoding is unavailable; the pool pauses
@@ -95,7 +125,10 @@ contract. [Status](../status.md) indexes delivery and remaining acceptance.
   Applied settings change only after the replacement is ready and installed;
   required-output failure preserves the previous capture and profile. Failed lower
   outputs stay unavailable across preparation and installation without rejecting
-  a healthy original output. Platform quality preference uses the hardware
+  a healthy original output. A reported Windows capture-device loss prepares and
+  installs a fresh video generation through that same owner, retaining the source,
+  media connections and source audio. Source closure and permission cancellation
+  still end capture. Platform quality preference uses the hardware
   encoder's standard quality-versus-speed hint. Pion owns Native WebRTC
   transport; the shared media adapter uses LiveKit media components for bandwidth
   estimation, forwarding allocation, pacing and recovery.
@@ -220,15 +253,21 @@ fixed for the current share and is reconsidered for a new share.
 ADR-0007 owns probe and negotiation mechanics.
 
 Codec selection preserves the negotiated repair stream associated with the
-selected primary codec. Native and SFU receivers use standard Pion RTX/NACK;
-codec restrictions must not strip recovery or disable SRTP replay protection.
+selected primary codec. Native and SFU receivers use Pion for RTX deencapsulation
+and other feedback, with their LiveKit input buffers as the sole video NACK owners.
+Their shared outgoing transport also offers RTX, with LiveKit owning repair.
+Codec restrictions must not strip recovery or disable SRTP replay protection.
 
 The Browser chooses the concrete encoder implementation. A reported H.264 codec
 does not by itself prove hardware acceleration, and Web content cannot select a
 specific MFT, NVENC, AMF, or QSV implementation.
 
 Windows native capture uses the same VP8/Auto/H264 controls. H264 selects the
-hardware path and VP8 the bundled libvpx encoder. Hardware enumeration is only
+hardware path and VP8 the bundled libvpx encoder. Before the first Native Auto
+capture, the selecting page requests VP8 if Native advertises VP8 and its Browser
+receiver does not advertise H264. Manual selection and an active source's actual
+codec stay unchanged.
+Hardware enumeration is only
 a candidate list: startup tries the preferred encoder first, then remaining
 adapter/encoder candidates within the shared selection budget. Manual H264
 requires actual H264 output and never changes codec on failure. The selected
@@ -242,8 +281,10 @@ deadline still bounds warmup and hardware input/output waits. A candidate whose
 measured delivery falls outside that allowance is rejected and the next candidate
 is tried within the four-second budget. A measured frame deficit beyond that
 allowance ends the probe immediately: remaining frames cannot change its result.
-The probe retires before the live encoder is prepared and proved, so selection
-requires only one hardware session at a time.
+Do not start another candidate unless the remaining budget can cover its
+measurement. A successful probe hands the same hardware encoder to live output;
+only its synthetic adaptation history is retired, so selection needs one hardware
+session and does not repeat unproven activation.
 Without a sustaining candidate, Auto starts the ordinary VP8 path directly, as manual VP8 does. A
 faster software encode never replaces a sustaining H264 encoder. Encoder readiness
 uses Media Foundation events rather than timer-based polling.
@@ -254,6 +295,18 @@ The returned actual codec owns the shared source, preview, and relay; live
 quality/source changes retain it. Other native platform encoders remain H264.
 
 ## Framework-Owned Adaptation
+
+Requested ceilings, committed network allocation and actual encoded output are
+separate facts. Congestion must not turn a temporary reduced output into a new
+requested ceiling. Recovery demand must survive lower-layer selection and reach
+the existing encoder or dormant-output owner without recreating the connection.
+
+Native outputs share one source presentation timeline across encoder groups,
+dormancy and capture replacement. Capture and refresh timestamps express elapsed
+source time; encoder completion and pipe arrival do not establish another clock.
+Internal RTP copies reuse the original ingress's accepted remote-to-local clock
+mapping. Only that ingress estimates network delay; outgoing sender reports
+project the source timeline onto the media core's local clock at emission.
 
 Each Browser direct, relay, or SFU video sender owns a separate track. The original
 track remains a source and local presentation track; it is never attached directly
@@ -338,9 +391,22 @@ Tracks received from a PeerConnection do not own capture constraints. Native
 capture therefore retains source resolution and frame-rate ownership across its
 loopback Browser preview. Native Host SFU publication uses the encoded source
 directly and does not re-encode that preview through a Browser publisher.
+Native capture can start and publish without a local Browser preview. An
+unavailable preview leaves the Native source and healthy Native downstreams
+running; Browser paths that depend on that preview report their own route
+failure. The Host can explicitly rebuild only the preview from the existing
+playback controls.
 
 Native parents and the SFU share the media forwarding adapter. Each Native
 parent considers only its direct children and its admitted SFU publication.
+A Native source with one rendition shares that encoding across its consumers.
+Its encoder budget follows the largest active remote allocation within the source
+ceiling. Local preview alone can use the ceiling, but cannot mask remote demand.
+One shared rendition cannot provide different encoded qualities to its children.
+Recovery-probe traffic is exploration, not a reduction of committed media
+capacity. Allocation and encoder consumers retain the same budget through probe
+settling. A locally rate-controlled output has unmet demand within its current
+layer as well as demand for larger outputs; raw forwarding cannot synthesize it.
 Compatible children reuse an available encoded output; a missing lower output
 starts one shared decode/scale/encode group, while healthy forwarding retains
 the original input without starting a decoder. The group produces the highest
@@ -351,6 +417,13 @@ never its shared video/audio source or healthy siblings.
 Native keyframe requests retain their output scope through coalescing; a relay
 requests its single upstream stream once per batch while keeping local output
 recovery separate.
+Only actual independent output fulfills an encoder recovery request. A delayed
+keyframe leaves the request pending while usable delta frames continue; it does
+not itself fail a healthy output. Initial encoder admission still requires a
+decodable starting point, and real encoding failures retain their existing owner.
+Native relay assembly bounds both packet storage and stalled media progress.
+An incomplete frame must not wait for a memory-sized packet window to fill before
+requesting recovery; quiet input and ordinary reordering remain valid.
 
 Native capture uses the same screen-share output construction within Host
 ceilings. Its source, source clock and higher outputs remain independent of
@@ -367,8 +440,16 @@ pipeline each, including source restrictions, rate correction and resource
 feedback. Resolution/FPS adaptation keeps the capture and transport identities;
 actual output dimensions update forwarding metadata without resetting sibling
 stream trackers. H264 uses native NV12/MFT and WebRTC's parsed-QP adaptation;
-VP8 uses the library encoder. Other platform producers retain their current
-fixed-output implementation pending equivalent physical acceptance.
+VP8 uses the library encoder. Windows tunes the stock QP history and sampling
+for brief interruptions and low-frame-rate recovery; codec thresholds and the
+adaptation controller remain WebRTC-owned. Other platform producers retain their
+current fixed-output implementation pending equivalent physical acceptance.
+Android shares one Projection and captured texture across demand-driven
+MediaCodec outputs. Each output uses the pinned WebRTC FrameDropper before
+encoder submission, with encoded-byte feedback and the current allocation;
+dropping an output frame never stops the shared capture clock. Unsupported
+optional encoders leave the original usable. Its fixed spatial outputs and
+platform codec still bound extremely low-bandwidth delivery.
 Each source groups compatible effective direct-child requests and keeps
 incompatible weak budgets independent. Per-group rates change in place; joining
 another group's output waits for accepted recovery and keeps the existing
@@ -386,7 +467,7 @@ lower video output; each outbound PeerConnection owns its RTP identity and
 transport feedback. When an edge is
 persistently degraded, the existing quality operation may prepare a Browser
 WebRTC sender from the stable local bridge as that edge's candidate. The old
-edge stays live until the Viewer proves the candidate is better; a failed
+edge stays live until the Viewer completes the route owner's relative quality proof; a failed
 candidate rolls back, and a later operation may return the edge to the shared
 native source. This gives one difficult path stock per-sender adaptation without
 lowering the shared representation for healthy paths. It adds no quality score,
@@ -397,6 +478,12 @@ detector, periodic quality controller, manual SFU layer selector, or
 application-defined whole-room lowest-common-denominator target.
 
 ## Screen Audio
+
+The Host's playback volume adjusts the share's mixed source sound and optional
+commentary from 0% to 200%, starting at 100% for each share. Browser gain precedes
+outgoing fanout; native gain precedes the shared Opus encoder. Source replacement
+preserves the level, and room voice remains independent. Viewer volume adds only
+local listening gain.
 
 Piik supports mono and stereo Opus content through the existing audio
 track. Mono inputs remain valid; Browser and Native mixing use a stereo output.
@@ -464,7 +551,10 @@ quality metrics into media settings or a weighted/global route score.
 
 Native categorical evidence includes the media framework's committed allocation
 deficiency: fitting a reduced output into the available budget does not clear a
-continuing framework limitation. Publication evidence considers only requested
+continuing framework limitation, including a live encoder restricted within its
+current output. Source bitrate variation alone does not reduce a committed
+allocation or prove congestion; an unsuccessful recovery probe does not change
+the incumbent's quality category. Publication evidence considers only requested
 encodings, so an intentionally inactive encoding is not a bandwidth failure.
 Missing feedback or frame progress remains unknown. This category neither
 infers a physical bottleneck nor ranks routes by configured quality ceilings.
