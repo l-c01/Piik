@@ -8,7 +8,7 @@ deployment record. [Status](./status.md) owns only the compact current product
 and operational snapshot; it is not a per-release ledger.
 
 The tracked `release-server.sh` updates an existing Go deployment with embedded
-media, bare-metal nginx, nftables, and application port 8787. It requires an
+media, bare-metal nginx (or the [managed Caddy Demo](./operations/website.md)), nftables, and application port 8787. It requires an
 existing running Go release. Another proxy, firewall owner, application port,
 first installation, or initial embedded-media cutover needs its own scoped
 bootstrap/updater; do not call this wrapper generic.
@@ -33,6 +33,8 @@ backup; Git and immutable artifacts own history.
 
 ## Build Host
 
+On Windows, build Linux packages with Linux tools in WSL or a VM, using the
+Linux filesystem for the checkout so it can preserve executable modes.
 Start from a clean exact revision using Node from [`.node-version`](../.node-version),
 npm from [`package.json`](../package.json), and Go from [`go.mod`](../go.mod):
 
@@ -45,7 +47,8 @@ node scripts/package-server-release.mjs <output-directory-outside-repository>
 The packager refuses a dirty tree, builds the Browser assets and the
 linux/amd64 server binary (or linux/arm64 with `--arch arm64`) from that exact revision without cgo, records the
 full revision, emits a runtime archive plus path/size/SHA-256 manifest and release descriptor, and
-extracts its own artifact to verify it. The archive contains exactly
+extracts its own artifact to verify its contents and the Server executable mode.
+The archive contains exactly
 `piik-server`, `LICENSE`, `THIRD-PARTY-NOTICES.txt`, and `REVISION`. Upload
 the archive, manifest, and descriptor together to `/opt/piik/uploads`.
 ARM64 file names include `-linux-arm64` after the revision; x64 names stay
@@ -195,7 +198,7 @@ sudo env PIIK_PUBLIC_ORIGIN=https://share.example.com \
 The wrapper:
 
 1. takes a deployment lock and validates the descriptor, revision, archive,
-   manifest, current Go process, Piik/nginx service state, and public origin;
+   manifest, current Go process, Piik and proxy service state, and public origin;
 2. rejects unexpected archive paths, links, file types, or duplicate inodes;
 3. extracts to a new release directory and verifies every file hash and size;
 4. validates production configuration by running the packaged binary's
@@ -248,7 +251,7 @@ Verify only the surfaces relevant to the release:
 
 - local and public `/healthz` return `{"status":"ok"}`;
 - the public HTML references the new immutable main asset;
-- Piik and nginx have expected active/restart state;
+- Piik and the selected proxy have expected active/restart state;
 - Piik owns each configured STUN/SFU UDP listener and public reachability
   matches the configuration;
 - the current symlink and served revision match the descriptor;

@@ -1,5 +1,6 @@
 import { expect, test, vi } from "vitest";
-import { mirrorReadiness, mirrorSourceReady, readMirror } from "../scripts/release-mirror-ready.mjs";
+import { mirrorReadiness, readMirror } from "../scripts/release-mirror-ready.mjs";
+import { prepareMirror, prepareMirrorRelease } from "../scripts/release-mirror-prepare.mjs";
 
 const revision = "a".repeat(40), version = "v2.6.1";
 const asset = { name: "piik-app-fixture.zip", state: "uploaded", size: 1024, digest: `sha256:${"b".repeat(64)}` };
@@ -14,23 +15,111 @@ test("a completed stable mirror needs only its metadata and no source search or 
   expect(read.mock.calls).toEqual([[`/releases/tags/${version}`]]);
 });
 
-test.each(["commit", "tag"])("missing synced %s defers without a Git mutation", async missing => {
-  const read = vi.fn(async (path: string) => path.startsWith("/releases/") ? null
-    : path.startsWith("/commits/") ? missing === "commit" ? null : { sha: revision } : []);
-  expect(await mirrorReadiness(source, read)).toEqual({ status: "deferred", version, revision });
+test.each([
+  { digest: asset.digest, complete: true },
+  { digest: asset.digest.slice("sha256:".length), complete: true },
+  { digest: "", complete: false },
+  { digest: `sha256:${"c".repeat(64)}`, complete: false },
+])("checks declared AtomGit digests even for matching names and sizes ($digest)", async ({ digest, complete }) => {
+  const [attachment, ...archives] = mirror.assets;
+  const result = mirrorReadiness(source, async () => ({ ...mirror, assets: [{ ...attachment, digest }, ...archives] }));
+  if (complete) await expect(result).resolves.toEqual({ status: "complete", version, revision });
+  else await expect(result).rejects.toThrow("Published mirror is incomplete");
 });
 
-test("a pending release resumes only after its exact tag and source exist", async () => {
-  const read = vi.fn(async (path: string) => path.startsWith("/releases/") ? { ...mirror, prerelease: true, assets: [] }
-    : path.startsWith("/commits/") ? { sha: revision } : [{ name: version, commit: { sha: revision } }]);
+test("a pending mirror resumes without querying mirrored commits or tags", async () => {
+  const read = vi.fn(async () => ({ ...mirror, prerelease: true, assets: [] }));
   expect(await mirrorReadiness(source, read)).toEqual({ status: "ready", version, revision });
-  expect(read.mock.calls.every(([path]) => path.startsWith("/releases/") || path.startsWith("/commits/") || path.startsWith("/tags?"))).toBe(true);
+  expect(read.mock.calls).toEqual([[`/releases/tags/${version}`]]);
 });
 
-test("a missing attachment in a published release and a conflicting tag fail rather than silently repairing identity", async () => {
+test("read-only readiness never creates a missing release", async () => {
+  const read = vi.fn(async () => null);
+  expect(await mirrorReadiness(source, read)).toEqual({ status: "ready", version, revision });
+  expect(read.mock.calls).toEqual([[`/releases/tags/${version}`]]);
+});
+
+test("publication preparation uses the mirror branch and preserves the independent GitHub source marker", async () => {
+  const read = vi.fn(async (path: string, method?: string, body?: Record<string, unknown>) => {
+    if (path === `/releases/tags/${version}`) return null;
+    if (path === "") return { private: false, default_branch: "main" };
+    expect(path).toBe("/releases");
+    expect(method).toBe("POST");
+    expect(body).toMatchObject({ tag_name: version, target_commitish: "main", release_status: "pre" });
+    expect(body!.body).toContain(`<!-- piik-source: ${revision} -->`);
+    expect(body!.body).toContain(`https://github.com/TNTcraftHIM/Piik/commit/${revision}`);
+    return { ...mirror, prerelease: true, body: body!.body, assets: [] };
+  });
+  expect(await prepareMirror(source, read)).toEqual({ status: "ready", version, revision });
+  expect(read).toHaveBeenCalledTimes(4);
+});
+
+test("a platform tag rejection fails readiness before artifact downloads", async () => {
+  const read = vi.fn(async (_path: string, method?: string) => {
+    if (method === "POST") throw new Error("image repository");
+    if (_path === "") return { private: false, default_branch: "main" };
+    return null;
+  });
+  await expect(prepareMirror(source, read)).rejects.toThrow("image repository");
+  expect(read).toHaveBeenCalledTimes(4);
+});
+
+test.each([mirror, { ...mirror, prerelease: true, assets: [] }])("preparation reuses existing releases without writes", async existing => {
+  const request = vi.fn(async (_path: string, _method?: string) => existing);
+  await prepareMirror(source, request);
+  expect(request.mock.calls.every(call => call.length === 1)).toBe(true);
+});
+
+test("preparation rejects an unknown source and an unexpected create result", async () => {
+  const request = vi.fn(async (path: string) => path === "" ? { private: false, default_branch: "main" } : null);
+  await expect(prepareMirrorRelease({ ...source, target_commitish: "main" }, request)).rejects.toThrow("full source SHA");
+  expect(request).not.toHaveBeenCalled();
+  await expect(prepareMirrorRelease(source, request)).rejects.toThrow("did not confirm the prepared prerelease");
+});
+
+test("preparation reports the platform rejection without logging its token or retrying the write", async () => {
+  vi.stubEnv("ATOMGIT_TOKEN", "fixture-private-token");
+  const fetch = vi.fn(async (url: string, options?: RequestInit) => {
+    if (options?.method === "POST") return Response.json({ message: "image repository fixture-private-token" }, { status: 400 });
+    if (url.endsWith(`/releases/tags/${version}`)) return new Response(null, { status: 404 });
+    return Response.json({ private: false, default_branch: "main" });
+  });
+  vi.stubGlobal("fetch", fetch);
+  try {
+    await expect(prepareMirror(source)).rejects.toThrow("image repository [redacted]");
+    const writes = fetch.mock.calls.filter(([, options]) => options?.method === "POST");
+    expect(writes).toHaveLength(1);
+    const body = JSON.parse(writes[0][1]!.body as string);
+    expect(body).toMatchObject({ target_commitish: "main", release_status: "pre" });
+    expect(body.body).toContain(`<!-- piik-source: ${revision} -->`);
+  } finally { vi.unstubAllGlobals(); vi.unstubAllEnvs(); }
+});
+
+test("preparation authenticates the repository GET while public readiness stays anonymous", async () => {
+  vi.stubEnv("ATOMGIT_TOKEN", "fixture-private-token");
+  const origin = "https://api.atomgit.com/api/v5/repos/TNTcraftHIM/Piik";
+  const requests: { url: string; token: string | null }[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string, options?: RequestInit) => {
+    const token = new Headers(options?.headers).get("PRIVATE-TOKEN");
+    requests.push({ url, token });
+    if (url === origin) {
+      return token === "fixture-private-token" ? Response.json({ private: false, default_branch: "main" })
+        : Response.json({ message: "Authentication required" }, { status: 401 });
+    }
+    if (options?.method === "POST") return Response.json({ ...mirror, prerelease: true, assets: [] });
+    return new Response(null, { status: 404 });
+  }));
+  try {
+    expect(await mirrorReadiness(source)).toEqual({ status: "ready", version, revision });
+    expect(requests).toEqual([{ url: `${origin}/releases/tags/${version}`, token: null }]);
+    expect(await prepareMirror(source)).toEqual({ status: "ready", version, revision });
+    expect(requests.find(request => request.url === origin)?.token).toBe("fixture-private-token");
+  } finally { vi.unstubAllGlobals(); vi.unstubAllEnvs(); }
+});
+
+test("a missing attachment or conflicting source marker fails rather than claiming a completed mirror", async () => {
   await expect(mirrorReadiness(source, async () => ({ ...mirror, assets: [] }))).rejects.toThrow("incomplete");
-  await expect(mirrorSourceReady(version, revision, async (path: string) => path.startsWith("/commits/")
-    ? { sha: revision } : [{ name: version, commit: { sha: "c".repeat(40) } }])).rejects.toThrow("another source");
+  await expect(mirrorReadiness(source, async () => ({ ...mirror, body: `<!-- piik-source: ${"c".repeat(40)} -->` }))).rejects.toThrow("different or unknown source revision");
 });
 
 test("a provider source archive cannot stand in for a published package", async () => {
@@ -39,16 +128,14 @@ test("a provider source archive cannot stand in for a published package", async 
   }))).rejects.toThrow("incomplete");
 });
 
-test("a truncated tag inventory fails after ten pages rather than claiming the source is absent", async () => {
-  const read = vi.fn(async (path: string) => path.startsWith("/commits/") ? { sha: revision }
-    : Array.from({ length: 100 }, (_, index) => ({ name: `other-${index}`, commit: { sha: revision } })));
-  await expect(mirrorSourceReady(version, revision, read)).rejects.toThrow("exceeds 10 pages");
-  expect(read).toHaveBeenCalledTimes(11);
-  expect(read.mock.calls.at(-1)).toEqual(["/tags?per_page=100&page=10"]);
+test.each([{ ...source, draft: true }, { ...source, prerelease: true }, { ...source, target_commitish: "main" }])("GitHub published source identity remains required before any mirror lookup", async invalid => {
+  const read = vi.fn();
+  await expect(mirrorReadiness(invalid, read)).rejects.toThrow("published GitHub release");
+  expect(read).not.toHaveBeenCalled();
 });
 
-test("readiness treats an unavailable API as failure, not pending synchronization", async () => {
+test("readiness treats an unavailable API as failure, not an absent or completed mirror", async () => {
   vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 503 })));
-  try { await expect(readMirror("/commits/" + revision)).rejects.toThrow("HTTP 503"); }
+  try { await expect(mirrorReadiness(source, readMirror)).rejects.toThrow("HTTP 503"); }
   finally { vi.unstubAllGlobals(); }
 });

@@ -1,5 +1,6 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+import * as nativeDebug from "../src/client/lib/debug";
 
 import { discoverNativeConnect, discoverNativeHealth, NativeClient, NativeCompatibilityError, notifyNativePresentation } from "../src/client/native/client";
 import { DEFAULT_QUALITY_SETTINGS } from "../src/shared/protocol";
@@ -19,6 +20,8 @@ import {
   receiveAnswerResponseSchema,
   requestFailedResponseSchema,
 } from "../src/client/native/wire";
+
+beforeEach(() => { vi.stubGlobal("document", { visibilityState: "visible" }); });
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -56,9 +59,11 @@ describe("native App private wire", () => {
     expect(fetcher).toHaveBeenCalled();
   });
 
-  it.each(["localhost", "127.0.0.1", "[::1]"])("discovers and updates presentation from %s without an address-space hint", async hostname => {
-    vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL(`http://${hostname}:8787/`) });
-    const query = vi.fn().mockResolvedValue({ state: "prompt" });
+  it.each([
+    "http://localhost:8787/", "http://127.0.0.1:8787/", "http://[::1]:8787/", "https://piik.example/",
+  ])("discovers the App and accesses presentation and quality preferences from %s", async origin => {
+    vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL(origin) });
+    const query = vi.fn().mockResolvedValue({ state: "granted" });
     vi.stubGlobal("navigator", { permissions: { query } });
     const fetcher = vi.fn((url: string, init: RequestInit) => {
       if ("targetAddressSpace" in init) throw new TypeError("loopback is not a valid IPAddressSpace enum value");
@@ -68,31 +73,23 @@ describe("native App private wire", () => {
     });
     vi.stubGlobal("fetch", fetcher);
     await expect(discoverNativeHealth({ waitForPermission: false })).resolves.toMatchObject({ port: health.port });
-    await expect(discoverNativeConnect()).resolves.toContain("http://127.0.0.1:54321/client?");
+    await expect(discoverNativeConnect()).resolves.toMatchObject({ port: health.port, url: expect.any(URL) });
     await notifyNativePresentation("en", new AbortController().signal);
     const preference = await AppQualityPreference.connect(new AbortController().signal);
     await expect(preference!.read()).resolves.toEqual(DEFAULT_QUALITY_SETTINGS);
-    expect(query).not.toHaveBeenCalled();
+    if (origin.startsWith("https:")) expect(query).toHaveBeenCalled();
+    else expect(query).not.toHaveBeenCalled();
     expect(fetcher).toHaveBeenCalledWith(`http://127.0.0.1:${health.port}/presentation`, expect.objectContaining({ method: "POST" }));
-    expect(fetcher.mock.calls.every(([, init]) => !("targetAddressSpace" in init))).toBe(true);
+    expect(fetcher.mock.calls.every(([url]) => new URL(url).hostname === "127.0.0.1")).toBe(true);
   });
 
-  it("retains the address-space hint for hosted discovery and presentation without a no-hint fallback", async () => {
+  it("stops hosted discovery after every port rejects", async () => {
     vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("https://piik.example/") });
     vi.stubGlobal("navigator", { permissions: { query: vi.fn().mockResolvedValue({ state: "granted" }) } });
-    const fetcher = vi.fn(async (url: string, _init: RequestInit) => new Response(JSON.stringify(
-      url.endsWith("quality-preference") ? DEFAULT_QUALITY_SETTINGS : { ...health, qualityPreference: true })));
+    const fetcher = vi.fn().mockRejectedValue(new TypeError("Failed to fetch"));
     vi.stubGlobal("fetch", fetcher);
-    await notifyNativePresentation("en", new AbortController().signal);
-    const preference = await AppQualityPreference.connect(new AbortController().signal);
-    await expect(preference!.read()).resolves.toEqual(DEFAULT_QUALITY_SETTINGS);
-    expect(fetcher.mock.calls.every(call => (call[1] as RequestInit & { targetAddressSpace: string }).targetAddressSpace === "loopback")).toBe(true);
-    expect(fetcher).toHaveBeenCalledWith(`http://127.0.0.1:${health.port}/presentation`, expect.objectContaining({ targetAddressSpace: "loopback" }));
-    fetcher.mockImplementation(() => { throw new TypeError("Unsupported IPAddressSpace"); });
-    fetcher.mockClear();
     await expect(discoverNativeHealth()).resolves.toBeNull();
     expect(fetcher).toHaveBeenCalledTimes(NATIVE_CLIENT_PORT_END - NATIVE_CLIENT_PORT_START + 1);
-    expect(fetcher.mock.calls.every(call => (call[1] as RequestInit & { targetAddressSpace: string }).targetAddressSpace === "loopback")).toBe(true);
   });
 
   it("requires the controlled App platform in remote-control state", () => {
@@ -115,6 +112,20 @@ describe("native App private wire", () => {
     expect(fetcher).not.toHaveBeenCalled();
   });
 
+  it.each(["prompt", "denied"])("passive approval discovery does not request local access when permission is %s", async state => {
+    vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("https://piik.example/") });
+    const permission = Object.assign(new EventTarget(), { state });
+    vi.stubGlobal("navigator", { permissions: { query: vi.fn().mockResolvedValue(permission) } });
+    const fetcher = vi.fn(async () => Response.json({ ...health, connectURL: "http://127.0.0.1:54321/client" }));
+    vi.stubGlobal("fetch", fetcher);
+    await expect(discoverNativeConnect({ waitForPermission: false })).resolves.toBeNull();
+    expect(fetcher).not.toHaveBeenCalled();
+    if (state === "prompt") {
+      await expect(discoverNativeConnect({ waitForPermission: true })).resolves.toMatchObject({ port: health.port, url: expect.any(URL) });
+      expect(fetcher).toHaveBeenCalled();
+    }
+  });
+
   it("discovers only a local approval page without opening native control", async () => {
     vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("https://piik.example/r/9527") });
     const socket = vi.fn();
@@ -123,7 +134,9 @@ describe("native App private wire", () => {
       ? new Response(JSON.stringify({ ...health, connectURL: "http://127.0.0.1:54321/client" }))
       : new Response(null, { status: 404 }));
     vi.stubGlobal("fetch", fetcher);
-    await expect(discoverNativeConnect()).resolves.toBe("http://127.0.0.1:54321/client?site=https%3A%2F%2Fpiik.example");
+    await expect(discoverNativeConnect()).resolves.toEqual({ port: health.port,
+      url: new URL("http://127.0.0.1:54321/client?site=https%3A%2F%2Fpiik.example"),
+    });
     expect(fetcher.mock.calls.every(([url]) => url.endsWith("/connect-discovery"))).toBe(true);
     expect(socket).not.toHaveBeenCalled();
   });
@@ -151,7 +164,7 @@ describe("native App private wire", () => {
       signal.addEventListener("abort", () => reject(signal.reason), { once: true });
     })));
     const controller = new AbortController();
-    const result = discoverNativeConnect(controller.signal);
+    const result = discoverNativeConnect({ signal: controller.signal });
     await vi.waitFor(() => expect(signals).toHaveLength(NATIVE_CLIENT_PORT_END - NATIVE_CLIENT_PORT_START + 1));
     controller.abort();
     await expect(result).resolves.toBeNull();
@@ -404,6 +417,28 @@ describe("native App private wire", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it.each([false, true])("lets the caller own selected App discovery (cancel: %s)", async cancel => {
+    vi.useFakeTimers();
+    vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("https://piik.example/") });
+    vi.stubGlobal("navigator", { permissions: { query: vi.fn().mockResolvedValue({ state: "granted" }) } });
+    const controller = new AbortController();
+    let respond!: (response: Response) => void;
+    const fetchApp = vi.fn((_url: string, options: RequestInit) => new Promise<Response>((resolve, reject) => {
+      respond = resolve;
+      options.signal!.addEventListener("abort", () => reject(options.signal!.reason), { once: true });
+    }));
+    vi.stubGlobal("fetch", fetchApp);
+    const discovery = discoverNativeHealth({ port: health.port, signal: controller.signal });
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(fetchApp).toHaveBeenCalledTimes(1);
+    expect(new URL(fetchApp.mock.calls[0][0]).port).toBe(String(health.port));
+    expect(fetchApp.mock.calls[0][1].signal?.aborted).toBe(false);
+    if (cancel) controller.abort();
+    else respond(Response.json(health));
+    await expect(discovery).resolves.toEqual(cancel ? null : expect.objectContaining({ port: health.port }));
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("finds a later App without waiting for a silent port and aborts the unused probe", async () => {
     vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("https://piik.example/") });
     let silentSignal: AbortSignal | undefined;
@@ -522,6 +557,9 @@ describe("native App private wire", () => {
   });
 
   it("notifies the owner once on an unexpected close and stays silent on cleanup", async () => {
+    const debug = vi.spyOn(nativeDebug, "debugEvent");
+    const pageDocument = Object.assign(new EventTarget(), { visibilityState: "visible" });
+    vi.stubGlobal("document", pageDocument);
     const sockets: FakeWebSocket[] = [];
     const token = "a".repeat(43);
     let failureCode = "operation-failed";
@@ -560,15 +598,15 @@ describe("native App private wire", () => {
 
       emitUnexpectedClose(): void {
         this.readyState = FakeWebSocket.CLOSED;
-        this.dispatchEvent(new Event("close"));
+        this.dispatchEvent(Object.assign(new Event("close"), { code: 1006, wasClean: false, reason: "private close reason" }));
       }
     }
     vi.stubGlobal("WebSocket", FakeWebSocket);
-    vi.stubGlobal("window", {
+    vi.stubGlobal("window", Object.assign(new EventTarget(), {
       setTimeout: globalThis.setTimeout,
       clearTimeout: globalThis.clearTimeout,
       location: new URL("https://piik.example/"),
-    });
+    }));
     vi.stubGlobal("fetch", vi.fn(async () =>
       new Response(JSON.stringify({
         protocol: 10,
@@ -589,6 +627,13 @@ describe("native App private wire", () => {
     expect(client).not.toBeNull();
     const unexpected = vi.fn();
     client!.onClose(unexpected);
+    pageDocument.visibilityState = "hidden";
+    pageDocument.dispatchEvent(new Event("visibilitychange"));
+    pageDocument.dispatchEvent(new Event("freeze"));
+    window.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }));
+    window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+    pageDocument.visibilityState = "visible";
+    pageDocument.dispatchEvent(new Event("visibilitychange"));
     await expect(client!.updateShare("share_123456", DEFAULT_QUALITY_SETTINGS))
       .rejects.toMatchObject({ name: "NativeRequestError", reason: "rejected", operation: "update-share" });
     failureCode = "source-canceled";
@@ -601,6 +646,11 @@ describe("native App private wire", () => {
     window.setTimeout = globalThis.setTimeout;
     window.clearTimeout = globalThis.clearTimeout;
     const timedOut = expect(client!.sources()).rejects.toMatchObject({ reason: "timeout", operation: "list-sources" });
+    const reader = new AbortController();
+    const cancelled = expect(client!.sources(reader.signal)).rejects.toMatchObject({ name: "AbortError" });
+    reader.abort();
+    expect(vi.getTimerCount()).toBe(1);
+    await cancelled;
     await vi.advanceTimersByTimeAsync(8_000);
     await timedOut;
     expect(sockets[0]!.close).not.toHaveBeenCalled();
@@ -609,19 +659,42 @@ describe("native App private wire", () => {
     window.clearTimeout = globalThis.clearTimeout;
     const pending = client!.sources();
     const closedRequest = expect(pending).rejects.toMatchObject({ name: "NativeRequestError", reason: "disconnected", operation: "list-sources" });
+    pageDocument.visibilityState = "hidden";
+    pageDocument.dispatchEvent(new Event("visibilitychange"));
     sockets[0]!.emitUnexpectedClose();
     sockets[0]!.emitUnexpectedClose();
     expect(unexpected).toHaveBeenCalledOnce();
+    expect(debug).toHaveBeenCalledWith("native", "closed", { trigger: "socket-close", code: 1006, wasClean: false, visibility: "hidden" });
     await closedRequest;
     await expect(client!.sources()).rejects.toMatchObject({ reason: "unavailable", operation: "list-sources" });
 
     const cleanClient = await NativeClient.connect();
     expect(cleanClient).not.toBeNull();
+    await cleanClient!.ping();
     const intentional = vi.fn();
     cleanClient!.onClose(intentional);
     cleanClient!.close();
     sockets[1]!.emitUnexpectedClose();
     expect(intentional).not.toHaveBeenCalled();
+
+    vi.stubGlobal("document", { visibilityState: "visible" });
+    const errorClient = (await NativeClient.connect())!;
+    const errorOwner = vi.fn(); errorClient.onClose(errorOwner);
+    sockets[2]!.dispatchEvent(new Event("error"));
+    sockets[2]!.emitUnexpectedClose();
+    expect(errorOwner).toHaveBeenCalledOnce();
+    const invalidClient = (await NativeClient.connect())!;
+    const invalidOwner = vi.fn(); invalidClient.onClose(invalidOwner);
+    sockets[3]!.dispatchEvent(Object.assign(new Event("message"), { data: "private invalid message" }));
+    sockets[3]!.emitUnexpectedClose();
+    expect(invalidOwner).toHaveBeenCalledOnce();
+    expect(sockets[3]!.close).toHaveBeenCalledWith(1008, "invalid Client message");
+    expect(debug).toHaveBeenCalledWith("native", "protocol-failed", { stage: "json-invalid" });
+    expect(debug.mock.calls.filter(([scope, event]) => scope === "native" && event === "closed").map(([, , details]) => details)).toEqual([
+      { trigger: "socket-close", code: 1006, wasClean: false, visibility: "hidden" },
+      { trigger: "socket-error", visibility: "visible" },
+      { trigger: "protocol-failure", visibility: "visible" },
+    ]);
   });
 
   it("accepts descriptive health extensions and treats absent media features as unavailable", () => {
@@ -778,16 +851,22 @@ describe("native App private wire", () => {
     vi.stubGlobal("WebSocket", Socket);
     vi.stubGlobal("window", { setTimeout, clearTimeout, location: new URL("https://piik.example/") });
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ ...health,
-      nativeMedia: { ...health.nativeMedia, microphone: true, ...(supported ? { processAudioExclusion: true } : {}) },
+      nativeMedia: { ...health.nativeMedia, systemAudio: true, microphone: supported, shareVolume: true, processAudioExclusion: supported },
     }))));
     const client = (await NativeClient.connect())!;
     const input = { shareId: "share_123456", source: { kind: "display" as const, sourceId: "1", title: "Display" },
       audio: true, adapterIndex: 0, encoderIndex: 0, edgeCapacity: 1, profile: DEFAULT_QUALITY_SETTINGS, codec: "vp8" as const };
     const excludeAudio = { kind: "window" as const, sourceId: "2", pid: 123, creationTime: "456", title: "Voice fixture" };
     try {
+      expect(client.supportsMixedAudio).toBe(true);
       expect(client.health.nativeMedia.processAudioExclusion).toBe(supported);
       await client.startShare(input);
-      expect(requests.at(-1)).not.toHaveProperty("excludeAudio");
+      expect(requests.at(-1)?.microphoneMixing).toBe(true);
+      for (const audio of [false, true]) {
+        await client.replaceShareSource(input.shareId, input.source, audio, input);
+        expect(requests.at(-1)).toMatchObject({ type: "replace-share-source", shareId: input.shareId, source: input.source, audio });
+        expect(requests.at(-1)).not.toHaveProperty("excludeAudio");
+      }
       if (supported) {
         await client.startShare({ ...input, excludeAudio });
         await client.replaceShareSource(input.shareId, input.source, true, input, false, excludeAudio);
@@ -889,6 +968,57 @@ describe("native App private wire", () => {
       socket.ack(last, "microphone-set");
       await pending;
       expect(requests.at(-1)?.type).toBe("stop-share");
+    } finally { client.close(); }
+  });
+
+  it("retires canceled microphone lists while the current list and control socket stay usable", async () => {
+    const requests: Record<string, unknown>[] = [];
+    let socket!: Socket;
+    class Socket extends EventTarget {
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      readyState = Socket.OPEN;
+      protocol = `piik-client-v10.${health.instanceToken}`;
+      constructor() { super(); socket = this; queueMicrotask(() => this.dispatchEvent(new Event("open"))); }
+      close() { this.readyState = Socket.CLOSING; }
+      reply(id: unknown, type: string, fields = {}) {
+        this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ version: 10, id, type, ...fields }) }));
+      }
+      send(payload: string) {
+        const request = JSON.parse(payload) as Record<string, unknown>;
+        if (request.type === "hello") queueMicrotask(() => this.reply(request.id, "ready"));
+        else if (request.type === "ping") queueMicrotask(() => this.reply(request.id, "pong"));
+        else requests.push(request);
+      }
+    }
+    vi.stubGlobal("WebSocket", Socket);
+    const clearRequestTimer = vi.fn(clearTimeout);
+    vi.stubGlobal("window", { setTimeout, clearTimeout: clearRequestTimer, location: new URL("https://piik.example/") });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      ...health, nativeMedia: { ...health.nativeMedia, microphone: true },
+    }))));
+    const client = (await NativeClient.connect())!;
+    try {
+      await expect(client.microphones(AbortSignal.abort())).rejects.toMatchObject({ name: "AbortError" });
+      expect(requests).toHaveLength(0);
+      clearRequestTimer.mockClear();
+      const closed = new AbortController();
+      const canceled = client.microphones(closed.signal);
+      const current = new AbortController();
+      const listing = client.microphones(current.signal);
+      closed.abort();
+      await expect(canceled).rejects.toMatchObject({ name: "AbortError" });
+      expect(clearRequestTimer).toHaveBeenCalledOnce();
+      expect(requests).toEqual([0, 1].map(() => ({ version: 10, id: expect.any(String), type: "list-microphones" })));
+      const [oldRequest, currentRequest] = requests;
+      socket.reply(oldRequest!.id, "microphone-list", { devices: [{ id: "old", label: "Old microphone" }] });
+      expect(clearRequestTimer).toHaveBeenCalledOnce();
+      socket.reply(currentRequest!.id, "microphone-list", { devices: [{ id: "new", label: "New microphone" }] });
+      await expect(listing).resolves.toEqual([{ id: "new", label: "New microphone" }]);
+      expect(clearRequestTimer).toHaveBeenCalledTimes(2);
+      current.abort();
+      expect(clearRequestTimer).toHaveBeenCalledTimes(2);
+      await expect(client.ping()).resolves.toBeUndefined();
     } finally { client.close(); }
   });
 

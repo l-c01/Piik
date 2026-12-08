@@ -7,11 +7,10 @@ together. The Host shares an App window or screen; friends join in their browser
 
 ## Start remote control
 
-1. Share through Piik App using **Apps / Windows** or **Screens**.
+1. On the computer you want to control, share through the desktop Piik App using **Apps / Windows** or **Screens**. On Linux, select a screen through the system picker.
 2. Open **Remote control** below the picture and turn it on. It starts with
    **Ask each time**.
-3. Your friend selects **Request control** in their playback bar. On the Host
-   page, choose **Allow** when the request arrives.
+3. In the browser, your friend opens the room invitation and hovers over or taps the picture to show the playback bar. They select the mouse icon, then **Request control**. On your sharing page, open **Remote control** and select **Allow** next to their request.
 
 When sharing a window, switch back to it after allowing control. Input pauses
 while another window is active and resumes when you return.
@@ -104,6 +103,10 @@ choice needs **Allow Viewers** before it applies again. Passwords are not saved.
 
 ## Mouse, touch and permissions
 
+For desktop tasks on a phone, tap a visible target or use the trackpad to position the cursor precisely. Both touch modes send positions within the shared picture. For continuous mouse look, use **Game mouse** in a supported desktop browser.
+
+After you get control on a touchscreen, tap **L** or **R** to open or close a stick, or drag its handle to move it. Press the pad to steer and lift to center it. In **Remote keyboard → Local controls**, change **Stick mode**, turn on **Show on touch**, or turn off **Virtual joysticks**.
+
 On a phone, touch the picture directly to click and hold to drag, without a
 cursor. Two-finger tap is right-click; two-finger swipe scrolls. Pinch to zoom in
 or out, then use two fingers to pan, including into the blank space around the
@@ -134,3 +137,9 @@ computer beyond the video boundary, so authorize people you trust.
 macOS requires Accessibility permission. Linux requires a supported desktop
 Portal and controls a selected screen rather than an application window.
 System-protected shortcuts and some games do not accept injected input.
+
+On Windows, remote clicks and keystrokes may stop working in a window running
+as administrator. To control it, the Host should exit Piik App, right-click its
+icon and choose **Run as administrator**, then share and allow control again.
+The Host confirms Windows permission prompts on their own computer. Ordinary
+windows do not need this step.

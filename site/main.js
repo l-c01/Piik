@@ -2,7 +2,7 @@ import { mountBrands } from './assets/brand.js';
 import { initialLanguage, rememberLanguage } from './assets/language.js';
 import { createTextCycle } from '../src/client/ui/text-rotation.ts';
 import { applyTheme, currentTheme, currentThemePreference, initTheme, subscribeTheme } from '../src/client/ui/theme.ts';
-import { DEFAULT_RELEASE_API_URL, parseReleaseMetadata } from '../src/client/lib/release-update.ts';
+import { DEFAULT_RELEASE_API_URL, parseReleaseMetadata, readReleaseMetadata } from '../src/client/lib/release-update.ts';
 import { splitReleaseHeadline } from '../scripts/release-headline.mjs';
 mountBrands();
 const architecturePickers = document.querySelectorAll('.download-architecture');
@@ -27,7 +27,7 @@ if (releaseLabel) {
   void fetch(DEFAULT_RELEASE_API_URL, {
     credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error',
     signal: controller.signal, headers: { Accept: 'application/vnd.github+json' },
-  }).then(response => response.ok ? response.json() : null)
+  }).then(readReleaseMetadata)
     .then(metadata => {
       const release = parseReleaseMetadata(metadata);
       if (!release?.publishedAt) return;
@@ -177,16 +177,16 @@ film.addEventListener('toggle', () => {
   filmLink.focus({preventScroll:true});
 });
 
-// Native disclosures remain usable without scripts; section links also reveal them.
-function revealGuide(hash) {
+// Open a linked disclosure even when its answer was previously collapsed.
+function revealSection(hash) {
   const target = document.getElementById(hash.slice(1));
-  if (target?.matches('details.guide')) target.open = true;
+  if (target instanceof HTMLDetailsElement) target.open = true;
 }
 document.querySelectorAll('a[href^="#"]').forEach((link) => {
-  link.addEventListener('click', () => revealGuide(link.hash));
+  link.addEventListener('click', () => revealSection(link.hash));
 });
-window.addEventListener('hashchange', () => revealGuide(location.hash));
-revealGuide(location.hash);
+window.addEventListener('hashchange', () => revealSection(location.hash));
+revealSection(location.hash);
 
 const illustrations = document.querySelectorAll('.step-art');
 document.querySelectorAll('.step-art').forEach((control) => {

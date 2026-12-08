@@ -11,6 +11,17 @@ contract. [Status](../status.md) indexes delivery and remaining acceptance.
 
 ## Capture And Controls
 
+Viewer playback defaults to automatic receiver buffering. Where the current
+Browser receiver supports `jitterBufferTarget`, a Viewer may request a total
+buffer target of 0–4000 ms in Playback settings. The preference follows active
+and replacement P2P, SFU and Native-to-Browser playback receivers; it does not
+change Host encoding or room voice. More buffering may smooth network jitter at
+the cost of delay, including downstream Browser relays. It does not restore
+encoded detail or increase available bandwidth. The Browser controls actual
+buffering; the target and measured delay remain distinct. Unsupported paths
+retain normal playback. [WebRTC receiver buffering](https://www.w3.org/TR/webrtc/#dom-rtcrtpreceiver-jitterbuffertarget)
+owns the target range and platform behavior.
+
 Room voice handles Host and Viewer conversation microphones, separate
 from source sound and optional Host source commentary. Its Browser capture owner supplies device selection, input
 gain and optional speech processing, including on App-backed pages. Settings
@@ -363,7 +374,9 @@ bitrate still follows the Host ceiling; ordinary fallback restores its picture
 sender limits. Preparation and applied-budget completion re-evaluate pending
 membership immediately; accepting a recovery frame still commits the handoff.
 The first eligible consumer follows the same path; unsupported APIs or failed
-pooling use ordinary senders. Negotiated codec incompatibility retires only
+pooling use ordinary senders. Encoded compatibility includes the destination
+writer's connection-local RTP payload mapping, checked at the actual handoff.
+Negotiated codec or writer incompatibility retires only
 that connection's pool membership; healthy siblings keep their producers.
 Prepared ordinary quality candidates, Native
 ingress and Browser SFU remain independent compositions.

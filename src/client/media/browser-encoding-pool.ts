@@ -285,7 +285,7 @@ export class BrowserEncodingPool {
               member.pending = undefined;
               this.prune();
               return false;
-            });
+            }, () => this.fallback(member));
           }
         }
         continue;
@@ -417,6 +417,7 @@ export class BrowserEncodingPool {
     member.carrier = false;
     member.current = undefined; member.pending = undefined;
     this.prune();
+    this.updatePauses();
   }
 
   private prune(): void {

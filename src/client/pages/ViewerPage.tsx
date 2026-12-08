@@ -9,7 +9,6 @@ import {
 import {
   DEFAULT_QUALITY_SETTINGS,
   DEFAULT_ROUTE_POLICY,
-  MAX_VIEWER_PASSWORD_LENGTH,
   MAX_VIEWERS_PER_ROOM_LIMIT,
   viewerPasswordSchema,
   type IceConfig,
@@ -52,6 +51,7 @@ import { RemoteControl } from "../components/living/RemoteControl";
 import { InputRoute } from "../remote-control/input-route";
 import { useTheaterMode } from "../components/living/use-theater-mode";
 import { LoadingStatus } from "../components/living/WaitingStatus";
+import { JoinPasswordForm } from "../components/living/JoinRoomForms";
 import {
   Btn,
   FieldCap,
@@ -104,10 +104,11 @@ import {
   type ViewerPresentationAction,
   type ViewerRouteKind,
 } from "../media/viewer-presentation";
-import { nextViewerMediaBinding, playbackFailure, prepareViewerPlayback, type RemoteMediaBinding } from "../media/viewer-playback";
+import { mediaElementPlaybackFailed, nextViewerMediaBinding, playbackFailure, prepareViewerPlayback, type RemoteMediaBinding } from "../media/viewer-playback";
 import { observeCompositedVideoFrame } from "../media/video-frame-proof";
 import { exactPeerSignalOwner } from "../media/route-transition";
 import { ViewerSfuRoute } from "../media/viewer-sfu-route";
+import type { PlaybackBufferStatus } from "../webrtc/receiver-buffer-target";
 import type {
   ConnectionMetrics,
   PeerSnapshot,
@@ -164,6 +165,10 @@ interface PendingPeerRoute {
   snapshot: PeerSnapshot | null;
   qualityProbe: P2pQualityProbe | null;
   qualityResult: CandidateQualityProbeResult;
+}
+
+function readStickPositions() {
+  return readRoomPreferences().stickPositions;
 }
 
 export function ViewerPage({
@@ -263,6 +268,16 @@ export function ViewerPage({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const peerRef = useRef<ViewerMediaPeer | null>(null);
   const viewerSfuRouteRef = useRef<ViewerSfuRoute | null>(null);
+  const [screenBufferTargetMs, setScreenBufferTargetMs] = useState(() => readRoomPreferences().screenBufferTargetMs);
+  const screenBufferTargetRef = useRef(screenBufferTargetMs);
+  const [screenBufferStatus, setScreenBufferStatus] = useState<PlaybackBufferStatus>(null);
+  const applyScreenBufferRef = useRef<((target: number | null) => void) | null>(null);
+  function changeScreenBuffer(target: number | null): void {
+    screenBufferTargetRef.current = target;
+    setScreenBufferTargetMs(target);
+    saveRoomPreferences({ screenBufferTargetMs: target });
+    applyScreenBufferRef.current?.(target);
+  }
   const signalRef = useRef<SignalingClient | null>(null);
   const [interactionSession, setInteractionSession] = useState<RoomInteractionSession | null>(null);
   const [roomVoiceSession, setRoomVoiceSession] = useState<RoomVoiceSession | null>(null);
@@ -438,7 +453,11 @@ export function ViewerPage({
         if (!mediaBindingIsCurrent(binding) || !failure) {
           return;
         }
-        invalidatePresentedMedia();
+        if (failure === "autoplay-blocked") {
+          invalidatePresentedMedia();
+        } else {
+          invalidateQualityPresentation();
+        }
         dispatchPresentation({
           type: failure,
           generation: binding.generation,
@@ -504,6 +523,19 @@ export function ViewerPage({
       Extract<ServerMessage, { type: "signal" }>
     > = [];
     let pendingPeer: PendingPeerRoute | null = null;
+    function refreshScreenBufferStatus(): void {
+      if (!active) return;
+      setScreenBufferStatus(currentRouteAssignment?.upstream.kind === "sfu"
+        ? viewerSfuRoute?.getPlaybackBufferStatus() ?? null
+        : peerRef.current?.getPlaybackBufferStatus?.() ?? null);
+    }
+    applyScreenBufferRef.current = target => {
+      peerRef.current?.setPlaybackBufferTarget?.(target);
+      pendingPeer?.peer?.setPlaybackBufferTarget?.(target);
+      viewerSfuRoute?.setPlaybackBufferTarget(target);
+      refreshScreenBufferStatus();
+    };
+    setScreenBufferStatus(null);
     const messageAuthority = new ViewerMessageAuthority();
     const relayChildEvidenceStore = new ViewerQualityEvidenceStore((values) => {
       if (active) setRelayChildEvidence(values);
@@ -530,18 +562,23 @@ export function ViewerPage({
       events: ViewerPeerEvents,
       options: ViewerPeerOptions,
     ): ViewerMediaPeer {
+      let peer: ViewerMediaPeer;
+      const receiverEvents = { ...events, onPlaybackBufferStatus: () => {
+        if (peerRef.current === peer) refreshScreenBufferStatus();
+      } };
+      const receiverOptions = { ...options, playbackBufferTargetMs: screenBufferTargetRef.current };
       if (!clientActivationRef.current) {
-        return new ViewerPeer(iceConfig, events, options);
-      }
-      return new NativeCapableViewerPeer(
+        peer = new ViewerPeer(iceConfig, receiverEvents, receiverOptions);
+      } else peer = new NativeCapableViewerPeer(
         iceConfig,
-        events,
-        options,
+        receiverEvents,
+        receiverOptions,
         acquireNativeClient,
         () => { nativeViewerAvailable = false; },
         nativeViewerSessionId,
         MAX_VIEWERS_PER_ROOM_LIMIT,
       );
+      return peer;
     }
 
     let pageSuspended = document.visibilityState !== "visible";
@@ -747,6 +784,7 @@ export function ViewerPage({
         activePeerMetrics = null;
       }
       pendingRouteConnection = null;
+      refreshScreenBufferStatus();
     }
 
     function acceptRelayChildEvidence(evidence: ViewerQualityEvidence): void {
@@ -1013,6 +1051,7 @@ export function ViewerPage({
       }
       let route: ViewerSfuRoute;
       route = new ViewerSfuRoute(currentPeerId!, {
+        onPlaybackBufferStatus: refreshScreenBufferStatus,
         onInputChanged: () => refreshInput(value => value + 1),
         activatePeer: async (assignment, revision) => {
           if (!active || viewerSfuRoute !== route) {
@@ -1040,6 +1079,7 @@ export function ViewerPage({
             pendingPeer = null;
             prepareParent(null);
             peerRef.current = activatedPeer;
+            refreshScreenBufferStatus();
             activatedPeer.activatePreparedRoute();
             previousPeer?.dispose();
             applyMediaAssignment(
@@ -1243,6 +1283,7 @@ export function ViewerPage({
       });
       viewerSfuRoute = route;
       viewerSfuRouteRef.current = route;
+      route.setPlaybackBufferTarget(screenBufferTargetRef.current);
       return route;
     }
 
@@ -1293,6 +1334,7 @@ export function ViewerPage({
       peer?.dispose();
       peerRef.current = null;
       activePeerMetrics = null;
+      refreshScreenBufferStatus();
       setPeerSnapshot(null);
       if (clearMedia) {
         clearRemoteMedia();
@@ -1912,6 +1954,8 @@ export function ViewerPage({
     signal.start();
     return () => {
       active = false;
+      applyScreenBufferRef.current = null;
+      setScreenBufferStatus(null);
       requestRelayVolunteerRef.current = null;
       document.removeEventListener("freeze", suspendForPageLifecycle);
       document.removeEventListener("resume", recoverFromPageLifecycle);
@@ -2155,37 +2199,15 @@ export function ViewerPage({
                   />
                   {viewerPasswordExpanded ? (
                     <div id="viewer-password-retry">
-                      <form
-                      style={{ display: "grid", justifyItems: "center", gap: 14 }}
-                      onSubmit={submitViewerPassword}
-                    >
-                  <span className="lr-input is-password">
-                    <Glyph name="key" size={17} />
-                    <input
-                      type="password"
-                      value={viewerPasswordDraft}
-                      maxLength={MAX_VIEWER_PASSWORD_LENGTH}
-                      autoComplete="current-password"
-                      autoFocus
-                      aria-label={t("join.password")}
-                      onChange={(event) => {
-                        setViewerPasswordDraft(event.target.value);
-                        setViewerPasswordError(null);
-                      }}
-                    />
-                  </span>
-                  {viewerPasswordError && (
-                    <Pill icon="alert" tone="bad" label={t(viewerPasswordError, { max: String(MAX_VIEWER_PASSWORD_LENGTH) })} alert comic="access-denied" />
-                  )}
-                  <Btn
-                    icon="arrowRight"
-                    tone="primary"
-                    cap="join.submit"
-                    title="join.submit"
-                    type="submit"
-                    hint="hint-password"
-                  />
-                      </form>
+                      <JoinPasswordForm
+                        value={viewerPasswordDraft}
+                        error={viewerPasswordError}
+                        onChange={(value) => {
+                          setViewerPasswordDraft(value);
+                          setViewerPasswordError(null);
+                        }}
+                        onSubmit={submitViewerPassword}
+                      />
                     </div>
                   ) : null}
                 </>
@@ -2319,18 +2341,32 @@ export function ViewerPage({
               }}
               onPause={invalidateQualityPresentation}
               onEnded={invalidateQualityPresentation}
+              onError={({ currentTarget: video }) => {
+                const binding = remoteMediaRef.current;
+                if (!binding || video.srcObject !== binding.stream || !mediaElementPlaybackFailed(video.error)) return;
+                invalidateQualityPresentation();
+                dispatchPresentation({
+                  type: "playback-failed",
+                  generation: binding.generation,
+                  revision: binding.boundAtRevision,
+                });
+              }}
             />
             <PlaybackControls
               overlayAction={<RoomChatToggle session={interactionSession} />}
               overlaySettings={interactionSession && <RoomChatOverlaySettings session={interactionSession} />}
               remoteActions={<RemoteControl channel={inputRoute.current} videoRef={videoRef}
                   pictureFit={pictureFit} pictureRotation={pictureRotation} touchMode={remoteTouchMode}
+                  readStickPositions={readStickPositions} onStickPositionChange={(side, position) => {
+                    saveRoomPreferences({ stickPositions: { ...readStickPositions(), [side]: position } });
+                  }}
                   available={presentation.overlay === "none" && presentation.hasCurrentFrame} />}
               settings={{ pictureFit, pictureRotation, setPictureRotation: rotation => {
                 setPictureRotation(rotation); saveRoomPreferences({ pictureRotation: rotation });
               }, setPictureFit: fit => {
                 setPictureFit(fit); saveRoomPreferences({ pictureFit: fit });
               },
+                buffering: { target: screenBufferTargetMs, status: screenBufferStatus, onChange: changeScreenBuffer },
                 remoteTouch: inputRoute.current ? {
                   mode: remoteTouchMode,
                   onChange: mode => { setRemoteTouchMode(mode); saveRoomPreferences({ remoteTouchMode: mode }); },
@@ -2382,6 +2418,7 @@ export function ViewerPage({
                 comic={viewerStatus.activity.comic}
                 tone={viewerStatus.activity.tone}
                 message={stageMessage}
+                viewerStage={presentation.stage}
                 progress={connectionProgress}
               />
             )}
@@ -2408,6 +2445,7 @@ export function ViewerPage({
                   comic={viewerStatus.activity.comic}
                   tone={viewerStatus.activity.tone}
                   message={stageMessage}
+                  viewerStage={presentation.stage}
                   progress={connectionProgress}
                   waiting={viewerStatus.overlay?.waiting}
                 />

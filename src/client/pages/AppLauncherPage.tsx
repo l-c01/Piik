@@ -14,11 +14,14 @@ import { Glyph } from "../ui/icons";
 import { currentThemePreference, subscribeTheme } from "../ui/theme";
 import { clientLaunchURL, type ClientLaunchPresentation } from "../lib/session";
 import type { AppReleaseIdentity } from "../lib/release-update";
+import { useGuideLink } from "../lib/use-project-link";
 import { useReleaseUpdate } from "../lib/use-release-update";
 
 const launcherStateSchema = z.object({
   sites: z.array(z.string()),
   startupSite: z.string(),
+  ownedSites: z.array(z.string()).default([]),
+  startupMode: z.enum(["local", "link", ""]).nullish(),
   localAccessPassword: z.string(),
   defaultMode: z.enum(["local", "link"]),
   modes: z.array(z.enum(["local", "link"])).default(["local", "link"]),
@@ -49,6 +52,8 @@ export function AppLauncherPage() {
   const [modes, setModes] = useState<readonly AppMode[]>(["local", "link"]);
   const [sites, setSites] = useState<string[]>([]);
   const [startupSite, setStartupSite] = useState("");
+  const [ownedSites, setOwnedSites] = useState<string[]>([]);
+  const [startupMode, setStartupMode] = useState<AppMode | undefined>();
   const [openOnApproval, setOpenOnApproval] = useState(false);
   const [localAccessPassword, setLocalAccessPassword] = useState("");
   const [error, setError] = useState<{ kind: "load" | "launch"; reason?: string; detail?: string } | null>(null);
@@ -67,7 +72,8 @@ export function AppLauncherPage() {
   const [siteError, setSiteError] = useState<string>();
   const [siteEntry, setSiteEntry] = useState({ origin: "", confirming: false });
   // Background reads cannot replace a newer command's result or optimistic state.
-  const stateChanges = useRef({ revision: 0, pending: 0 });
+  const stateRead = useRef<AbortController | null>(null);
+  const pendingStateChanges = useRef(0);
   const externalSite = new URLSearchParams(window.location.search).get("site");
   const manualSite = externalSite === null && siteEntry.confirming;
   const requestedSite = externalSite ?? (manualSite ? siteEntry.origin : null);
@@ -78,7 +84,7 @@ export function AppLauncherPage() {
     } catch { return false; }
   })();
   const approvalCurrent = validSite && sites.includes(requestedSite);
-  const openSiteOnStart = Boolean(approvalCurrent && startupSite === requestedSite);
+  const openSiteOnStart = Boolean(approvalCurrent && (startupSite === requestedSite || startupMode && ownedSites.includes(requestedSite)));
 
   useEffect(() => {
     // The App's saved exact origin owns permission, including repeat connections.
@@ -89,73 +95,85 @@ export function AppLauncherPage() {
   }, [manualSite, approvalCurrent, requestedSite, siteBusy, siteError]);
 
   useEffect(() => {
-    let current = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let restoredSettings = false;
-    let reading = false;
+    let pollingStartup = false;
+    let enterOnReady = new URLSearchParams(window.location.search).get("start") === "1";
     const readState = () => {
-      if (reading || !current) return;
+      if (stateRead.current && !stateRead.current.signal.aborted) return;
       clearTimeout(timer);
-      if (stateChanges.current.pending) {
+      if (pendingStateChanges.current) {
         timer = setTimeout(readState, 750);
         return;
       }
-      reading = true;
-      const revision = stateChanges.current.revision;
-      const fresh = () => current && revision === stateChanges.current.revision && !stateChanges.current.pending;
-      void fetch("/api/client-launcher", { cache: "no-store" })
+      const read = stateRead.current = new AbortController();
+      void fetch("/api/client-launcher", { cache: "no-store", signal: read.signal })
       .then(async (response) => {
         if (!response.ok) throw new Error();
         return launcherStateSchema.parse(await response.json());
       })
       .then((state) => {
-        if (!fresh()) return;
+        if (read.signal.aborted) return;
         if (!restoredSettings) {
           setMode(state.defaultMode);
           setModes(state.modes);
           setLocalAccessPassword(state.localAccessPassword);
           setLan(state.lan);
+          if (state.startupMode && state.modes.includes(state.startupMode)) setMode(state.startupMode);
           restoredSettings = true;
         }
         setVersion(state.version === "development" && /^[a-f0-9]{40}$/i.test(state.revision)
           ? `${state.version} (${state.revision.slice(0, 7)})` : state.version);
         setControlPort(state.controlPort);
         setTarget(state.target);
-        setStarting(state.starting === true);
+        pollingStartup = state.starting === true;
+        setStarting(pollingStartup);
         setSites(state.sites);
         setStartupSite(state.startupSite);
+        setStartupMode(state.startupMode || undefined);
+        setOwnedSites(state.ownedSites);
         setAppDebug(state.debug);
         setDebug(state.debug === true);
         setError(previous => state.detail ? { kind: "launch", reason: state.reason, detail: state.detail }
-          : previous?.kind === "load" ? null : previous);
+          : state.target || previous?.kind === "load" ? null : previous);
         setLoading(false);
-        if (state.starting) timer = setTimeout(() => void readState(), 750);
+        if (enterOnReady && (state.target || state.detail)) {
+          enterOnReady = false;
+          if (state.target) window.location.replace(launchURL(state.target, { debug: state.debug === true, controlPort: state.controlPort }));
+        }
+        if (pollingStartup) timer = setTimeout(readState, 750);
         setBuild({ version: state.version, revision: state.revision, packageTarget: state.packageTarget });
       })
       .catch(() => {
-        if (!fresh()) return;
+        if (read.signal.aborted) return;
+        if (pollingStartup) timer = setTimeout(readState, 750);
         setError({ kind: "load" });
         setStarting(false);
         setLoading(false);
       }).finally(() => {
-        reading = false;
-        if (current && !fresh()) timer = setTimeout(readState, 750);
+        if (stateRead.current !== read) return;
+        stateRead.current = null;
+        if (read.signal.aborted) {
+          clearTimeout(timer);
+          timer = setTimeout(readState, 750);
+        }
       });
     };
     void readState();
     const refresh = () => { void readState(); };
     window.addEventListener("focus", refresh);
     return () => {
-      current = false;
+      stateRead.current?.abort();
+      stateRead.current = null;
       clearTimeout(timer);
       window.removeEventListener("focus", refresh);
     };
   }, [reload]);
 
   function beginStateChange(): () => void {
-    stateChanges.current.revision++;
-    stateChanges.current.pending++;
-    return () => { stateChanges.current.pending--; };
+    pendingStateChanges.current++;
+    stateRead.current?.abort();
+    return () => { pendingStateChanges.current--; };
   }
 
   async function enableDebug(): Promise<void> {
@@ -174,7 +192,7 @@ export function AppLauncherPage() {
     finally { finish(); setDebugBusy(false); }
   }
 
-  function launchURL(target: string): string {
+  function launchURL(target: string, settings = { debug: debug, controlPort }): string {
     const theme = currentThemePreference();
     const presentation: ClientLaunchPresentation = {
       lang, vis, theme,
@@ -183,7 +201,7 @@ export function AppLauncherPage() {
         ...(theme !== null ? ["theme" as const] : []),
       ],
     };
-    return clientLaunchURL(target, presentation, debug, controlPort);
+    return clientLaunchURL(target, presentation, settings.debug, settings.controlPort);
   }
 
   async function launch(event: FormEvent<HTMLFormElement>): Promise<void> {
@@ -237,10 +255,12 @@ export function AppLauncherPage() {
         body: JSON.stringify({ site: nextSite, ...(setting === "site" ? { allowed } : {}) }),
         signal: controller.signal,
       });
-      const result = launcherStateSchema.pick({ sites: true, startupSite: true }).safeParse(await response.json().catch(() => null));
+      const result = launcherStateSchema.pick({ sites: true, startupSite: true, startupMode: true, ownedSites: true }).safeParse(await response.json().catch(() => null));
       if (result.success) {
         setSites(result.data.sites);
         setStartupSite(result.data.startupSite);
+        setStartupMode(result.data.startupMode || undefined);
+        setOwnedSites(result.data.ownedSites);
       }
       if (response.status === 409 && result.success) {
         setSiteError(t("client.connect.changed"));
@@ -263,6 +283,8 @@ export function AppLauncherPage() {
     }
   }
 
+  const invitationTimedOut = error?.kind === "launch" && error.reason === "tunnel-timeout";
+  const publicAddressGuide = useGuideLink(lang, "frp", invitationTimedOut);
   const errorKey = `client.launch.failure.${error?.reason}`;
   return (
     <div className="lr-app">
@@ -339,9 +361,13 @@ export function AppLauncherPage() {
         ) : (
           <LauncherForm
             roomError={error?.kind === "launch" ? <>
-              <Pill icon="alert" tone="bad" label={t("client.launch.error")} alert comic="signal-failed" />
+              <Pill icon="alert" tone="bad" label={t(invitationTimedOut ? "client.launch.invitationTimeout" : "client.launch.error")} alert comic="signal-failed" />
               {isCopyKey(errorKey) && <p className={vis ? "visually-hidden" : "lr-client-launch-status"}>{t(errorKey)}</p>}
-              <p className={vis ? "visually-hidden" : "lr-client-launch-status"}>{t("client.launch.retryHint")}</p>
+              {invitationTimedOut
+                ? <a className="lr-btn is-dense" href={publicAddressGuide} target="_blank" rel="noopener noreferrer">
+                  {t("client.launch.publicAddressGuide")}<Glyph name="arrowRight" size={16} />
+                </a>
+                : <p className={vis ? "visually-hidden" : "lr-client-launch-status"}>{t("client.launch.retryHint")}</p>}
               {error.detail && <details className="lr-client-launch-technical">
                 <summary>{t("client.launch.errorDetails")}</summary>
                 <p className="lr-client-launch-detail">{error.detail}</p>
@@ -356,7 +382,9 @@ export function AppLauncherPage() {
               setSiteError(undefined);
             }}
             startupSite={startupSite}
-            onToggleStartupSite={site => void changeSite(startupSite === site ? "" : site, "startup-site")}
+            ownedStartup={startupMode}
+            ownedSites={ownedSites}
+            onToggleStartupSite={site => void changeSite(startupSite === site || startupMode && ownedSites.includes(site) ? "" : site, "startup-site")}
             localAccessPassword={localAccessPassword}
             onModeChange={setMode}
             onRemoveSite={site => void changeSite(site, "site", false, false)}

@@ -59,8 +59,10 @@ type Options struct {
 	Debug          bool
 	LogDir         string
 	CaptureProcess string
+	PublicOrigin   string
 	TunnelProcess  string
 	Ready          func(string)
+	localReady     func(string, string)
 	console        *console
 	logger         *slog.Logger
 }
@@ -72,10 +74,14 @@ func Run(ctx context.Context, options Options) (returnedErr error) {
 	var recorder *diagnostics.Recorder
 	var diagnosticsMu sync.Mutex
 	var restoreLogger func()
+	var recordNative func()
 	defer func() {
 		cancel()
 		diagnosticsMu.Lock()
 		defer diagnosticsMu.Unlock()
+		if recordNative != nil {
+			recordNative()
+		}
 		returnedErr = finishRun(options.console, recorder, restoreLogger, returnedErr)
 	}()
 	enableDiagnostics := func() error {
@@ -140,15 +146,55 @@ func Run(ctx context.Context, options Options) (returnedErr error) {
 			return errors.Join(failure.Configuration, fmt.Errorf("Piik App configuration is unavailable: %w", err))
 		}
 	}
-	nativeMedia := discoverNativeMedia(ctx, options.CaptureProcess)
-	input, inputErr := remoteinput.New(ctx, nativeMedia.capture.RemoteInput)
-	if inputErr != nil {
-		slog.Warn("Remote control is unavailable", "reason", inputErr)
+	var nativeMedia nativeRuntime
+	var input *remoteinput.Manager
+	nativeReady := make(chan struct{})
+	go func() {
+		defer close(nativeReady)
+		nativeMedia = discoverNativeMedia(ctx, options.CaptureProcess)
+		if ctx.Err() != nil {
+			return
+		}
+		var inputErr error
+		input, inputErr = remoteinput.New(ctx, nativeMedia.capture.RemoteInput)
+		if inputErr != nil {
+			slog.Warn("Remote control is unavailable", "reason", inputErr)
+		}
+		nativeMedia.capabilities.RemoteInput = input != nil
+		nativeMedia.capabilities.RemoteCoPlay = input != nil
+		nativeMedia.capabilities.RemoteStopShortcut = input.SupportsStopShortcut()
+		slog.Debug("piik-client", "event", "native-capabilities",
+			"video", nativeMedia.capabilities.Video, "processAudio", nativeMedia.capabilities.ProcessAudio,
+			"systemAudio", nativeMedia.capabilities.SystemAudio, "hardwareH264", nativeMedia.capabilities.HardwareH264,
+			"softwareVP8", nativeMedia.capabilities.SoftwareVP8, diagnostics.Error(nativeMedia.discoveryErr))
+	}()
+	defer func() {
+		cancel()
+		<-nativeReady
+		input.Close()
+	}()
+	waitNative := func(wait context.Context) bool {
+		select {
+		case <-nativeReady:
+			return ctx.Err() == nil && wait.Err() == nil
+		case <-ctx.Done():
+			return false
+		case <-wait.Done():
+			return false
+		}
 	}
-	defer input.Close()
-	nativeMedia.capabilities.RemoteInput = input != nil
-	nativeMedia.capabilities.RemoteCoPlay = input != nil
-	nativeMedia.capabilities.RemoteStopShortcut = input.SupportsStopShortcut()
+	recordNative = func() {
+		if recorder == nil {
+			return
+		}
+		select {
+		case <-nativeReady:
+			recorder.Context("capture", nativeMedia.capture)
+			recorder.Binary("captureExecutable", nativeMedia.captureProcess)
+			recorder.Context("remoteInput", input.Diagnostics())
+		default:
+		}
+	}
 	recordContext := func(selected Options, config appconfig.Config) {
 		if recorder == nil {
 			return
@@ -156,17 +202,12 @@ func Run(ctx context.Context, options Options) (returnedErr error) {
 		recorder.Context("configuration", map[string]any{"siteConfigured": config.Site != "", "local": selected.Local,
 			"link": selected.Link, "port": selected.Port, "lanAddress": selected.LANAddress,
 			"localAccessProtected": config.LocalAccessPassword != ""})
-		recorder.Context("capture", nativeMedia.capture)
-		recorder.Binary("captureExecutable", nativeMedia.captureProcess)
 		options.console.send(consoleDebug{logPath: recorder.LogPath(), export: func() (string, error) {
-			snapshot := input.Diagnostics()
-			recorder.Context("remoteInput", snapshot)
+			diagnosticsMu.Lock()
+			defer diagnosticsMu.Unlock()
+			recordNative()
 			return recorder.Export()
 		}})
-		slog.Debug("piik-client", "event", "native-capabilities",
-			"video", nativeMedia.capabilities.Video, "processAudio", nativeMedia.capabilities.ProcessAudio,
-			"systemAudio", nativeMedia.capabilities.SystemAudio, "hardwareH264", nativeMedia.capabilities.HardwareH264,
-			"softwareVP8", nativeMedia.capabilities.SoftwareVP8, diagnostics.Error(nativeMedia.discoveryErr))
 	}
 	recordContext(options, config)
 	qualityPreference, preferenceErr := appconfig.LoadQualityPreference(configPath)
@@ -174,9 +215,13 @@ func Run(ctx context.Context, options Options) (returnedErr error) {
 		slog.Debug("piik-client", "event", "quality-preference-load-failed", diagnostics.Error(preferenceErr))
 	}
 	control, err := loopback.Start(ctx, loopback.Options{
-		AllowedOrigins:    allowedOrigins(config.ApprovedSites(), options.Port),
-		NativeMedia:       nativeMedia.capabilities,
-		NewControl:        nativeMedia.controlFactory(input),
+		AllowedOrigins: allowedOrigins(config.ApprovedSites(), options.Port),
+		NativeReady: func(wait context.Context) (loopback.NativeMediaCapabilities, func() loopback.ControlSession, bool) {
+			if !waitNative(wait) {
+				return loopback.NativeMediaCapabilities{}, nil, false
+			}
+			return nativeMedia.capabilities, nativeMedia.controlFactory(input), true
+		},
 		Presentation:      options.console.setLanguage,
 		QualityPreference: qualityPreference,
 	})
@@ -274,7 +319,7 @@ func runLauncher(
 		launcher.Options{
 			DefaultMode: mode,
 			StartupSite: startupSite,
-			SaveStartupSite: func(site string) error {
+			SaveStartupSite: func(site launcher.StartupIntent) error {
 				return launcher.SaveStartupSite(configPath, site)
 			},
 			Sites: config.ApprovedSites(), Version: buildinfo.Version(), Revision: buildinfo.Revision,
@@ -324,15 +369,18 @@ func runLauncher(
 	if err != nil {
 		return errors.Join(failure.NativeControl, err)
 	}
-	if !automatic && startupSite == "" {
+	if !automatic && (startupSite.Site == "" || startupSite.Owned != nil) {
+		if startupSite.Owned != nil {
+			launch.Begin()
+		}
 		options.console.show(consoleView{state: "setup", entry: launch.URL()})
-		options.console.openBrowser(launch.URL())
+		options.console.openBrowser(launch.EntryURL())
 	} else if initialConfig.Site != "" && !options.Local && !options.Link {
 		// A starred Site changes only the opening page. --site also remains an
 		// explicit approval shortcut; the launcher can start a Local room later.
 		site := initialConfig.Site
 		if !automatic {
-			site = startupSite
+			site = startupSite.Site
 		}
 		openSite(site, options, control.Endpoint().Port)
 	}
@@ -365,13 +413,14 @@ func runLauncher(
 		if !directRoom {
 			options.DisableBrowser = true
 		}
-		ready := make(chan string, 1)
+		type localResult struct{ target, invitation string }
+		ready := make(chan localResult, 1)
 		onReady := options.Ready
-		options.Ready = func(target string) {
+		options.localReady = func(target, invitation string) {
 			if onReady != nil {
 				onReady(target)
 			}
-			ready <- target
+			ready <- localResult{target, invitation}
 		}
 		runtimeContext, cancelRuntime := context.WithCancel(ctx)
 		runtimeDone := make(chan struct{})
@@ -383,7 +432,7 @@ func runLauncher(
 		var exitErr error
 		select {
 		case target := <-ready:
-			launch.SetResult(target, nil)
+			launch.SetReady(target.target, target.invitation, selection)
 			select {
 			case <-runtimeDone:
 			case exitErr = <-launch.Done():
@@ -398,9 +447,14 @@ func runLauncher(
 		return errors.Join(exitErr, runtimeErr)
 	}
 	var roomErr error
+	startupOwned := startupSite.Owned
 	for {
 		var selection launcher.Selection
-		if directRoom {
+		if !automatic && startupOwned != nil {
+			selection = launcher.Selection{Mode: startupOwned.Mode, LANAddress: startupOwned.LANAddress, LocalAccessPassword: initialConfig.LocalAccessPassword}
+			startupOwned = nil
+			launch.Begin()
+		} else if directRoom {
 			selection = launcher.Selection{Mode: launcher.ModeLocal, LocalAccessPassword: initialConfig.LocalAccessPassword}
 			if initialOptions.Link {
 				selection.Mode = launcher.ModeLink
@@ -446,6 +500,9 @@ func applyMode(config appconfig.Config, options Options) (appconfig.Config, erro
 }
 
 func validateMode(options Options) error {
+	if options.PublicOrigin != "" && !options.Link {
+		return errors.New("--public-origin requires --link")
+	}
 	if options.Link && (options.SiteSet || options.Local) {
 		return errors.New("--link is a self-contained Local mode")
 	}
@@ -514,7 +571,7 @@ func runLocal(ctx context.Context, options Options, config appconfig.Config,
 	slog.Debug("piik-client", "event", "mode", "mode", view.mode)
 	options.console.show(view)
 	bindAddress := net.IPv4zero
-	if !options.Link {
+	if !options.Link || options.PublicOrigin != "" {
 		bindAddress = net.IPv4(127, 0, 0, 1)
 	}
 	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: bindAddress, Port: options.Port})
@@ -551,8 +608,8 @@ func runLocal(ctx context.Context, options Options, config appconfig.Config,
 		view.certificate = tlsconfig.Fingerprint(configuration)
 	}
 	var tunnel *publictunnel.Process
-	publicOrigin := ""
-	if options.Link {
+	publicOrigin := options.PublicOrigin
+	if options.Link && publicOrigin == "" {
 		tunnel, err = publictunnel.Start(
 			ctx,
 			tunnelExecutable(options.TunnelProcess),
@@ -628,15 +685,14 @@ func runLocal(ctx context.Context, options Options, config appconfig.Config,
 		config.LocalAccessPassword,
 		control.Endpoint().Port,
 	)
-	view.state, view.entry, view.invite = "ready", launchURL, publicOrigin
-	if view.invite == "" {
-		view.invite = serverconfig.Origin(localConfig.PublicBaseURL)
-	}
+	view.state, view.entry, view.invite = "ready", launchURL, serverconfig.Origin(localConfig.PublicBaseURL)
 	options.console.show(view)
 	if !options.DisableBrowser {
 		options.console.openBrowser(launchURL)
 	}
-	if options.Ready != nil {
+	if options.localReady != nil {
+		options.localReady(launchURL, view.invite)
+	} else if options.Ready != nil {
 		options.Ready(launchURL)
 	}
 	var tunnelDone <-chan struct{}
@@ -709,6 +765,7 @@ func discoverNativeMedia(ctx context.Context, configuredPath string) nativeRunti
 			ReceiverReuse:                true,
 			MaxRelayChildren:             mediaedge.MaxRelayChildren,
 			Video:                        summary.Video,
+			CaptureCursorControl:         summary.CaptureCursorControl,
 			CaptureBorderControl:         summary.CaptureBorderControl,
 			Microphone:                   summary.Microphone,
 			ShareVolume:                  true,
