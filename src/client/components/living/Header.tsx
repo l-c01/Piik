@@ -1,18 +1,18 @@
-// App header: brand mark, LED connection state, language selection and theme.
-import { useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
-import { createPortal } from "react-dom";
-import { browserDebugEnabled, debugError, downloadBrowserDebug, withBrowserDebug } from "../../lib/debug";
+// App header: brand mark, connection state, and help.
+import { useCallback, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { withBrowserDebug } from "../../lib/debug";
 import { BrandMark } from "./BrandMark";
 import { Tooltip } from "./Tooltip";
 import type { ComicKind } from "./Comic";
 import { useCopy } from "../../ui/copy";
-import { LanguageControl } from "./LanguageControl";
-import { applyTheme, currentTheme, subscribeTheme } from "../../ui/theme";
+import { navigateMenu } from "../../ui/menu-navigation";
 import { Glyph } from "../../ui/icons";
-import { AppConnectionButton } from "./AppConnectionButton";
 import { useAnchoredPopover } from "./use-anchored-popover";
-import { useGuideLink } from "../../lib/use-project-link";
-import { Btn } from "./primitives";
+import { diagnosisGuide } from "../../ui/diagnosis";
+import { webRelease, webVersion } from "../../lib/release-update";
+import { tunnelLinks } from "../../lib/tunnel-links";
+import { Btn, Notice } from "./primitives";
+import { ReportProblemButton } from "./ReportProblem";
 
 export type LedState = "live" | "busy" | "warn" | "bad" | "off";
 
@@ -25,8 +25,6 @@ export function LedStrip({
   label: string;
   comic: ComicKind;
 }) {
-  const { vis } = useCopy();
-  const tone = state === "busy" ? "warn" : state;
   const strip = (
     <button
       type="button"
@@ -35,191 +33,134 @@ export function LedStrip({
       aria-label={label}
     >
       <span className="lr-connection-dots" aria-hidden="true"><i /><i /><i /></span>
-      {vis ? null : <span className="lr-leds-label">{label}</span>}
+      <span className="lr-leds-label">{label}</span>
     </button>
   );
   return (
-    <span role="status">
-      <Tooltip toggleOnClick kind={comic} tone={tone} motion={state === "busy" || state === "warn" ? "progress" : "still"} text={vis ? undefined : label} place="below" align="start">
+    <Notice tone={state}>
+      <Tooltip toggleOnClick kind={comic} tone={state} motion={state === "busy" || state === "warn" ? "progress" : "still"} text={label} place="below" align="start">
         {strip}
       </Tooltip>
-    </span>
+    </Notice>
   );
 }
 
-/** Shared explicit opt-in/export action; starting diagnostics reloads the page. */
-export function BrowserDiagnosticsButton({ quiet, size }: Pick<ComponentProps<typeof Btn>, "quiet" | "size"> = {}) {
-  const { vis, t } = useCopy();
-  const [debugExport, setDebugExport] = useState<"idle" | "busy" | "failed">("idle");
-  const title = !browserDebugEnabled ? "debug.startHint" :
-    debugExport === "failed" ? "debug.exportFailed" : "debug.exportHint";
-  const debugTitle = t(title);
-  const debugButton = (
-    <Btn
-      size={size} quiet={quiet} tone={browserDebugEnabled ? "on" : undefined}
-      title={title} disabled={debugExport === "busy"} busy={debugExport === "busy"}
-      icon={!browserDebugEnabled ? "cpu" : debugExport === "failed" ? "alert" : "arrowDown"}
-      cap={!browserDebugEnabled ? "debug.start" : debugExport === "failed" ? "common.retry" : "debug.export"}
-      onClick={() => {
-        if (!browserDebugEnabled) {
-          // Start collection before connection owners attach their observers.
-          // Preserve the current route, access parameters and invitation fragment.
-          if (!window.confirm(t("debug.startConfirm"))) return;
-          window.location.assign(withBrowserDebug(window.location.href, true));
-          return;
-        }
-        setDebugExport("busy");
-        void downloadBrowserDebug().then(() => setDebugExport("idle")).catch((error) => {
-          debugError("export", "collector-failed", error, { collector: "download" });
-          setDebugExport("failed");
-        });
-      }} />
-  );
-  return <Tooltip kind={!browserDebugEnabled ? "debug-start" : debugExport === "failed" ? "debug-export-failed" : "hint-debug-export"}
-    tone={debugExport === "failed" ? "bad" : debugExport === "busy" ? "busy" : "off"}
-    motion={debugExport === "failed" ? "still" : debugExport === "busy" ? "progress" : "demo"}
-    text={vis ? undefined : debugTitle} place="below" align="end">{debugButton}</Tooltip>;
+function WebVersion({ onClick }: { onClick(): void }) {
+  return webRelease ? <a href={webRelease} onClick={onClick} target="_blank" rel="noopener noreferrer"
+    aria-label={`Piik Web ${webVersion}`}>{webVersion}</a> : <span>{webVersion}</span>;
 }
 
-const webVersion = import.meta.env.VITE_PIIK_VERSION ?? "development";
-const webRelease = /^v\d+\.\d+\.\d+$/.test(webVersion)
-  ? `https://github.com/TNTcraftHIM/Piik/releases/tag/${webVersion}` : null;
-
-function BrowserHelpContent({ active, diagnosticControl }: { active: boolean; diagnosticControl?: React.ReactNode }) {
-  const { lang, vis, t } = useCopy();
-  const guide = useGuideLink(lang, "troubleshooting", active);
-  return <div className={`lr-help-content${vis ? " is-visual" : ""}`}>
-    <header><strong>Piik Web</strong>
-      {webRelease ? <a href={webRelease} target="_blank" rel="noopener noreferrer"
-        aria-label={`Piik Web ${webVersion}`}>{webVersion}</a> : <span>{webVersion}</span>}
-    </header>
-    <nav aria-label={t("help.title")}>
-      {active && <>
-        <Tooltip kind="hint-help" text={vis ? undefined : t("shareHelp.guide")} place="below" align="end">
-          <a className="lr-btn is-compact is-quiet" href={guide} target="_blank" rel="noopener noreferrer" aria-label={t("shareHelp.guide")}>
-            <Glyph name="book" size={16} />{!vis && <span className="lr-cap">{t("help.troubleshooting")}</span>}
-          </a>
-        </Tooltip>
-        {diagnosticControl === undefined ? <BrowserDiagnosticsButton size="compact" quiet /> : diagnosticControl}
-      </>}
-    </nav>
-  </div>;
-}
-
-function BrowserHelpMenu({ diagnosticControl }: { diagnosticControl?: React.ReactNode }) {
-  const { vis, t } = useCopy();
+export function HeaderControls({ diagnostics = true, appControl, helpIdentity, previewControls }: {
+  helpIdentity?: ReactNode;
+  /** Design previews leave out reporting: they have nothing to report. */
+  diagnostics?: boolean;
+  appControl?: ReactNode;
+  previewControls?: ReactNode;
+} = {}) {
+  const { lang, t } = useCopy();
   const id = useId();
-  const trigger = useRef<HTMLButtonElement>(null);
+  const trigger = useRef<HTMLSpanElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
-  useAnchoredPopover(trigger, panel);
-  return <>
-    <Tooltip kind="hint-help" text={vis ? undefined : t("help.hint")} disabled={open} place="below" align="end">
-      <button ref={trigger} type="button" className="lr-btn is-compact is-quiet"
-        popoverTarget={id} aria-haspopup="dialog" aria-expanded={open} aria-label={t("help.title")}>
-        <Glyph name="help" />
-      </button>
-    </Tooltip>
-    {createPortal(<div ref={panel} id={id} popover="auto" role="dialog" aria-label={t("help.title")}
-      className="lr-anchored-card lr-help-menu" onToggle={event => {
-        if (event.target === event.currentTarget) setOpen(event.newState === "open");
+  const returnFocus = useCallback(() => trigger.current?.querySelector("button"), []);
+  const attach = useAnchoredPopover(trigger, panel, { returnFocus });
+  const focusMenu = (last = false) => {
+    const items = panel.current?.querySelectorAll<HTMLElement>('[role="menuitem"]');
+    (last ? items?.item(items.length - 1) : items?.item(0))?.focus();
+  };
+  const dismiss = () => { panel.current?.hidePopover(); returnFocus()?.focus({ preventScroll: true }); };
+  // The rows above take focus by arrow keys, so Shift+Tab from the footer's first link returns to the last row.
+  const backIntoMenu = (event: KeyboardEvent) => {
+    if (event.key === "Tab" && event.shiftKey) { event.preventDefault(); focusMenu(true); }
+  };
+  const [tunnel] = useState(tunnelLinks);
+  const guide = diagnosisGuide("troubleshooting", lang);
+  const website = "https://piik.tv";
+  // A page this menu links already is not repeated among the operator's.
+  const operatorLinks = tunnel.links.filter(link => link.url.href !== guide && link.url.href !== website + "/");
+  const menuLink = (href: string, label: string, icon: "book" | "globe", key?: number) =>
+    <a key={key} role="menuitem" tabIndex={-1} className="lr-choice-menu-item" href={href}
+      target="_blank" rel="noopener noreferrer" onClick={dismiss}
+      onKeyDown={event => {
+        if (event.key === " ") { event.preventDefault(); event.currentTarget.click(); }
       }}>
-      <BrowserHelpContent active={open} diagnosticControl={diagnosticControl} />
-    </div>, document.body)}
-  </>;
-}
-
-export function HeaderControls({ diagnosticControl, appControl }: { diagnosticControl?: React.ReactNode; appControl?: React.ReactNode } = {}) {
-  const { vis, t } = useCopy();
-  const controls = useRef<HTMLDivElement>(null), trigger = useRef<HTMLSpanElement>(null), options = useRef<HTMLDivElement>(null);
-  const focusInline = useRef(false);
-  const id = useId();
-  const [compact, setCompact] = useState(false), [open, setOpen] = useState(false);
-  useAnchoredPopover(trigger, options, { enabled: compact });
-  useLayoutEffect(() => {
-    const header = controls.current?.closest(".lr-top") ?? controls.current;
-    if (!header) return;
-    const resize = () => {
-      const narrow = header.clientWidth <= 600;
-      if (!narrow && options.current?.hasAttribute("popover")) {
-        const focused = header.ownerDocument.activeElement;
-        focusInline.current = options.current.contains(focused) || Boolean(trigger.current?.contains(focused));
-        if (options.current.matches(":popover-open")) options.current.hidePopover();
+      <Glyph name={icon} size={16} /><span>{label}</span><span aria-hidden="true">↗</span>
+    </a>;
+  return <div className="lr-top-right lr-header-controls">
+    {appControl}{previewControls}
+    <span ref={trigger} className="lr-header-more" onKeyDown={event => {
+      if (event.key === "ArrowDown") { event.preventDefault(); returnFocus()?.click(); }
+    }}>
+      <Btn icon="more" title="header.more" textTooltip size="compact" quiet hasPopup="menu"
+        popoverTarget={id} controls={`${id}-menu`} expanded={open} />
+    </span>
+    <div ref={attach} id={id} popover="auto" className="lr-menu lr-more-menu" onToggle={event => {
+      if (event.target !== event.currentTarget) return;
+      setOpen(event.newState === "open");
+      if (event.newState === "open") focusMenu();
+    }} onBlur={event => {
+      if (!event.currentTarget.contains(event.relatedTarget) && !trigger.current?.contains(event.relatedTarget)) {
+        event.currentTarget.hidePopover();
       }
-      if (!narrow) options.current?.removeAttribute("style");
-      setCompact(narrow);
-    };
-    const observer = new ResizeObserver(resize);
-    observer.observe(header); resize();
-    return () => observer.disconnect();
-  }, []);
-  useLayoutEffect(() => {
-    if (!compact && focusInline.current) {
-      focusInline.current = false;
-      (options.current?.querySelector<HTMLElement>('[aria-pressed="true"]') ?? options.current?.querySelector<HTMLElement>("button, a"))?.focus();
-    }
-  }, [compact]);
-  const theme = useSyncExternalStore(subscribeTheme, currentTheme);
-  const themeTitle = t(theme === "dark" ? "theme.light" : "theme.dark");
-  const themeButton = (
-    <button
-      type="button"
-      className="lr-btn is-compact lr-theme-toggle"
-      aria-label={themeTitle}
-      onClick={(event) => {
-        // Pointer activation must not pin the hint open; keyboard keeps focus.
-        if (event.detail !== 0) event.currentTarget.blur();
-        applyTheme(theme === "dark" ? "light" : "dark");
-      }}
-    >
-      <Glyph name={theme === "dark" ? "sun" : "moon"} size={16} draw="theme-toggle" />
-      {vis ? null : (
-        <span className="lr-cap">
-          {t(theme === "dark" ? "theme.light.short" : "theme.dark.short")}
-        </span>
-      )}
-    </button>
-  );
-  return (
-    <div ref={controls} className={`lr-top-right lr-header-controls${compact ? " is-overflow" : ""}`}>
-      {appControl}
-      {compact && <span ref={trigger} className="lr-header-more">
-        <Btn icon="sliders" title="header.more" hint="hint-advanced" size="compact" popoverTarget={id} controls={id} expanded={open} />
-      </span>}
-      <div ref={options} id={id} popover={compact ? "auto" : undefined} role={compact ? "dialog" : undefined}
-        aria-label={compact ? t("header.more") : undefined}
-        className={`lr-header-options${compact ? " lr-anchored-card" : ""}`} onToggle={event => {
-          if (event.target === event.currentTarget) setOpen(event.newState === "open");
-        }}>
-        <div className="lr-header-settings">
-          <LanguageControl />
-          <Tooltip kind={theme === "dark" ? "hint-theme-light" : "hint-theme-dark"} text={vis ? undefined : themeTitle} place="below" align="end">
-            {themeButton}
-          </Tooltip>
-        </div>
-        {compact ? <BrowserHelpContent active={open} diagnosticControl={diagnosticControl} /> : <BrowserHelpMenu diagnosticControl={diagnosticControl} />}
+    }}>
+      <div id={`${id}-menu`} role="menu" aria-label={t("header.more")} onKeyDown={event => {
+        if (event.key === "Tab" && event.shiftKey) dismiss();
+        else navigateMenu(event);
+      }}>
+        {menuLink(guide, t("help.troubleshooting"), "book")}
+        {diagnostics && <ReportProblemButton renderTrigger={openReport =>
+          <button type="button" role="menuitem" tabIndex={-1} aria-haspopup="dialog" className="lr-choice-menu-item"
+            aria-describedby={`${id}-report`} onClick={() => { dismiss(); openReport(); }}>
+            <Glyph name="bug" size={16} />
+            <span><span>{t("report.title")}</span><small className="lr-menu-description" id={`${id}-report`}>{t("report.description")}</small></span>
+          </button>} />}
+        {/* The tunnel's operator names its own pages. They follow Piik's own help as a group named by the tunnel
+            they come from, so that name heads only its pages. */}
+        {operatorLinks.length > 0 && <>
+          <div role="separator" className="lr-menu-separator" />
+          <div role="group" className="lr-menu-group" aria-labelledby={tunnel.domain && `${id}-tunnel`}>
+            {tunnel.domain && <span id={`${id}-tunnel`} className="lr-menu-group-label">{t("help.tunnelFrom", { domain: tunnel.domain })}</span>}
+            {operatorLinks.map((link, index) => menuLink(link.url.href, link.title, "globe", index))}
+          </div>
+        </>}
       </div>
+      <small className="lr-menu-footer">
+        <a href={website} target="_blank" rel="noopener noreferrer" onClick={dismiss}
+          onKeyDown={backIntoMenu}>{t("help.website")}</a>
+        <a href="https://github.com/TNTcraftHIM/Piik" target="_blank" rel="noopener noreferrer" onClick={dismiss}>GitHub</a>
+        <span>{helpIdentity ?? <>Piik Web <WebVersion onClick={dismiss} /></>}</span>
+      </small>
     </div>
-  );
+  </div>;
 }
 
 export function AppHeader({
   led,
+  appIdentity,
+  appVersion,
+  leadingControl,
+  previewControls,
   homeHref = "/",
-  diagnosticControl,
-  onAppConnected,
+  diagnostics,
+  appControl,
   atHome = false,
 }: {
   led?: React.ReactNode;
+  appIdentity?: React.ReactNode;
+  appVersion?: string;
+  leadingControl?: React.ReactNode;
+  previewControls?: React.ReactNode;
   homeHref?: string;
-  diagnosticControl?: React.ReactNode;
-  onAppConnected?: () => void;
+  diagnostics?: boolean;
+  appControl?: React.ReactNode;
   atHome?: boolean;
 }) {
   const { t } = useCopy();
   return (
     <header className="lr-top">
-      {homeHref !== "/client" && <a
+      {appIdentity && <span className="lr-top-app-identity">{appIdentity}</span>}
+      {leadingControl}
+      {homeHref !== "/app" && <a
         className="lr-brand"
         href={withBrowserDebug(homeHref)}
         aria-label={t("brand.home")}
@@ -230,8 +171,9 @@ export function AppHeader({
       </a>}
       <div className="lr-top-right">
         {led}
-        <HeaderControls diagnosticControl={diagnosticControl}
-          appControl={homeHref !== "/client" ? <AppConnectionButton onConnected={onAppConnected} /> : undefined} />
+        <HeaderControls helpIdentity={homeHref === "/app" ? <>Piik App {appVersion}</> : undefined}
+          previewControls={previewControls} diagnostics={diagnostics}
+          appControl={appControl} />
       </div>
     </header>
   );

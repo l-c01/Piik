@@ -1,156 +1,126 @@
-# Your first Piik room
+# Get started with Piik
 
 English · [简体中文](./getting-started.zh-CN.md) · [Documentation](./README.md)
 
-- [Watch a friend’s screen](#join-a-friends-room)
-- [Share from your browser](#share-your-screen-in-a-browser) or [share with Piik App](#share-with-piik-app)
+Open a friend's room in your browser, or share from a room of your own with Piik App. Here's how to get started.
 
 ## Join a friend's room
 
-1. Open the invitation link your friend sent in a browser on your phone or computer. You can watch without installing Piik App or creating an account.
-2. If Piik asks for a **Site passphrase** as soon as you open the link, ask your friend for the passphrase for that site. If the room shows **Enter room password**, select it, enter the password for that room and select **Join**. An invitation with **Skip passwords** takes you straight to the room.
-3. If you see a **Play** button on your friend’s picture, select it. Tap the picture or move your pointer over it for [playback controls](./sharing.md#playback-controls).
+1. Open your friend’s room link in your browser.
+2. If Piik asks for a room password, enter the password your friend gave you.
+3. When someone shares a picture, select **Watch** beside it. If the browser pauses playback, select **Play on this device**.
 
-If you received only a four-digit room code, ask your friend for their Piik site address. Open that address, enter the **Site passphrase** if prompted, then select **Join a room**. Enter the four digits and select the arrow. If the room requires a password, ask your friend for it. For an invitation-only room, ask for the full invitation link.
+Once you open a channel, choose a room from the list on the left. You can also select **Join a room** on the home page and paste an invitation link. If the field accepts room codes, you can enter a six-digit code for this channel. Then select **Enter room**.
 
-![Four room-code boxes and the arrow that submits the code.](../assets/guide/join-code.en.png#gh-light-mode-only)
-![Four room-code boxes and the arrow that submits the code.](../assets/guide/join-code.en.dark.png#gh-dark-mode-only)
+To open another channel, enter its address in the same field and select **Open channel**. You can omit `https://` from links and addresses. Piik asks before switching channels.
 
-![The Enter room password control opens a password field and a Join button.](../assets/guide/join-password.en.png#gh-light-mode-only)
-![The Enter room password control opens a password field and a Join button.](../assets/guide/join-password.en.dark.png#gh-dark-mode-only)
+If you haven’t chosen a layout, Piik opens in **Minimal**. The TV offers **Open room** or **Start sharing**. In **Full**, you can create your first room on the home page. **Last visited** keeps your last room even while it’s offline, as long as you still have access.
 
-[Get help joining or watching](./troubleshooting.md#common-problems).
+Select the TV at the top left and choose **Rooms** to return to the overview. In Piik App, choose **Return to launcher** to see the channel you just visited. Select the star beside a stable address (such as a fixed address from **Piik Tunnel** or your own domain) to save it. A new App profile also starts with an ordinary `Piik Demo` bookmark you can keep, rename or remove.
 
-<a id="use-piik-online"></a>
+If you use a temporary address from **Cloudflare Tunnel**, each new address is treated as a separate site by browsers. [Which records carry over?](../../cmd/piik-app/README.md#public-access)
 
-## Share your screen in a browser
-
-1. Open [demo.piik.tv](https://demo.piik.tv) in your browser. You can share without an account or download.
-2. Select **Start sharing**. Choose **Browser** to share a screen, window, or tab, or **Camera** to share your camera. Pick what you want viewers to see and enable audio if the picker offers it.
-3. When your picture appears, select **Copy** under **Admission** and send the invitation to your friends. If a friend is nearby, open the **QR code** beside the link for them to scan.
-4. Keep the sharing tab open while friends watch. Select **Stop sharing** when you’re done.
-
-For iPhone or iPad, see [screen sharing in Safari](./sharing.md#iphone-and-ipad-screen-sharing). If you can’t start sharing, see [sharing troubleshooting](./troubleshooting.md#starting-a-share).
-
-![Copy appears above the sample invitation, its QR code button and the Skip passwords switch.](../assets/guide/invite-copy.en.png#gh-light-mode-only)
-![Copy appears above the sample invitation, its QR code button and the Skip passwords switch.](../assets/guide/invite-copy.en.dark.png#gh-dark-mode-only)
-
-![The invitation QR code opens in a small panel. Ask your friend to scan the code from your own room.](../assets/guide/invite-qr.en.png#gh-light-mode-only)
-![The invitation QR code opens in a small panel. Ask your friend to scan the code from your own room.](../assets/guide/invite-qr.en.dark.png#gh-dark-mode-only)
+You can type in the message box before anyone shares. To talk, select **Join voice**. Allow microphone access when your browser asks.
 
 ## Share with Piik App
 
-On iPhone or iPad, [use Piik in Safari](#share-your-screen-in-a-browser).
+1. Get Piik App from the [Piik homepage](https://piik.tv/#download).
+   - **Windows.** Extract the entire download, then open `piik-app.exe`.
+   - **macOS.** Extract the download, then open `Piik App.app` (native capture requires macOS 13+). If macOS blocks the first launch, follow the [Mac opening steps](./troubleshooting.md#if-macos-blocks-piik-app).
+   - **Linux.** Extract the entire download, then run `./piik-app` (native capture requires [additional system components](../../crates/native/README.md)).
+   - **Android.** Install the APK, then open Piik App.
+2. In Piik App, select **Start**.
+3. In **Minimal**, select **Start sharing** on the TV. On your first visit, Piik creates a room and opens the source picker.
+4. Choose a window or screen. If the picker offers a sound option, you can include its sound.
+5. Select **Invite** beside the room title, then **Copy** beside the link and send it to your friends.
 
-1. Download **Piik App** for your platform from
-   [GitHub Releases](https://github.com/TNTcraftHIM/Piik/releases) or the
-   [AtomGit mirror](https://atomgit.com/TNTcraftHIM/Piik/releases). On Android phones and tablets,
-   install the APK directly. On a computer,
-   extract the whole archive and keep its directory structure intact.
-2. Open `piik-app.exe` on Windows, `Piik App.app` on macOS, or `./piik-app` on Linux.
-   On Android phones and tablets, open Piik after installation. The launcher opens in your system browser.
-3. Choose **Public invite** for friends outside your local network, then select
-   **Open Piik**. Other modes are explained below.
-4. Choose **Start sharing**, then select **Browser**, **Camera**, **Apps / Windows**, or
-   **Screens** as available. Choose what friends should see and turn on sound if you want them to hear it.
-5. Select **Copy** beside the invitation link and send it to your friends. Keep both the App and sharing tab open.
+To invite friends before sharing, switch to **Full** and select **Create your first room**. Piik opens the invitation right away.
 
-![App source selector with Browser, Camera, Apps / Windows and Screens tabs, window previews and source-audio controls.](../assets/guide/share-source.en.png#gh-light-mode-only)
-![App source selector with Browser, Camera, Apps / Windows and Screens tabs, window previews and source-audio controls.](../assets/guide/share-source.en.dark.png#gh-dark-mode-only)
+Friends can select **Watch** when they see your share in the room.
 
-If macOS blocks the first launch, follow the [Mac opening steps](./troubleshooting.md#macos-blocks-first-launch).
+**Note:** If your channel is already running, select **Continue** to enter it. You can also review **Change settings** on the launcher without stopping the channel. To invite people to a room you already use, open it and select the invitation button beside the room title.
 
-<details>
-<summary>Which download should I choose?</summary>
+Keep Piik App open while friends are in the room. Your rooms and chat history are there when you start it again. If friends can’t get in with the old link, send them a fresh room link.
 
-| Filename contains | Platform |
-| --- | --- |
-| `windows-amd64` | Windows x64 |
-| `darwin-arm64` | Apple silicon; native capture requires macOS 13+ |
-| `darwin-amd64` | Intel Mac; native capture requires macOS 13+ |
-| `linux-amd64` | Linux x64 |
-| `linux-arm64` | Linux ARM64 |
-| `android-universal` | Android 10+; ARM64 and x64 in one APK |
+## Invite friends
 
-Linux native capture also needs [system components](../../native/capture/linux/README.md).
-See the [App guide](../../cmd/piik-app/README.md) for package and runtime details.
+When a public room is online, **Invite** on the **Rooms** overview shares the channel address. Friends can then choose a public room. To invite someone to a private room, send that room’s invitation.
 
-</details>
+Open the invitation beside the room title. When the channel does not have a reachable address yet, the invitation card shows the address status instead of a room code or QR code.
+
+- **Send a room link.** Select **Create invitation** if prompted, then select **Copy** beside the link.
+- **Invite someone next to you.** Expand **More ways to invite** and ask them to scan the QR code shown above **Room code**.
+- **Share the room code.** Expand **More ways to invite**. At the bottom, select **Show** beside **Room code**, then select **Copy** and send the six-digit code to friends on the same channel. In a room with a password, they also enter the password. Use the link with older versions.
+- **Forward a received link.** On the page you joined from, open the invitation and select **Copy** beside the link while the invitation is valid.
+- **Choose who needs a password.** In a room with a password, **No password** is selected by default. To ask new visitors for the room password, open **Invite options** and select **Password needed** before sharing the link. The room code always asks for the password. Send the password separately.
+- **Reset the invitation.** In a private room without a password, select **Reset link and code**, then **Confirm reset**. For a password-protected room or a room without a code, select **Reset** beside the invitation link.
+
+## Other setups
+
+### Share from an existing channel
+
+1. Open your group’s channel in a browser.
+2. Select a room. If you have permission to create one, **Create room** opens its settings. The hosting note tells you where it will run.
+3. Select **Start sharing**.
+4. Under **Browser**, select **Share a screen**.
+5. In the browser’s picker, select the source you want to share.
+
+Browser capture requires HTTPS or localhost. For App sources, connect the channel to your App.
+
+The public online channel ([demo.piik.tv](https://demo.piik.tv)) uses direct P2P connections without server forwarding, so strict networks may block video or voice. A self-hosted Piik Server channel can enable [server forwarding](./network.md#campus-networks-and-strict-nat) under **Room settings → Network** as a fallback.
+
+### Use App with an existing channel
+
+1. Open Piik App on this device.
+2. On the channel page, select **Connect App** at the top right. If the browser requests local-network access, allow it to find the App.
+3. If **Open App page** appears, select it.
+4. Check the web address on the approval page. Select **Allow access** if you trust that address to use your App.
+5. Return to the room. **Start sharing** now includes the App sources available on this device.
+
+Access applies to each exact web address. Once approved, that channel can host rooms in App and control its webpage player, including media you sign in to view. To review or revoke access, find the channel under **Channels** in the launcher sidebar and open the controls on its row. Connecting App leaves existing rooms with their current host.
 
 ### Choose an App mode
 
-![The App mode selector: Public invite is selected; Local room is the alternative.](../assets/guide/app-modes.en.png#gh-light-mode-only)
-![The App mode selector: Public invite is selected; Local room is the alternative.](../assets/guide/app-modes.en.dark.png#gh-dark-mode-only)
+On the launcher, select **Change settings**. Under **Public access → Automatic**, choose **Piik Tunnel** for a fixed address across restarts or **Cloudflare Tunnel** for a temporary address. To use your own tunnel server, select **Piik Tunnel**, expand **Piik Tunnel server address** and replace the default `https://piik.cc`. **Local network** is for friends on the same LAN or virtual LAN. If several addresses appear, select one your friends can reach. Select **Open Piik** to start.
 
-- **Public invite:** send a temporary web link to friends elsewhere. It needs
-  Internet access and lasts until you close the App.
-- **Local room:** friends are on the same LAN or virtual LAN. Your computer
-  must be reachable from theirs. If needed, expand **Local invitation address**
-  and select the network interface your friends use.
+If the channel is running, **Change settings** opens with the current settings selected. Viewing or cancelling leaves the channel running. To apply changes, select **Restart channel** and confirm. The App stops the channel, interrupting calls and shares, then automatically starts it with the new settings. If startup fails, you can edit the draft and retry. If the address changes, send friends a new invitation.
 
-For Local room and Public invite, expand **Site passphrase** to set an optional
-access passphrase.
-If your browser shows a warning, check with the host before opening the local invitation. [How to check a local invitation](./troubleshooting.md#local-https-certificate-warning)
+Piik App opens the **Launcher** by default. In **App settings → On startup**, choose **Local channel (last settings)** to start your channel using the public access or local network settings you used last time.
 
-<details>
-<summary>Return to the launcher or change mode</summary>
+**Upgrading to 3.2.1 with a temporary address?** If the App has no record of a tunnel server or an explicit provider choice, the next manual or automatic start uses **Piik Tunnel** at `https://piik.cc`. The App cannot distinguish the old default from choosing Cloudflare in 3.2.0 without ever using a tunnel server. A running channel stays on its current provider. The App keeps your LAN, own domain or configured tunnel server. It also keeps Cloudflare Tunnel if you switched back to it after using a tunnel server.
 
-Once the room service starts, click the connected **App** button at the top right
-to return to the launcher, manage site access or reopen the room. The App terminal
-also keeps an **App launcher** address. To change between Local room and Public
-invite, close and reopen the App, then choose again. This ends the previous room
-and generates a new public-invitation address.
+To keep using Cloudflare Tunnel, set **App settings → On startup → Launcher** before upgrading if your channel starts automatically. In the updated App, choose **Change settings → Public access → Automatic → Cloudflare Tunnel**, then start the channel to save your choice. If the channel is already running, select **Restart channel** and confirm. [What the tunnel operator can see](./privacy.md#piik-tunnel)
 
-</details>
+Friends can open the invitation directly. If their browser shows a [local certificate warning](./troubleshooting.md#if-the-page-shows-a-local-https-certificate-warning), they can open the link in Piik App on Android or Windows.
 
-### Use App with an existing site
+### Use an existing public address
 
-1. Keep Piik App running and open the Piik site in your browser. Enter its site
-   passphrase if asked; [Piik online](https://demo.piik.tv) needs no site passphrase.
-   No room mode needs to be selected in the App launcher.
-2. Click **App** at the top. Allow local-network access if the browser asks.
-   When App is found, choose **Open App page**.
-3. Check the site address on the local confirmation page, then choose **Allow access**.
-4. Return to the site, choose **Start sharing**, then **Apps / Windows** or **Screens**.
-   Select a source and send the new room invitation to your friends.
+If you already have your own domain and reverse proxy (or [frp](./frp.md)), choose **Public access → Your own** and enter your HTTPS address. Keep Piik App and the proxy running while friends use the room. See [Use an existing public address](./network.md#use-an-existing-public-address).
 
-You can also choose **Connect Piik App** inside the **Start sharing** source
-selector; its list updates as soon as the connection completes.
-If connection fails, the App button offers **Retry** and **Download App**.
-You can still share and watch in your browser.
+For a fixed address across restarts without setting up your own reverse proxy, choose **Public access → Automatic → Piik Tunnel** (see [Public access](../../cmd/piik-app/README.md#public-access)).
 
-Manage [approved sites and the startup favorite](../../cmd/piik-app/README.md#approved-site)
-in the App launcher. If video cannot connect, use the [network guide](./network.md).
+## Version compatibility and upgrades
 
-### Upgrading
+If you only use a browser, open your friend's latest invitation. For public releases, **the App and channel must use the same major version**. Compare the first number in each version. You can update them separately and keep joining rooms, chatting, talking and sharing screens. A new feature may need both sides to update.
 
-App and site must use the same major version; **2.x and 1.x cannot be used together**.
-To replace App or update a group's site, follow the [upgrade steps](../../cmd/piik-app/README.md#upgrading).
+On the channel page, open **More options** or **Help** to find the **Piik Web** version. On the launcher, open **More options** to find the **Piik App** version. Older Apps show it at the bottom of the launcher.
 
-## Share from an existing site
+- **Joining a friend's channel?** Wait for the channel to switch major versions before upgrading your App. Older versions are available on [GitHub](https://github.com/TNTcraftHIM/Piik/releases) and the [China mirror (AtomGit)](https://atomgit.com/TNTcraftHIM/Piik/releases).
+- **Hosting a channel?** End active shares and calls, [export any needed backups](../../cmd/piik-app/README.md#data-and-backups) while the channel is still running, then stop the App or Server. Within a major version, newer releases can open the existing data directory, and the first launch may upgrade its format: on desktop or Server, copy the stopped data directory before upgrading (on Android, keep data by updating with the APK from the same source), because an older Piik App or Server may no longer open an upgraded directory. For a major upgrade, keep the old program and backup, follow the release notes, and check the channel before inviting friends.
 
-Use an HTTPS Piik site provided by your group or administrator.
-To run your own site, follow [self-hosting](../operations/self-hosting.md).
+## Uninstall Piik App on Windows
 
-1. Open your group's Piik site. Enter its site passphrase if asked.
-2. Choose **Start sharing**, then **Browser** to select a screen, window or tab,
-   or **Camera** where your computer or phone browser supports it.
-   Enable source audio if the picker offers it.
-3. When the preview shows your picture, select **Copy** under **Admission** and send the invitation to your friends.
-4. Keep the sharing tab open. Use **Pause sharing**, **Switch source**, or
-   **Stop sharing** when you need them.
+1. If you host rooms, [export any backups you need](../../cmd/piik-app/README.md#data-and-backups) while your channel is running. Save them outside the Piik folder.
+2. End calls and shares. Right-click Piik in the notification area and choose **Quit Piik**. If you started Piik in a terminal, press **Ctrl+C** there and wait for it to exit.
+3. Before removing any files, check the data directory below. If it is inside the program folder, back up the entire data directory to a safe place after Piik exits.
+4. Remove the files you extracted from the Windows ZIP. If you used a dedicated folder, you can remove that folder and any shortcuts you created.
 
-Screen capture requires an HTTPS site or `localhost`. The sources and audio
-offered by the picker depend on your browser and operating system.
-Invitation links grant access to that room; share them with the people you want there.
+**Keep your data if you plan to return.** Piik stores your channel identity, bookmarks and hosted rooms in `%LOCALAPPDATA%\Piik\channel-app` by default. If you set `PIIK_APP_DATA_DIR`, check that location instead. Deleting this directory can permanently erase rooms and their history. Browser data for individual sites stays in your browser.
 
-To use App capture on that same site, follow [Use App with an existing site](#use-app-with-an-existing-site).
-The site manages rooms and invitations; the App supplies native capture.
-If the site can relay video for viewers who cannot connect directly, turn off **Privacy mode** before
-sharing to allow that option.
+**To remove standalone Piik Server on Windows**, press **Ctrl+C** in the terminal running `piik-server.exe` and wait for it to exit. Back up the entire `data` folder beside the executable, or the folder set by `PIIK_DATA_DIR`, to a safe location outside the program folder. Then remove the extracted Server files.
 
-## Next steps
+## Want to learn more?
 
-- [Sharing and playback](./sharing.md): picture settings, camera inputs and source sound.
-- [Chat, voice and remote control](./room-tools.md): talk, react or let a friend take control.
-- [Troubleshooting](./troubleshooting.md): start from the symptom you see.
+- [Share a window and include its sound](./sharing.md)
+- [Chat, share files and join voice](./room-tools.md)
+- [Troubleshoot a picture that does not appear](./troubleshooting.md#if-you-cant-watch-a-shared-picture)

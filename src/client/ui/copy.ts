@@ -1,53 +1,68 @@
 // Locale selection and persistence. Catalog content lives in ../locales.
 import { useSyncExternalStore } from "react";
 import {
-  locales,
+  ensureLocale,
+  getLoadedLocale,
+  getLoadedPrimaryCopy,
+  hasAnyLoadedLocale,
+  isLocaleReady,
+} from "../locales/loader";
+import {
+  extraLanguages,
   isLang,
+  localeMeta,
   resolveLang,
-  visualTitleFrames,
   type CopyKey,
   type Lang,
-  type TitleFrameKey,
-  type TitleContent,
-} from "../locales";
+  type PlayfulCatalog,
+} from "../locales/meta";
+import { startupCopy } from "../locales/startup";
 
-export type { CopyKey, Lang, TitleFrameKey } from "../locales";
-export type CopyMode = "text" | "vis";
-type ExtraCopyChoice = Lang | "vis";
+export type { CopyKey, Lang, PlayfulCatalog, WelcomeEntry } from "../locales/meta";
 
-const LANG_STORAGE_KEY = "piik:ui-lang";
-const MODE_STORAGE_KEY = "piik:ui-mode";
+export const LANG_STORAGE_KEY = "piik:ui-lang";
+
+const emptyPlayful: PlayfulCatalog = { welcome: [], waiting: [], chat: [] };
 
 interface CopyPrefs {
   lang: Lang;
-  vis: boolean;
 }
 
-function readStored(): Partial<CopyPrefs> {
+export function readStoredCopy(): Partial<CopyPrefs> {
   try {
     const lang = window.localStorage.getItem(LANG_STORAGE_KEY);
-    const mode = window.localStorage.getItem(MODE_STORAGE_KEY);
     return {
       ...(isLang(lang) ? { lang } : {}),
-      ...(mode === "text" || mode === "vis" ? { vis: mode === "vis" } : {}),
     };
   } catch {
     return {};
   }
 }
 
-const stored = readStored();
+type ApplyMode =
+  | { kind: "commit" }
+  | { kind: "follow" }
+  | { kind: "storage"; explicit: boolean }
+  | { kind: "launchDefault" };
+
+export type LangSwitchResult = "applied" | "failed" | "superseded";
+
+const stored = readStoredCopy();
 let explicit = Object.keys(stored).length > 0;
+let windowCopy: "following" | "chosen" | undefined;
 const state: CopyPrefs = {
   lang: resolveLang(typeof navigator === "undefined" ? undefined : navigator.language),
-  vis: false,
   ...stored,
 };
-let pinnedChoice: ExtraCopyChoice | null = state.vis ? "vis" : state.lang !== "zh" && state.lang !== "en" ? state.lang : null;
+let desiredLang: Lang = state.lang;
+let pendingInitialMode: ApplyMode | null = null;
+let pinnedLanguage: Lang | null = extraLanguages.includes(state.lang) ? state.lang : null;
+let catalogVersion = 0;
+let switchSeq = 0;
 
 function syncDocumentLanguage(): void {
   if (typeof document !== "undefined") {
-    document.documentElement.lang = locales[state.lang].tag;
+    document.documentElement.lang = localeMeta[state.lang].tag;
   }
 }
 
@@ -55,25 +70,119 @@ syncDocumentLanguage();
 
 const listeners = new Set<() => void>();
 
-// Applies values without persisting (storage-event sync path); commit() is
-// the persisting variant for local user actions.
-function apply(next: Partial<CopyPrefs>): void {
-  if (next.lang) state.lang = next.lang;
-  if (next.vis !== undefined) state.vis = next.vis;
-  if (state.vis) pinnedChoice = "vis";
-  else if (state.lang !== "zh" && state.lang !== "en") pinnedChoice = state.lang;
-  syncDocumentLanguage();
+function notify(): void {
   listeners.forEach((listener) => listener());
 }
 
-function commit(next: Partial<CopyPrefs>): void {
-  explicit = true;
-  apply(next);
+function persistLang(lang: Lang): void {
   try {
-    window.localStorage.setItem(LANG_STORAGE_KEY, state.lang);
-    window.localStorage.setItem(MODE_STORAGE_KEY, state.vis ? "vis" : "text");
+    window.localStorage.setItem(LANG_STORAGE_KEY, lang);
   } catch {
     // Restricted storage only disables persistence.
+  }
+}
+
+function canApplyMode(mode: ApplyMode): boolean {
+  if (mode.kind === "follow" && (windowCopy === "chosen" || pendingInitialMode?.kind === "commit")) {
+    return false;
+  }
+  if (mode.kind === "storage" && (windowCopy === "following" || pendingInitialMode?.kind === "follow")) {
+    return false;
+  }
+  if (mode.kind === "launchDefault" && (explicit || pendingInitialMode?.kind === "commit")) {
+    return false;
+  }
+  return true;
+}
+
+function applyLoaded(lang: Lang, mode: ApplyMode | null, bumpCatalog = false): boolean {
+  if (mode && !canApplyMode(mode)) return false;
+  if (mode) {
+    switch (mode.kind) {
+      case "commit":
+        explicit = true;
+        windowCopy = "chosen";
+        break;
+      case "follow":
+        windowCopy = "following";
+        break;
+      case "storage":
+        explicit = mode.explicit;
+        break;
+      case "launchDefault":
+        break;
+    }
+  }
+  state.lang = lang;
+  if (extraLanguages.includes(lang)) pinnedLanguage = lang;
+  if (bumpCatalog) catalogVersion++;
+  syncDocumentLanguage();
+  if (mode?.kind === "commit") persistLang(lang);
+  notify();
+  return true;
+}
+
+// Applies a language choice once its catalog is ready. Explicit preference,
+// window-follow state, and persistence commit only when the winning load succeeds.
+function apply(next: Partial<CopyPrefs>, mode: ApplyMode): Promise<LangSwitchResult> {
+  if (!canApplyMode(mode)) return Promise.resolve("superseded");
+  const target = next.lang;
+  if (!target) {
+    if (mode.kind === "storage") explicit = mode.explicit;
+    syncDocumentLanguage();
+    notify();
+    return Promise.resolve("applied");
+  }
+  const seq = ++switchSeq;
+  desiredLang = target;
+  if (isLocaleReady(target)) {
+    pendingInitialMode = null;
+    return Promise.resolve(applyLoaded(target, mode) ? "applied" : "superseded");
+  }
+  // Before the initial catalog mounts, record the target language so startup
+  // screens speak it and mountApp loads its chunk, but defer preference and
+  // persistence commits until ensureCurrentLocale() succeeds.
+  if (!hasAnyLoadedLocale()) {
+    pendingInitialMode = mode;
+    state.lang = target;
+    if (extraLanguages.includes(target)) pinnedLanguage = target;
+    syncDocumentLanguage();
+    notify();
+    return Promise.resolve("applied");
+  }
+  pendingInitialMode = null;
+  return ensureLocale(target).then<LangSwitchResult, LangSwitchResult>(() => {
+    if (seq !== switchSeq) return "superseded";
+    return applyLoaded(target, mode, true) ? "applied" : "superseded";
+  }, () => {
+    // Offline or failed chunk load keeps the current loaded catalog, explicit
+    // preference, window follow state, and persisted storage intact; the loader
+    // clears its pending entry so a later attempt retries cleanly.
+    if (seq !== switchSeq) return "superseded";
+    desiredLang = state.lang;
+    return "failed";
+  });
+}
+
+function commit(next: Partial<CopyPrefs>): Promise<LangSwitchResult> {
+  return apply(next, { kind: "commit" });
+}
+
+/** Loads the active locale chunk before the full page mounts. */
+export async function ensureCurrentLocale(): Promise<void> {
+  for (;;) {
+    const target = desiredLang;
+    const mode = pendingInitialMode;
+    const seq = switchSeq;
+    const wasReady = isLocaleReady(target);
+    await ensureLocale(target);
+    if (desiredLang === target && switchSeq === seq) {
+      pendingInitialMode = null;
+      if (!wasReady || state.lang !== target || mode !== null) {
+        applyLoaded(target, mode, !wasReady);
+      }
+      return;
+    }
   }
 }
 
@@ -82,10 +191,9 @@ function commit(next: Partial<CopyPrefs>): void {
 // without re-notify loops.
 if (typeof window !== "undefined") {
   window.addEventListener("storage", (event) => {
-    if (event.key === LANG_STORAGE_KEY || event.key === MODE_STORAGE_KEY) {
-      const stored = readStored();
-      explicit = Object.keys(stored).length > 0;
-      apply(stored);
+    if (event.key === LANG_STORAGE_KEY && windowCopy !== "following" && pendingInitialMode?.kind !== "follow") {
+      const next = readStoredCopy();
+      void apply(next, { kind: "storage", explicit: Object.keys(next).length > 0 });
     }
   });
 }
@@ -93,24 +201,36 @@ if (typeof window !== "undefined") {
 // Non-React setter for local choices and product previews.
 export const setCopy = commit;
 
-export function hasCopyPreference(): boolean {
-  return explicit;
+/** The native utility window follows the main window until a local choice. */
+export function applyWindowCopy(lang: Lang): void {
+  void apply({ lang }, { kind: "follow" });
 }
 
-// Older launchers do not distinguish a user choice from their system default.
-// Treat unmarked handoff values as temporary defaults, never persisted choices.
+export function hasCopyPreference(): boolean {
+  return explicit && windowCopy !== "following";
+}
+
+// Explicit launcher choices replace and persist the destination preference.
+// System defaults only fill an unset preference, without being saved.
 export function applyLaunchCopy(next: Partial<CopyPrefs>, explicitChoice: boolean): void {
-  if (explicitChoice) commit(next);
-  else if (!explicit) apply(next);
+  if (explicitChoice) void apply(next, { kind: "commit" });
+  else void apply(next, { kind: "launchDefault" });
 }
 
 export function isCopyKey(value: string): value is CopyKey {
-  return Object.hasOwn(locales.zh.copy, value);
+  const primary = getLoadedPrimaryCopy();
+  if (primary) return Object.prototype.hasOwnProperty.call(primary, value);
+  const active = getLoadedLocale(state.lang)?.copy;
+  if (active && Object.prototype.hasOwnProperty.call(active, value)) return true;
+  return Object.prototype.hasOwnProperty.call(startupCopy.zh, value);
 }
 
 export function t(lang: Lang, key: CopyKey, vars?: Record<string, string>): string {
-  const catalog: Partial<Record<CopyKey, string>> = locales[lang].copy;
-  let value = catalog[key] ?? locales.en.copy[key];
+  const catalog = getLoadedLocale(lang)?.copy;
+  const fallback = getLoadedLocale("en")?.copy;
+  const startup = startupCopy[lang] as Partial<Record<CopyKey, string>>;
+  const startupEn = startupCopy.en as Partial<Record<CopyKey, string>>;
+  let value = catalog?.[key] ?? startup[key] ?? fallback?.[key] ?? startupEn[key] ?? key;
   if (vars) {
     for (const [name, replacement] of Object.entries(vars)) {
       value = value.replace(`{${name}}`, () => replacement);
@@ -119,12 +239,8 @@ export function t(lang: Lang, key: CopyKey, vars?: Record<string, string>): stri
   return value;
 }
 
-export function getTitleFrames(
-  lang: Lang,
-  visual: boolean,
-  key: TitleFrameKey,
-): TitleContent {
-  return visual ? visualTitleFrames[key] : locales[lang].titleFrames[key];
+export function playful(lang: Lang): PlayfulCatalog {
+  return getLoadedLocale(lang)?.playful ?? emptyPlayful;
 }
 
 // Non-hook accessor for transient notices composed outside React render
@@ -134,48 +250,60 @@ export function say(key: CopyKey, vars?: Record<string, string>): string {
   return t(state.lang, key, vars);
 }
 
-// The selected language for composers that run outside React render (say()).
-export function currentLang(): Lang {
-  return state.lang;
-}
-
 // Locale-aware joins for composed notices.
 export function joinSentences(lang: Lang, parts: string[]): string {
-  return parts.join(lang === "zh" ? "；" : "; ");
+  return parts.join(lang === "zh" || lang === "zh-Hant" ? "；" : "; ");
+}
+// Whole sentences follow one another with a space, except in Chinese and Japanese, where a full stop's square cell
+// already parts them (W3C clreq 1.2: Hanzi and punctuation "are seamlessly arranged with one another").
+export function joinCompleteSentences(lang: Lang, parts: readonly (string | false | null | undefined)[]): string {
+  return parts.filter(Boolean).join(lang === "zh" || lang === "zh-Hant" || lang === "ja" ? "" : " ");
 }
 export function joinItems(lang: Lang, parts: string[]): string {
-  return parts.join(lang === "zh" ? "、" : ", ");
+  return parts.join(lang === "zh" || lang === "zh-Hant" || lang === "ja" ? "、" : ", ");
 }
 
 export interface Copy {
   lang: Lang;
-  vis: boolean;
-  pinnedChoice: ExtraCopyChoice | null;
+  pinnedLanguage: Lang | null;
   t: (key: CopyKey, vars?: Record<string, string>) => string;
-  titleFrames: (key: TitleFrameKey) => TitleContent;
-  setLang: (lang: Lang) => void;
-  setVis: (vis: boolean) => void;
+  setLang: (lang: Lang) => Promise<LangSwitchResult>;
 }
 
+function subscribeCopy(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
+function getLangSnapshot(): string {
+  return `${state.lang}:${catalogVersion}`;
+}
+
+function setLang(next: Lang): Promise<LangSwitchResult> {
+  return commit({ lang: next });
+}
+
+const boundT = new Map<string, Copy["t"]>();
+function translatorFor(lang: Lang, version: number): Copy["t"] {
+  const key = `${lang}:${version}`;
+  let fn = boundT.get(key);
+  if (!fn) {
+    fn = (copyKey, vars) => t(lang, copyKey, vars);
+    boundT.set(key, fn);
+  }
+  return fn;
+}
+
+let cachedCopy: Copy | null = null;
+let cachedVersion = -1;
+
 export function useCopy(): Copy {
-  const snapshot = () => `${state.lang}:${state.vis}:${pinnedChoice ?? ""}`;
-  const current = useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    snapshot,
-    snapshot,
-  );
-  const [lang, vis] = current.split(":") as [Lang, string];
-  const visual = vis === "true";
-  return {
-    lang,
-    vis: visual,
-    pinnedChoice,
-    t: (key, vars) => t(lang, key, vars),
-    titleFrames: (key) => getTitleFrames(lang, visual, key),
-    setLang: (next) => commit({ lang: next, vis: false }),
-    setVis: (next) => commit({ vis: next }),
-  };
+  useSyncExternalStore(subscribeCopy, getLangSnapshot, getLangSnapshot);
+  const { lang } = state;
+  if (cachedCopy && cachedCopy.lang === lang && cachedCopy.pinnedLanguage === pinnedLanguage && cachedVersion === catalogVersion) {
+    return cachedCopy;
+  }
+  cachedVersion = catalogVersion;
+  cachedCopy = { lang, pinnedLanguage, t: translatorFor(lang, catalogVersion), setLang };
+  return cachedCopy;
 }

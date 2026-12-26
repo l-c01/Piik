@@ -9,10 +9,9 @@ afterEach(() => {
 });
 
 describe("theme preference", () => {
-  it("keeps room state compact and the product name first", () => {
-    expect(composeDocumentTitle("7063", "Sharing")).toBe(
-      "Piik | 7063 · Sharing",
-    );
+  it("names what a window shows before the product", () => {
+    expect(composeDocumentTitle("Friday")).toBe("Friday - Piik");
+    expect(composeDocumentTitle("Piik")).toBe("Piik");
     expect(composeDocumentTitle()).toBe("Piik");
   });
 
@@ -60,6 +59,18 @@ describe("theme preference", () => {
     expect(theme.currentThemePreference()).toBeNull();
     onChange({ matches: false });
     expect(dataset.theme).toBe("light");
+
+    // A person returns to the system's theme; the preference's readers hear it though the theme stays light.
+    dark = false;
+    theme.applyTheme("light");
+    const notified = vi.fn();
+    theme.subscribeTheme(notified);
+    theme.applyTheme(null);
+    expect(values.has("piik:ui-theme")).toBe(false);
+    expect(theme.currentThemePreference()).toBeNull();
+    expect(notified).toHaveBeenCalled();
+    onChange({ matches: true });
+    expect(dataset.theme).toBe("dark");
   });
 
   it.each([false, true])("applies launch theme with blocked storage=%s", async (blocked) => {
@@ -89,13 +100,13 @@ describe("theme preference", () => {
     const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1];
     expect(script).toBeTruthy();
     for (const [fragment, search, expected] of [
-      ["piik-client=1&piik-theme=light", "", "dark"],
-      ["piik-client=1&piik-theme=system", "", "dark"],
-      ["piik-client=1&piik-theme=light", "?piik-preferences=theme", "light"],
-      ["piik-client=1&piik-theme=system", "?piik-preferences=theme", "light"],
-      ["piik-client=1&piik-theme=light", "?piik-preferences=copy", "dark"],
+      ["piik-app=1&piik-theme=light", "", "dark"],
+      ["piik-app=1&piik-theme=system", "", "dark"],
+      ["piik-app=1&piik-theme=light", "?piik-preferences=theme", "light"],
+      ["piik-app=1&piik-theme=system", "?piik-preferences=theme", "light"],
+      ["piik-app=1&piik-theme=light", "?piik-preferences=copy", "dark"],
       ["piik-theme=light", "?piik-preferences=theme", "dark"],
-      ["piik-client=1&piik-theme=invalid", "?piik-preferences=theme", "dark"],
+      ["piik-app=1&piik-theme=invalid", "?piik-preferences=theme", "dark"],
     ]) {
       const dataset: Record<string, string> = {};
       runInNewContext(script!, {
@@ -111,7 +122,7 @@ describe("theme preference", () => {
     runInNewContext(script!, {
       document: { documentElement: { dataset } },
       matchMedia: () => ({ matches: false }),
-      location: { hash: "#piik-client=1&piik-theme=dark" },
+      location: { hash: "#piik-app=1&piik-theme=dark" },
       localStorage: { getItem: () => { throw new Error("Storage disabled"); } },
       URLSearchParams,
     });

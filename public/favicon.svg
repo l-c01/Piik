@@ -1,17 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128" fill="none">
-  <defs>
-    <linearGradient id="tile" x1="32" y1="0" x2="96" y2="128" gradientUnits="userSpaceOnUse"><stop stop-color="#2c424b"/><stop offset=".48" stop-color="#233841"/><stop offset="1" stop-color="#1c3039"/></linearGradient>
-    <linearGradient id="edge" x1="40" y1="0" x2="88" y2="128" gradientUnits="userSpaceOnUse"><stop stop-color="#d8e7e8" stop-opacity=".22"/><stop offset=".55" stop-color="#d8e7e8" stop-opacity=".055"/><stop offset="1" stop-color="#d8e7e8" stop-opacity=".025"/></linearGradient>
-  </defs>
-  <style>@media(max-width:24px){.mascot{stroke-width:2.7}.sparkle,.rim{display:none}.eye{r:1.5}}</style>
-  <rect width="128" height="128" rx="28" fill="url(#tile)"/>
-  <rect class="rim" x=".6" y=".6" width="126.8" height="126.8" rx="27.4" stroke="url(#edge)" stroke-width="1.2"/>
-  <g class="mascot" transform="translate(0 -2) scale(4)" stroke="#f4f3e9" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
-    <rect x="4" y="8" width="24" height="18" rx="4"/>
-    <path d="m11 4 5 4 5-4"/>
-    <path d="M10 29l2-3m10 3-2-3"/>
-    <circle class="eye" cx="11.5" cy="16.5" r="1.25" fill="#f4f3e9" stroke="none"/>
-    <path d="M19 17c1.5-1.8 3.2-1.8 4.7 0"/>
+  <style>
+    .mascot{stroke:#245ed6}
+    .eye{fill:#245ed6}
+    @media(prefers-color-scheme:dark){.mascot{stroke:#90b6ff}.eye{fill:#90b6ff}}
+    /* Chrome rasterizes a favicon once at 32 px and scales it down for smaller tabs. */
+    @media(max-width:32px){.mascot{stroke-width:11.6}.eye{r:10.6px}.sparkle{display:none}}
+  </style>
+  <g class="mascot" stroke-width="9.2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M40 7 64 26.5 88 7"/>
+    <path d="M35 121 44 108.5M93 121 84 108.5"/>
+    <rect x="8" y="27" width="112" height="81" rx="23"/>
+    <path d="M75.5 73C82 64.2 91.5 64.2 98 73"/>
   </g>
-  <path class="sparkle" d="m112 12 2 5 5 2-5 2-2 5-2-5-5-2 5-2Z" fill="#f2c05c"/>
+  <circle class="eye" cx="43.5" cy="69.5" r="8.6"/>
+  <path class="sparkle" d="M113 3Q115.2 10.2 122.4 12.4Q115.2 14.6 113 21.8Q110.8 14.6 103.6 12.4Q110.8 10.2 113 3Z" fill="#f4c14d"/>
 </svg>

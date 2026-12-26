@@ -1,154 +1,199 @@
-import { useEffect, useId, useRef, type KeyboardEvent } from "react";
-import { locales, type Lang } from "../../locales";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { isLocaleReady } from "../../locales/loader";
+import { localeMeta, primaryLanguages, extraLanguages, type Lang } from "../../locales/meta";
 import { useCopy } from "../../ui/copy";
 import { Glyph } from "../../ui/icons";
+import { ChoiceMenu } from "./ChoiceMenu";
+import { Btn } from "./primitives";
 import { useAnchoredPopover } from "./use-anchored-popover";
+
+function containsNode(parent: Node | null | undefined, child: Node | null | undefined): boolean {
+  if (!parent || !child) return false;
+  if (typeof parent.contains === "function") return parent.contains(child);
+  for (let node: Node | null = child; node; node = node.parentNode) {
+    if (node === parent) return true;
+  }
+  return false;
+}
 
 // The registry owns languages; the native popover owns visibility and dismissal.
 // This control adds Piik's presentation, viewport placement and menu navigation.
 export function LanguageControl() {
-  const { lang, vis, pinnedChoice, t, setLang, setVis } = useCopy();
+  const { lang, pinnedLanguage, t, setLang } = useCopy();
   const menuId = useId();
+  const groupRef = useRef<HTMLSpanElement>(null);
+  const errorRef = useRef<HTMLDivElement>(null);
+  const markerRef = useRef<HTMLButtonElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const openerRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<HTMLSpanElement>(null);
-  const extraLanguages = (Object.keys(locales) as Lang[]).filter((key): boolean => key !== "zh" && key !== "en");
-  const pinned = pinnedChoice && pinnedChoice !== "vis" ? locales[pinnedChoice] : null;
-  const selected = pinnedChoice === "vis" ? vis : !vis && lang === pinnedChoice;
-  const opensMenu = selected || !pinnedChoice;
-  const pinnedLabel = pinnedChoice === "vis" ? t("mode.vis") : pinned?.name;
-  useAnchoredPopover(triggerRef, menuRef, { maxHeight: 360 });
+  const menuRef = useRef<HTMLDivElement>(null);
+  const pendingFocus = useRef<{ lang: Lang; request: number } | null>(null);
+  const requestSeq = useRef(0);
+  const prevLang = useRef(lang);
+  // The native menu's toggle says when it is open; the opener it was opened from reads as on until it closes.
+  const [openedBy, setOpenedBy] = useState<"marker" | "more" | null>(null);
+  const [failedLang, setFailedLang] = useState<Lang | null>(null);
+  const [loadingLang, setLoadingLang] = useState<Lang | null>(null);
+  const open = openedBy !== null;
+  const pinned = pinnedLanguage ? localeMeta[pinnedLanguage] : null;
+  const selected = lang === pinnedLanguage;
+  const opensMenu = selected || !pinned;
+  const resolveOpener = useCallback(
+    () => (openerRef.current?.isConnected ? openerRef.current : markerRef.current ?? triggerRef.current),
+    [],
+  );
+  const attachMenu = useAnchoredPopover(triggerRef, menuRef, { maxHeight: 360, returnFocus: resolveOpener });
 
-  useEffect(() => {
-    const menu = menuRef.current;
-    const trigger = triggerRef.current;
-    if (!menu || !trigger) return;
-    const toggled = () => {
-      if (!menu.matches(":popover-open")) {
-        if (menu.contains(menu.ownerDocument.activeElement)) openerRef.current?.focus();
-        return;
-      }
-      const selected = menu.querySelector<HTMLButtonElement>('[aria-checked="true"]');
-      (selected ?? menu.querySelector<HTMLButtonElement>("button"))?.focus();
-    };
-    menu.addEventListener("toggle", toggled);
-    return () => {
-      menu.removeEventListener("toggle", toggled);
-    };
-  }, [extraLanguages.length]);
+  useEffect(() => () => {
+    requestSeq.current++;
+    pendingFocus.current = null;
+  }, []);
+
+  useLayoutEffect(() => {
+    if (prevLang.current !== lang) {
+      prevLang.current = lang;
+      setFailedLang(null);
+    }
+  }, [lang]);
+
+  useLayoutEffect(() => {
+    const intent = pendingFocus.current;
+    if (!intent || pinnedLanguage !== intent.lang) return;
+    pendingFocus.current = null;
+    const doc = groupRef.current?.ownerDocument;
+    const active = doc?.activeElement as Node | null | undefined;
+    if (active && active !== doc?.body && active !== doc?.documentElement
+        && !containsNode(groupRef.current, active)
+        && !containsNode(menuRef.current, active)
+        && !containsNode(errorRef.current, active)) {
+      return;
+    }
+    const target = markerRef.current ?? triggerRef.current;
+    openerRef.current = target;
+    target?.focus();
+  }, [pinnedLanguage]);
 
   function dismiss() {
     // Nested native popovers do not restore focus to their own invoker.
-    openerRef.current?.focus();
+    resolveOpener()?.focus();
     menuRef.current?.hidePopover();
   }
 
-  function navigate(event: KeyboardEvent<HTMLSpanElement>) {
-    if (event.defaultPrevented || event.nativeEvent.isComposing) return;
-    const menu = event.currentTarget;
-    if (event.key === "Tab" || event.key === "Escape") {
-      if (event.key === "Escape") event.preventDefault();
-      dismiss();
-      return;
-    }
-    if (event.altKey || event.ctrlKey || event.metaKey) return;
-    const items = Array.from(menu.querySelectorAll<HTMLButtonElement>("button"));
-    const current = items.indexOf(document.activeElement as HTMLButtonElement);
-    let next: HTMLButtonElement | undefined;
-    if (event.key === "ArrowDown") next = items[(current + 1) % items.length];
-    else if (event.key === "ArrowUp") next = items[(current - 1 + items.length) % items.length];
-    else if (event.key === "Home") next = items[0];
-    else if (event.key === "End") next = items.at(-1);
-    else if (event.key.length === 1 && event.key !== " ") {
-      next = [...items.slice(current + 1), ...items.slice(0, current + 1)].find((item) =>
-        item.getAttribute("aria-label")?.toLocaleLowerCase().startsWith(event.key.toLocaleLowerCase()));
-    }
-    if (next) {
-      event.preventDefault();
-      next.focus();
+  function clearPendingFocusOnExternalBlur(relatedTarget: Node | null) {
+    if (!containsNode(groupRef.current, relatedTarget)
+        && !containsNode(menuRef.current, relatedTarget)
+        && !containsNode(errorRef.current, relatedTarget)) {
+      pendingFocus.current = null;
     }
   }
 
+  function choose(key: Lang, focusPinned = false) {
+    const request = ++requestSeq.current;
+    pendingFocus.current = focusPinned ? { lang: key, request } : null;
+    if (failedLang && failedLang !== key) setFailedLang(null);
+    if (!isLocaleReady(key)) setLoadingLang(key);
+    void setLang(key).then((result) => {
+      if (request !== requestSeq.current) return;
+      setLoadingLang(null);
+      if (result === "applied") {
+        setFailedLang(null);
+        return;
+      }
+      if (pendingFocus.current?.request === request) pendingFocus.current = null;
+      if (result === "failed") setFailedLang(key);
+      else setFailedLang(null);
+    });
+  }
+
+  function retry(key: Lang) {
+    // Retry loses focus as soon as it is disabled. Move it to the language
+    // control now so a later Tab still cancels the focus return.
+    const extra = extraLanguages.includes(key);
+    const target = extra ? markerRef.current ?? triggerRef.current
+      : groupRef.current?.querySelector<HTMLButtonElement>(`button[lang="${localeMeta[key].tag}"]`);
+    target?.focus();
+    choose(key, extra && !pinned);
+  }
+
   return <>
-    <span className="lr-lang" role="group" aria-label={t("mode.language")}>
-      {(["zh", "en"] as const).map((key) => (
+    <span ref={groupRef} className="lr-lang" role="group" aria-label={t("mode.language")}
+      aria-busy={loadingLang !== null || undefined}
+      onBlur={event => clearPendingFocusOnExternalBlur(event.relatedTarget)}>
+      {primaryLanguages.map((key) => (
         <button
-          key={key} type="button" lang={locales[key].tag}
-          className={!vis && lang === key ? "is-selected" : ""}
-          aria-label={locales[key].name} aria-pressed={!vis && lang === key}
-          onClick={() => setLang(key)}
-        >{locales[key].short}</button>
+          key={key} type="button" lang={localeMeta[key].tag}
+          className={lang === key ? "is-selected" : ""}
+          aria-label={localeMeta[key].name} aria-pressed={lang === key}
+          aria-busy={loadingLang === key || undefined}
+          onClick={() => choose(key)}
+        >{localeMeta[key].short}</button>
       ))}
       <span className="lr-lang-extra">
-        <button type="button" popoverTarget={opensMenu ? menuId : undefined} aria-haspopup={opensMenu ? "menu" : undefined}
-          aria-label={pinnedLabel ?? t("mode.more")} lang={pinned?.tag}
-          aria-pressed={pinnedChoice ? selected : undefined}
-          className={`lr-lang-marker${selected ? " is-selected" : ""}`}
-          onClick={event => {
-            if (opensMenu) openerRef.current = event.currentTarget;
-            else if (pinnedChoice) {
-              event.preventDefault();
-              if (pinnedChoice === "vis") setVis(true);
-              else setLang(pinnedChoice);
-            }
-          }}
-          onKeyDown={(event) => {
-            if (event.key === "ArrowDown") {
-              event.preventDefault();
-              triggerRef.current?.click();
-              openerRef.current = event.currentTarget;
-            }
-          }}
-        >
-          {pinnedChoice === "vis" ? "✦" : pinned ? pinned.short : <Glyph name="globe" size={14} />}
-        </button>
-        <button ref={triggerRef} type="button" className="lr-lang-more" popoverTarget={menuId}
-          aria-haspopup="menu" aria-label={t("mode.more")}
+        {pinned ? <>
+          <button ref={markerRef} type="button" lang={pinned.tag}
+            className={`lr-lang-marker${selected ? " is-selected" : ""}${openedBy === "marker" ? " is-on" : ""}`}
+            aria-label={pinned.name} aria-pressed={selected}
+            aria-haspopup={opensMenu || openedBy === "marker" ? "menu" : undefined}
+            aria-expanded={opensMenu || openedBy === "marker" ? open : undefined}
+            popoverTarget={opensMenu ? menuId : undefined}
+            onClick={event => {
+              if (opensMenu) openerRef.current = event.currentTarget;
+              else if (pinnedLanguage) { event.preventDefault(); choose(pinnedLanguage); }
+            }}
+            onKeyDown={event => {
+              if (event.key === "ArrowDown") {
+                event.preventDefault();
+                triggerRef.current?.click();
+                openerRef.current = event.currentTarget;
+              }
+            }}>
+            {pinned.short}
+          </button>
+          <button ref={triggerRef} type="button" className={`lr-lang-more${openedBy === "more" ? " is-on" : ""}`}
+            popoverTarget={menuId} aria-haspopup="menu" aria-expanded={open} aria-label={t("mode.more")}
+            onClick={event => { openerRef.current = event.currentTarget; }}
+            onKeyDown={event => {
+              if (event.key === "ArrowDown") { event.preventDefault(); event.currentTarget.click(); }
+            }}>
+            <Glyph name="chevron" size={10} />
+          </button>
+        </> : <button ref={triggerRef} type="button" className={`lr-lang-more is-combined${open ? " is-on" : ""}`}
+          popoverTarget={menuId} aria-haspopup="menu" aria-expanded={open} aria-label={t("mode.more")}
           onClick={event => { openerRef.current = event.currentTarget; }}
           onKeyDown={event => {
             if (event.key === "ArrowDown") { event.preventDefault(); event.currentTarget.click(); }
           }}>
-          <Glyph name="chevron" size={10} />
-        </button>
+          <Glyph name="globe" size={14} /><Glyph name="chevron" size={10} />
+        </button>}
       </span>
     </span>
-    <span
-      ref={menuRef} id={menuId} popover="auto" role="menu"
-      aria-label={t("mode.more")} className="lr-language-menu" onKeyDown={navigate}
-      onBlur={(event) => {
+    {failedLang && <div ref={errorRef} className="c3-settings-error lr-lang-error"
+      onBlur={event => clearPendingFocusOnExternalBlur(event.relatedTarget)}>
+      <p role="alert">{t("mode.languageLoadFailed", { language: localeMeta[failedLang].name })}</p>
+      <Btn icon="refresh" size="compact" title="common.retry" cap="common.retry"
+        busy={loadingLang === failedLang} disabled={loadingLang === failedLang}
+        onClick={() => retry(failedLang)} />
+    </div>}
+    <ChoiceMenu ref={attachMenu} id={menuId} label={t("mode.more")} className="lr-language-menu"
+      value={lang} options={extraLanguages.map(key => {
+        const locale = localeMeta[key];
+        return { value: key, label: locale.name, lang: locale.tag,
+          leading: <span className="lr-language-mark" aria-hidden="true">{locale.short}</span> };
+      })}
+      onChoose={key => {
+        dismiss();
+        choose(key, !pinned);
+      }}
+      onToggle={event => setOpenedBy(event.newState !== "open" ? null
+        : openerRef.current === triggerRef.current ? "more" : "marker")}
+      onTab={dismiss}
+      onBlur={event => {
+        clearPendingFocusOnExternalBlur(event.relatedTarget);
         // Either part of the language shortcut can toggle the native menu.
-        if (!triggerRef.current?.parentElement?.contains(event.relatedTarget as Node | null) &&
-            !event.currentTarget.contains(event.relatedTarget as Node | null)) {
+        if (!containsNode(triggerRef.current?.parentElement, event.relatedTarget) &&
+            !containsNode(event.currentTarget, event.relatedTarget)) {
           event.currentTarget.hidePopover();
         }
-      }}
-    >
-      {extraLanguages.map((key) => {
-        const locale = locales[key];
-        const selected = !vis && lang === key;
-        return <button
-          key={key} type="button" role="menuitemradio" tabIndex={-1}
-          lang={locale.tag} aria-label={locale.name} aria-checked={selected}
-          onClick={() => {
-            dismiss();
-            setLang(key);
-          }}
-        >
-          <span className="lr-language-mark" aria-hidden="true">{locale.short}</span>
-          <span>{locale.name}</span>
-          <Glyph name="check" size={16} className={selected ? "" : "is-unselected"} />
-        </button>;
-      })}
-      <button type="button" role="menuitemradio" tabIndex={-1}
-        aria-label={t("mode.vis")} aria-checked={vis}
-        onClick={() => {
-          dismiss();
-          setVis(true);
-        }}>
-        <span className="lr-language-mark" aria-hidden="true">✦</span>
-        <span>{t("mode.vis")}</span>
-        <Glyph name="check" size={16} className={vis ? "" : "is-unselected"} />
-      </button>
-    </span>
+      }} />
   </>;
 }

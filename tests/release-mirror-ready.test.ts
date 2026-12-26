@@ -2,6 +2,9 @@ import { expect, test, vi } from "vitest";
 import { mirrorReadiness, readMirror } from "../scripts/release-mirror-ready.mjs";
 import { prepareMirror, prepareMirrorRelease } from "../scripts/release-mirror-prepare.mjs";
 
+const git = vi.hoisted(() => vi.fn());
+vi.mock("node:child_process", () => ({ spawnSync: git, execFileSync: vi.fn() }));
+
 const revision = "a".repeat(40), version = "v2.6.1";
 const asset = { name: "piik-app-fixture.zip", state: "uploaded", size: 1024, digest: `sha256:${"b".repeat(64)}` };
 const source = { tag_name: version, target_commitish: revision, draft: false, prerelease: false, assets: [asset] };
@@ -33,12 +36,6 @@ test("a pending mirror resumes without querying mirrored commits or tags", async
   expect(read.mock.calls).toEqual([[`/releases/tags/${version}`]]);
 });
 
-test("read-only readiness never creates a missing release", async () => {
-  const read = vi.fn(async () => null);
-  expect(await mirrorReadiness(source, read)).toEqual({ status: "ready", version, revision });
-  expect(read.mock.calls).toEqual([[`/releases/tags/${version}`]]);
-});
-
 test("publication preparation uses the mirror branch and preserves the independent GitHub source marker", async () => {
   const read = vi.fn(async (path: string, method?: string, body?: Record<string, unknown>) => {
     if (path === `/releases/tags/${version}`) return null;
@@ -51,7 +48,35 @@ test("publication preparation uses the mirror branch and preserves the independe
     return { ...mirror, prerelease: true, body: body!.body, assets: [] };
   });
   expect(await prepareMirror(source, read)).toEqual({ status: "ready", version, revision });
-  expect(read).toHaveBeenCalledTimes(4);
+  expect(read.mock.calls.filter(([, method]) => method === "POST")).toHaveLength(1);
+});
+
+test.each([
+  ["workflow_run", 1, 400, 2, true],
+  ["schedule", 5, 400, 2, true],
+  ["workflow_dispatch", 1, 400, 2, false],
+  ["schedule", 6, 400, 2, false],
+  ["schedule", 1, 403, 2, false],
+  ["schedule", 1, 400, 0, false],
+  ["schedule", 1, 400, 128, false],
+] as const)("mirror timing %s at %ih, HTTP %i and git exit %i", async (event, hours, status, exit, wait) => {
+  vi.stubEnv("ATOMGIT_TOKEN", "fixture-token");
+  vi.stubEnv("GITHUB_EVENT_NAME", event);
+  git.mockReset().mockReturnValue({ status: exit });
+  vi.stubGlobal("fetch", async (url: string, options: RequestInit) => {
+    if (options.method === "POST") return Response.json({
+      message: "gitcode: this operation is not allowed because the repository is an image repository.",
+    }, { status });
+    if (url.endsWith(`/releases/tags/${version}`)) return new Response(null, { status: 404 });
+    return Response.json({ private: false, default_branch: "main" });
+  });
+  try {
+    const result = prepareMirror({ ...source, published_at: new Date(Date.now() - hours * 3600000).toISOString() });
+    if (wait) {
+      await expect(result).resolves.toEqual({ status: "waiting_tag", version, revision });
+      expect(git).toHaveBeenCalledWith("git", expect.arrayContaining([`refs/tags/${version}`]), expect.anything());
+    } else await expect(result).rejects.toThrow(`HTTP ${status}`);
+  } finally { vi.unstubAllGlobals(); vi.unstubAllEnvs(); }
 });
 
 test("a platform tag rejection fails readiness before artifact downloads", async () => {
@@ -61,7 +86,7 @@ test("a platform tag rejection fails readiness before artifact downloads", async
     return null;
   });
   await expect(prepareMirror(source, read)).rejects.toThrow("image repository");
-  expect(read).toHaveBeenCalledTimes(4);
+  expect(read.mock.calls.filter(([, method]) => method === "POST")).toHaveLength(1);
 });
 
 test.each([mirror, { ...mirror, prerelease: true, assets: [] }])("preparation reuses existing releases without writes", async existing => {

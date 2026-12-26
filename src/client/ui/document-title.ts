@@ -1,29 +1,18 @@
 import { useEffect } from "react";
-import { useRotatingText } from "./use-text-rotation";
 
 const BRAND_TITLE = "Piik";
 
-export function composeDocumentTitle(
-  ...parts: Array<string | null | undefined>
-): string {
-  const detail = parts.filter((part): part is string => Boolean(part));
-  return detail.length > 0
-    ? `${BRAND_TITLE} | ${detail.join(" · ")}`
-    : BRAND_TITLE;
+/** A main window names the one thing it shows, then the product, as in "Document - App".
+ * Tabs and taskbars cut a title from its end, so the part that tells windows apart leads. */
+export function composeDocumentTitle(name?: string | null): string {
+  return name && name !== BRAND_TITLE ? `${name} - ${BRAND_TITLE}` : BRAND_TITLE;
 }
 
-export function useDocumentTitle(
-  parts: Array<string | null | undefined>,
-  variations: readonly string[],
-  context: string,
-): string {
-  const decoration = useRotatingText(variations, context, { rotate: false });
-  const title = composeDocumentTitle(...parts, decoration);
+export function usePageTitle(title: string): void {
   useEffect(() => {
     document.title = title;
     return () => {
       document.title = BRAND_TITLE;
     };
   }, [title]);
-  return title;
 }

@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { parseArgs } from "node:util";
+import { checkAssets, pageAssets, pagesFallbackStatus, pagesOriginStatus } from "./release-pages-origin.mjs";
 
 const { values, positionals } = parseArgs({ options: {
   help: { type: "boolean" }, revision: { type: "string" },
@@ -46,6 +47,8 @@ function websiteHosts() {
 }
 
 async function checkWebsite() {
+  const mode = process.env.PIIK_WEBSITE_ORIGIN ?? "github-pages";
+  assert.ok(["github-pages", "cloudflare-pages"].includes(mode), "Unknown PIIK_WEBSITE_ORIGIN.");
   const configuration = await Promise.all(["http_request_cache_settings", "http_response_headers_transform"].map(async phase => {
     const result = await cloudflare("GET", `/rulesets/phases/${phase}/entrypoint`);
     const rules = result.rules
@@ -62,21 +65,18 @@ async function checkWebsite() {
       assert.equal(response.status, 200, url);
       assert.ok(response.headers.get("cache-control")?.split(",").some(value => value.trim() === "no-cache"), `${url}: HTML must revalidate.`);
       assert.notEqual(response.headers.get("cf-cache-status"), "HIT", `${url}: stale HTML must not remain at the edge.`);
-      const html = await response.text();
-      const assets = [...html.matchAll(/\b(?:src|href)="([^"?#]+\.(?:js|css))"/g)].map(match => new URL(match[1], response.url).href);
-      assert.ok(assets.length > 0, `${url}: no built stylesheet or script references.`);
+      const assets = pageAssets(await response.text(), response.url);
       if (previousAssets) assert.deepEqual(assets, previousAssets, `${host}: root and index.html reference different builds.`);
-      else for (const asset of assets) {
-        const resource = await request(asset);
-        assert.equal(resource.status, 200, asset);
-        assert.match(resource.headers.get("content-type") ?? "", /css|javascript/, asset);
-        await resource.body.cancel();
-      }
+      else await checkAssets(assets, request);
       previousAssets = assets;
       pages.push({ url, cacheControl: response.headers.get("cache-control"), edge: response.headers.get("cf-cache-status"), assets });
     }
   }
-  return { configuration, pages, passed: true };
+  // Successful proxied HTTPS alone says nothing about certificate renewal on Pages.
+  const origin = mode === "cloudflare-pages"
+    ? await pagesFallbackStatus(request, pages[0].assets)
+    : pagesOriginStatus(websiteHosts());
+  return { configuration, pages, visitor: { passed: true }, origin, passed: origin.passed };
 }
 
 async function checkServer() {
@@ -84,9 +84,9 @@ async function checkServer() {
   const args = [...(identity ? ["-i", identity] : []), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", required("PIIK_SSH_TARGET"), "python3 -"];
   const remote = JSON.parse(execFileSync("ssh", args, {
     input: `import json, os, pathlib, subprocess
-p = pathlib.Path('/opt/piik/current')
-state = subprocess.run(['systemctl', 'is-active', 'piik'], capture_output=True, text=True).stdout.strip()
-pid = int(subprocess.check_output(['systemctl', 'show', '--value', '-p', 'MainPID', 'piik']))
+p = pathlib.Path('/opt/piik3/current')
+state = subprocess.run(['systemctl', 'is-active', 'piik3'], capture_output=True, text=True).stdout.strip()
+pid = int(subprocess.check_output(['systemctl', 'show', '--value', '-p', 'MainPID', 'piik3']))
 print(json.dumps({
     'revision': (p / 'REVISION').read_text().strip(),
     'service': state,
@@ -99,11 +99,17 @@ print(json.dumps({
   assert.ok(["http:", "https:"].includes(origin.protocol) && !origin.username && !origin.password, "Use a credential-free Server origin.");
   const response = await request(new URL("/healthz", origin));
   assert.equal(response.status, 200);
-  assert.equal((await response.json()).status, "ok");
+  assert.equal(await response.text(), "piik-channel");
+  // Exercise the same writer as a channel join without creating a guest.
+  const writer = await fetch(new URL("/channel/identity", origin), {
+    redirect: "error", cache: "no-store", signal: AbortSignal.timeout(5_000),
+  });
+  assert.ok(writer.status === 403 && await writer.text() === '{"error":"forbidden"}',
+    "Unexpected channel writer response.");
   assert.equal(remote.service, "active");
   assert.equal(remote.runningPackage, true, "The running binary differs from the current release.");
   if (values.revision) assert.equal(remote.revision, values.revision, "The service is not running the expected release.");
-  return { ...remote, origin: origin.origin, health: true, passed: true };
+  return { ...remote, origin: origin.origin, health: true, channelWriter: true, passed: true };
 }
 
 try {
@@ -116,6 +122,7 @@ try {
     result = { purged: files.length, files };
   }
   console.log(JSON.stringify(result, null, 2));
+  if (result.passed === false) process.exitCode = 1;
 } catch (error) {
   console.error(error.message);
   process.exitCode = 1;

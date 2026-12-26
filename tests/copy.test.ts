@@ -1,69 +1,32 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { initialLanguage, rememberLanguage } from "../site/assets/language.js";
-import { locales, visualTitleFrames } from "../src/client/locales";
-import { createElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
-import { LanguageControl } from "../src/client/components/living/LanguageControl";
+import { locales, primaryLanguages, resolveLang } from "../src/client/locales";
+import { startupCopy } from "../src/client/locales/startup";
 
 import {
-  getTitleFrames,
   isCopyKey,
-  say,
   setCopy,
   t,
   type CopyKey,
 } from "../src/client/ui/copy.ts";
 
 describe("copy catalog", () => {
-  it("keeps Chinese and English direct while visual and extra languages share the third control", () => {
-    for (const selection of [{ lang: "en", vis: false }, { lang: "ko", vis: false }, { lang: "ko", vis: true }] as const) {
-      setCopy(selection);
-      const html = renderToStaticMarkup(createElement(LanguageControl));
-      const track = html.slice(0, html.indexOf('role="menu"'));
-      expect(track.match(/<button /g)).toHaveLength(4);
-      expect(track).toContain('class="lr-lang-extra"');
-      expect(track).toContain('class="lr-lang-more"');
-      expect(track).not.toContain('lr-lang-more is-selected');
-      expect(html.match(/role="menuitemradio"/g)).toHaveLength(4);
-      if (selection.vis) expect(track).toContain("✦");
-      else if (selection.lang === "ko") expect(track).toContain("한");
-      expect(html).toContain(`aria-label="${t(selection.lang, "mode.vis")}" aria-checked="${selection.vis}"`);
-    }
-  });
-  it.each([{ lang: "ja", vis: false, label: "日本語" }, { lang: "en", vis: true, label: "Visual only" }] as const)(
-    "retains the $label shortcut when returning to a primary language", selection => {
-      setCopy(selection);
-      setCopy({ lang: "en", vis: false });
-      const html = renderToStaticMarkup(createElement(LanguageControl));
-      const marker = html.match(/<button[^>]*class="lr-lang-marker[^"]*"[^>]*>/)![0];
-      expect(marker).toContain(`aria-label="${selection.label}"`);
-      expect(marker).toContain('aria-pressed="false"');
-      expect(marker).not.toMatch(/popovertarget=/i);
-      expect(html).toMatch(/class="lr-lang-more"[^>]*popovertarget=/i);
-
-      setCopy(selection);
-      const selected = renderToStaticMarkup(createElement(LanguageControl))
-        .match(/<button[^>]*class="lr-lang-marker[^"]*"[^>]*>/)![0];
-      expect(selected).toContain('aria-pressed="true"');
-      expect(selected).toMatch(/popovertarget=/i);
-    },
-  );
   afterEach(() => {
     vi.unstubAllGlobals();
-    setCopy({ lang: "zh", vis: false });
+    setCopy({ lang: "zh" });
   });
 
   it.each([
-    ["zh-CN", "zh:false"],
-    ["zh-TW", "zh-Hant:false"],
-    ["zh-HK", "zh-Hant:false"],
-    ["zh-SG", "zh:false"],
-    ["zh-Hans", "zh:false"],
-    ["zh-Hant", "zh-Hant:false"],
-    ["zh-Hant-HK", "zh-Hant:false"],
-    ["en-US", "en:false"],
-    ["ja-JP", "ja:false"],
-    [undefined, "en:false"],
+    ["zh-CN", "zh"],
+    ["zh-TW", "zh-Hant"],
+    ["zh-HK", "zh-Hant"],
+    ["zh-SG", "zh"],
+    ["zh-Hans", "zh"],
+    ["zh-Hant", "zh-Hant"],
+    ["zh-Hant-HK", "zh-Hant"],
+    ["en-US", "en"],
+    ["ja-JP", "ja"],
+    [undefined, "en"],
   ])("uses the primary system language on first use: %s", async (language, expected) => {
     vi.resetModules();
     vi.stubGlobal("navigator", { language });
@@ -73,24 +36,23 @@ describe("copy catalog", () => {
       import("react-dom/server"),
     ]);
     function Selection() {
-      const { lang, vis } = useCopy();
-      return `${lang}:${vis}`;
+      const { lang } = useCopy();
+      return lang;
     }
     expect(renderToStaticMarkup(createElement(Selection))).toBe(expected);
   });
 
   it.each([
-    ["zh", "text", "zh:false"],
-    ["en", "vis", "en:true"],
-    ["ja", "vis", "ja:true"],
-    ["zh-Hant", "text", "zh-Hant:false"],
-    ["ko", "text", "ko:false"],
-  ])("keeps an explicit %s/%s choice over the system default", async (lang, mode, expected) => {
+    ["zh", "zh"],
+    ["en", "en"],
+    ["zh-Hant", "zh-Hant"],
+    ["ko", "ko"],
+  ])("keeps an explicit %s choice over the system default", async (lang, expected) => {
     vi.resetModules();
     vi.stubGlobal("navigator", { language: "ja-JP" });
     vi.stubGlobal("window", {
       localStorage: {
-        getItem: (key: string) => key === "piik:ui-lang" ? lang : mode,
+        getItem: (key: string) => key === "piik:ui-lang" ? lang : null,
       },
       addEventListener: () => {},
     });
@@ -100,8 +62,8 @@ describe("copy catalog", () => {
       import("react-dom/server"),
     ]);
     function Selection() {
-      const { lang, vis } = useCopy();
-      return `${lang}:${vis}`;
+      const { lang } = useCopy();
+      return lang;
     }
     expect(renderToStaticMarkup(createElement(Selection))).toBe(expected);
   });
@@ -121,110 +83,113 @@ describe("copy catalog", () => {
     expect(t("zh", "viewer.title", { name: "$&" })).toBe("$& 的屏幕");
   });
 
+  it.each(["zh-Hant", "ja", "ko"] as const)("uses English for a missing %s message", lang => {
+    const key = "common.copied";
+    const translated = locales[lang].copy[key];
+    try {
+      Reflect.deleteProperty(locales[lang].copy, key);
+      expect(t(lang, key)).toBe(locales.en.copy[key]);
+    } finally {
+      locales[lang].copy[key] = translated;
+    }
+  });
+
   it("keeps primary catalogs complete and supplied translations valid", () => {
     const keys = Object.keys(locales.zh.copy) as CopyKey[];
     const placeholders = (value: string) => (value.match(/\{\w+\}/g) ?? []).sort();
-    for (const lang of ["zh", "en"] as const) {
+    for (const lang of primaryLanguages) {
       expect(Object.keys(locales[lang].copy).sort(), lang).toEqual([...keys].sort());
     }
     for (const [lang, locale] of Object.entries(locales)) {
+      for (const [key, value] of Object.entries(startupCopy[lang as keyof typeof startupCopy])) {
+        expect(locale.copy[key as CopyKey], `${lang}: startupCopy drift for ${key}`).toBe(value);
+      }
       for (const [key, value] of Object.entries(locale.copy)) {
         expect(isCopyKey(key), `${lang}: obsolete ${key}`).toBe(true);
         expect(value.trim(), `${lang}: ${key}`).not.toBe("");
         expect(placeholders(value), `${lang}: ${key}`)
           .toEqual(placeholders(locales.zh.copy[key as CopyKey]));
       }
-      for (const frames of Object.values(locale.titleFrames)) {
-        expect(frames.label.trim().length, lang).toBeGreaterThan(0);
-        expect(frames.variations.every((frame: string) => frame.trim().length > 0), lang).toBe(true);
-      }
-      for (const pool of [locale.playful.welcome.map(entry => entry.text), locale.playful.waiting]) {
+      for (const pool of [locale.playful.welcome.map(entry => entry.text), locale.playful.waiting, locale.playful.chat]) {
         expect(pool.every(text => text.trim().length > 0), lang).toBe(true);
         expect(new Set(pool).size, lang).toBe(pool.length);
       }
     }
   });
 
-  it.each(["zh-Hant", "ja", "ko"] as const)("carries %s through selection and App handoff", async lang => {
+  it("resolves scripts before regions and rejects invalid tags", () => {
+    expect(resolveLang("zh-Hans-TW")).toBe("zh");
+    expect(resolveLang("zh-Hant-CN")).toBe("zh-Hant");
+    expect(resolveLang("ko-KR")).toBe("ko");
+    expect(resolveLang("not_a_tag")).toBe("en");
+    expect(resolveLang("fr-CA")).toBe("en");
+  });
+
+  it("synchronizes another tab's language without writing it back", async () => {
     vi.resetModules();
+    let saved = "en";
+    let onStorage: (event: { key: string }) => void = () => {};
+    const setItem = vi.fn();
+    vi.stubGlobal("document", { documentElement: { lang: "en" } });
+    vi.stubGlobal("window", {
+      localStorage: { getItem: () => saved, setItem },
+      addEventListener: (_name: string, listener: typeof onStorage) => { onStorage = listener; },
+    });
+    const copy = await import("../src/client/ui/copy");
+    saved = "zh-Hant";
+    onStorage({ key: "piik:ui-lang" });
+    expect(copy.say("common.copied")).toBe(copy.t("zh-Hant", "common.copied"));
+    expect(document.documentElement.lang).toBe("zh-Hant");
+    expect(setItem).not.toHaveBeenCalled();
+  });
+
+  it("follows the App window without copying its language as a preference", async () => {
+    vi.resetModules();
+    const setItem = vi.fn();
+    vi.stubGlobal("window", {
+      localStorage: { getItem: () => "ja", setItem },
+      addEventListener: () => {},
+    });
+    const copy = await import("../src/client/ui/copy");
+    expect(copy.say("common.copied")).toBe(copy.t("ja", "common.copied"));
+    copy.applyWindowCopy("en");
+    expect(copy.say("common.copied")).toBe(copy.t("en", "common.copied"));
+    expect(copy.hasCopyPreference()).toBe(false);
+    expect(setItem).not.toHaveBeenCalled();
+    copy.setCopy({ lang: "zh" });
+    copy.applyWindowCopy("en");
+    expect(copy.say("common.copied")).toBe(copy.t("zh", "common.copied"));
+    expect(copy.hasCopyPreference()).toBe(true);
+    expect(setItem).toHaveBeenCalledExactlyOnceWith("piik:ui-lang", "zh");
+  });
+
+  it.each(["zh-Hant", "ja", "ko"] as const)("persists and hands off %s", async (lang) => {
+    vi.resetModules();
+    const stored = new Map<string, string>([["piik:ui-lang", lang]]);
     const registry = await import("../src/client/locales");
-    try {
-      const stored = new Map<string, string>([["piik:ui-lang", lang]]);
-      vi.stubGlobal("navigator", { language: "en-US" });
-      vi.stubGlobal("document", { documentElement: { lang: "en" } });
-      vi.stubGlobal("window", {
-        localStorage: {
-          getItem: (key: string) => stored.get(key) ?? null,
-          setItem: (key: string, value: string) => stored.set(key, value),
-        },
-        addEventListener: () => {},
-        location: new URL("https://site.example/"),
-        history: { state: null, replaceState: vi.fn() },
-      });
-      const copy = await import("../src/client/ui/copy");
-      const { clientLaunchURL, takeClientLaunchBootstrap } = await import("../src/client/lib/session");
-
-      expect(registry.resolveLang(registry.locales[lang].tag)).toBe(lang);
-      expect(registry.resolveLang("zh-CN")).toBe("zh");
-      expect(registry.isLang("toString")).toBe(false);
-      expect(copy.currentLang()).toBe(lang);
-      expect(document.documentElement.lang).toBe(registry.locales[lang].tag);
-      expect(copy.t(copy.currentLang(), "common.host")).toBe(locales[lang].copy["common.host"]);
-
-      const presentation = { lang: copy.currentLang(), vis: false, theme: null };
-      window.location.hash = new URL(clientLaunchURL("https://site.example/#piik-client=1", presentation)).hash;
-      expect(takeClientLaunchBootstrap().presentation).toEqual({ ...presentation, explicit: [] });
-      expect(registry.consoleLanguage(presentation.lang, false)).toBe("en");
-      expect(registry.consoleLanguage(presentation.lang, true)).toBe("vis");
-      expect(registry.consoleLanguage("zh", false)).toBe("zh");
-    } finally {
-      vi.resetModules();
-    }
-  });
-
-  it.each(["zh-Hant", "ja", "ko"] as const)("uses the partial %s catalog with English and visual defaults", lang => {
-    expect(t(lang, "common.copied")).toBe(locales[lang].copy["common.copied"]);
-    expect(locales[lang].copy["mode.vis"]).toBeUndefined();
-    expect(t(lang, "mode.vis")).toBe(locales.en.copy["mode.vis"]);
-    expect(getTitleFrames(lang, false, "hostActive")).toBe(locales.en.titleFrames.hostActive);
-    expect(getTitleFrames(lang, true, "hostActive")).toBe(visualTitleFrames.hostActive);
-  });
-
-  it("say() follows the current language", () => {
-    setCopy({ lang: "zh" });
-    expect(say("common.copied")).toBe("已复制");
-    setCopy({ lang: "en" });
-    expect(say("common.copied")).toBe("Copied");
-  });
-
-  it("keeps title variations in the selected content catalog", () => {
-    const zhHost = getTitleFrames("zh", false, "hostActive");
-    const enViewer = getTitleFrames("en", false, "viewerActive");
-    const visualViewer = getTitleFrames("zh", true, "viewerActive");
-
-    expect(zhHost.label).toBe("分享中");
-    expect(zhHost.variations).toContain("小电视上工");
-    expect(enViewer.label).toBe("Watching");
-    expect(enViewer.variations).toContain("Popcorn ready");
-    expect(visualViewer.label).toBe("📺");
-    expect(visualViewer.variations).toContain("🍿");
-    expect(getTitleFrames("zh", false, "hostIdle").variations).toContain("天线在打盹");
-    expect(getTitleFrames("en", false, "viewerWaiting").variations).toContain(
-      "Couch saved you a spot",
-    );
-    expect(getTitleFrames("zh", true, "hostReady").variations).toContain("🍵");
-  });
-
-  it("keeps actionable titles fixed and lets playful pools vary independently", () => {
-    const playful = new Set([
-      "hostActive", "viewerActive", "hostStarting", "hostReady", "hostIdle", "viewerWaiting",
-    ]);
-    for (const catalog of [locales.zh.titleFrames, locales.en.titleFrames, visualTitleFrames]) {
-      for (const [state, frames] of Object.entries(catalog)) {
-        if (!playful.has(state)) expect(frames.variations, state).toEqual([]);
-        expect(new Set(frames.variations).size, state).toBe(frames.variations.length);
-      }
-    }
+    vi.stubGlobal("navigator", { language: "en-US" });
+    vi.stubGlobal("document", { documentElement: { lang: "en" } });
+    vi.stubGlobal("window", {
+      localStorage: {
+        getItem: (key: string) => stored.get(key) ?? null,
+        setItem: (key: string, value: string) => stored.set(key, value),
+      },
+      addEventListener: () => {},
+      location: new URL("https://site.example/"),
+      history: { state: null, replaceState: vi.fn() },
+    });
+    const copy = await import("../src/client/ui/copy");
+    const { clientLaunchURL, takeClientLaunchBootstrap } = await import("../src/client/lib/app-launch");
+    expect(copy.say("common.copied")).toBe(copy.t(lang, "common.copied"));
+    expect(document.documentElement.lang).toBe(registry.locales[lang].tag);
+    const presentation = { lang, theme: null };
+    window.location.hash = new URL(clientLaunchURL("https://site.example/#piik-app=1", presentation)).hash;
+    expect(takeClientLaunchBootstrap()).toEqual({ ...presentation, explicit: [] });
+    expect(registry.chineseOrEnglish(lang)).toBe(lang === "zh-Hant" ? "zh" : "en");
+    const keysBeforeSelection = [...stored.keys()];
+    copy.setCopy({ lang });
+    expect(stored.get("piik:ui-lang")).toBe(lang);
+    expect([...stored.keys()]).toEqual(keysBeforeSelection);
   });
 
   it("keeps the document language aligned with the selected catalog", () => {
@@ -235,6 +200,37 @@ describe("copy catalog", () => {
     expect(documentElement.lang).toBe("en");
     setCopy({ lang: "zh" });
     expect(documentElement.lang).toBe("zh-CN");
+  });
+
+  it("keeps useCopy translator and setter referentially stable across re-renders", async () => {
+    const [{ mountReactDOM }, { act, createElement }, { useCopy }] = await Promise.all([
+      import("./fixtures/react-dom"),
+      import("react"),
+      import("../src/client/ui/copy.ts"),
+    ]);
+    setCopy({ lang: "en" });
+    const { root } = mountReactDOM();
+    const seen: ReturnType<typeof useCopy>[] = [];
+    function Probe({ tick }: { tick: number }) {
+      seen.push(useCopy());
+      return createElement("span", null, tick);
+    }
+    try {
+      await act(() => root.render(createElement(Probe, { tick: 1 })));
+      await act(() => root.render(createElement(Probe, { tick: 2 })));
+      expect(seen).toHaveLength(2);
+      expect(seen[1]).toBe(seen[0]);
+      expect(seen[1].t).toBe(seen[0].t);
+      expect(seen[1].setLang).toBe(seen[0].setLang);
+
+      await act(() => seen[0].setLang("zh"));
+      expect(seen.at(-1)!.lang).toBe("zh");
+      expect(seen.at(-1)!.t).not.toBe(seen[0].t);
+      expect(seen.at(-1)!.setLang).toBe(seen[0].setLang);
+    } finally {
+      await act(() => root.unmount());
+      vi.unstubAllGlobals();
+    }
   });
 });
 
@@ -272,5 +268,220 @@ describe("website language", () => {
     expect(initialLanguage()).toBe("zh-CN");
     expect(() => rememberLanguage("en")).not.toThrow();
     expect(String(replaceState.mock.calls[0]?.[2])).toBe("https://example.test/?preview=1&lang=en#download");
+  });
+});
+
+describe("on-demand locale chunks", () => {
+  afterEach(() => {
+    vi.doUnmock("../src/client/locales/preload-all");
+    vi.doUnmock("../src/client/locales/zh");
+    vi.doUnmock("../src/client/locales/en");
+    vi.doUnmock("../src/client/locales/ja");
+    vi.doUnmock("../src/client/locales/ko");
+    vi.unstubAllGlobals();
+  });
+
+  it("renders startup failure and loading copy in every language without loading any locale chunk", async () => {
+    vi.resetModules();
+    vi.doMock("../src/client/locales/preload-all", () => ({ preloadedLocales: undefined }));
+    const [{ createElement }, { renderToStaticMarkup }, { StartupFailure, PageNotFound }, { PageLoading }, copy] =
+      await Promise.all([
+        import("react"),
+        import("react-dom/server"),
+        import("../src/client/components/living/StartupFailure"),
+        import("../src/client/components/living/WaitingStatus"),
+        import("../src/client/ui/copy"),
+      ]);
+    const location = { hostname: "demo.piik.tv", pathname: "/r/abc" };
+    vi.stubGlobal("window", { top: {}, location });
+    vi.stubGlobal("location", location);
+    for (const [lang, expectedFailed, expectedHelp, expectedLoading] of [
+      ["zh", "页面没能加载", "问题排查", "正在加载"],
+      ["en", "Page couldn’t load", "Troubleshooting", "Loading"],
+      ["zh-Hant", "頁面無法載入", "疑難排解", "正在載入"],
+      ["ja", "ページを読み込めませんでした", "トラブルシューティング", "読み込み中"],
+      ["ko", "페이지를 불러오지 못했어요", "문제 해결", "불러오는 중"],
+    ] as const) {
+      copy.setCopy({ lang });
+      const failureHtml = renderToStaticMarkup(createElement(StartupFailure, { detail: "ChunkLoadError" }));
+      expect(failureHtml).toContain(expectedFailed);
+      expect(failureHtml).toContain(expectedHelp);
+      const notFoundHtml = renderToStaticMarkup(createElement(PageNotFound));
+      expect(notFoundHtml).toContain(expectedHelp);
+      const loadingHtml = renderToStaticMarkup(createElement(PageLoading, { label: "common.loading" }));
+      expect(loadingHtml).toContain(expectedLoading);
+    }
+  });
+
+  it("loads only the active primary chunk, applies last-write-wins on rapid switches, and recovers after offline failure", async () => {
+    vi.resetModules();
+    vi.doMock("../src/client/locales/preload-all", () => ({ preloadedLocales: undefined }));
+    const actualZh = await vi.importActual<typeof import("../src/client/locales/zh")>("../src/client/locales/zh");
+    const actualEn = await vi.importActual<typeof import("../src/client/locales/en")>("../src/client/locales/en");
+    const actualJa = await vi.importActual<typeof import("../src/client/locales/ja")>("../src/client/locales/ja");
+    const actualKo = await vi.importActual<typeof import("../src/client/locales/ko")>("../src/client/locales/ko");
+
+    let resolveJa!: () => void;
+    let failKo = true;
+    const loadedChunks: string[] = [];
+    vi.doMock("../src/client/locales/zh", () => { loadedChunks.push("zh"); return actualZh; });
+    vi.doMock("../src/client/locales/en", () => { loadedChunks.push("en"); return actualEn; });
+    vi.doMock("../src/client/locales/ja", async () => {
+      loadedChunks.push("ja");
+      await new Promise<void>(resolve => { resolveJa = resolve; });
+      return actualJa;
+    });
+    vi.doMock("../src/client/locales/ko", async () => {
+      loadedChunks.push("ko");
+      if (failKo) throw new Error("offline");
+      return actualKo;
+    });
+
+    const saved = new Map<string, string>();
+    vi.stubGlobal("navigator", { language: "zh-CN" });
+    vi.stubGlobal("document", { documentElement: { lang: "zh-CN" } });
+    vi.stubGlobal("window", {
+      localStorage: {
+        getItem: (k: string) => saved.get(k) ?? null,
+        setItem: (k: string, v: string) => saved.set(k, v),
+      },
+      addEventListener: () => {},
+    });
+
+    const copy = await import("../src/client/ui/copy");
+    await copy.ensureCurrentLocale();
+    // Primary zh loads ONLY zh, never en/ja/ko/zh-Hant.
+    expect(loadedChunks).toEqual(["zh"]);
+    expect(copy.say("join.title")).toBe("加入房间");
+    expect(copy.isCopyKey("viewer.reconnect")).toBe(true);
+
+    // Offline failure on ko keeps zh active and does not overwrite persisted language.
+    copy.setCopy({ lang: "ko" });
+    await vi.waitFor(() => expect(loadedChunks).toContain("ko"));
+    await Promise.resolve();
+    expect(copy.say("join.title")).toBe("加入房间");
+    expect(saved.get("piik:ui-lang")).toBeUndefined();
+
+    // Retry ko once back online, while racing a slow ja switch: last switch (ko) wins.
+    failKo = false;
+    copy.setCopy({ lang: "ja" });
+    copy.setCopy({ lang: "ko" });
+    await vi.waitFor(() => expect(saved.get("piik:ui-lang")).toBe("ko"));
+    expect(copy.say("join.title")).toBe(actualKo.ko["join.title"]);
+    expect(document.documentElement.lang).toBe("ko");
+
+    // Late ja completion must NOT overwrite ko.
+    resolveJa();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(copy.say("join.title")).toBe(actualKo.ko["join.title"]);
+    expect(saved.get("piik:ui-lang")).toBe("ko");
+  });
+
+  it("defers explicit preference, window-follow mode, and persistence until the winning locale load succeeds", async () => {
+    vi.resetModules();
+    vi.doMock("../src/client/locales/preload-all", () => ({ preloadedLocales: undefined }));
+    const actualZh = await vi.importActual<typeof import("../src/client/locales/zh")>("../src/client/locales/zh");
+    const actualEn = await vi.importActual<typeof import("../src/client/locales/en")>("../src/client/locales/en");
+    const actualJa = await vi.importActual<typeof import("../src/client/locales/ja")>("../src/client/locales/ja");
+    const actualKo = await vi.importActual<typeof import("../src/client/locales/ko")>("../src/client/locales/ko");
+
+    let failJa = true;
+    let failKo = true;
+    vi.doMock("../src/client/locales/zh", () => actualZh);
+    vi.doMock("../src/client/locales/en", () => actualEn);
+    vi.doMock("../src/client/locales/ja", async () => {
+      if (failJa) throw new Error("offline ja");
+      return actualJa;
+    });
+    vi.doMock("../src/client/locales/ko", async () => {
+      if (failKo) throw new Error("offline ko");
+      return actualKo;
+    });
+
+    const saved = new Map<string, string>();
+    vi.stubGlobal("navigator", { language: "en-US" });
+    vi.stubGlobal("document", { documentElement: { lang: "en" } });
+    vi.stubGlobal("window", {
+      localStorage: {
+        getItem: (k: string) => saved.get(k) ?? null,
+        setItem: (k: string, v: string) => saved.set(k, v),
+      },
+      addEventListener: () => {},
+    });
+
+    const copy = await import("../src/client/ui/copy");
+    await copy.ensureCurrentLocale();
+    expect(copy.hasCopyPreference()).toBe(false);
+
+    // Switching from automatic English to Japanese fails: explicit preference and
+    // windowCopy="chosen" must NOT be set, and storage stays empty.
+    expect(await copy.setCopy({ lang: "ja" })).toBe("failed");
+    expect(copy.hasCopyPreference()).toBe(false);
+    expect(saved.get("piik:ui-lang")).toBeUndefined();
+    expect(copy.say("join.title")).toBe(actualEn.en["join.title"]);
+
+    // Because failed setCopy did not lock windowCopy="chosen", following the App window still works.
+    copy.applyWindowCopy("zh");
+    await vi.waitFor(() => expect(copy.say("join.title")).toBe(actualZh.zh["join.title"]));
+    expect(copy.hasCopyPreference()).toBe(false);
+
+    // Now make a real explicit choice (ja back online): explicit & storage commit on success.
+    failJa = false;
+    expect(await copy.setCopy({ lang: "ja" })).toBe("applied");
+    expect(copy.hasCopyPreference()).toBe(true);
+    expect(saved.get("piik:ui-lang")).toBe("ja");
+
+    // Failed applyWindowCopy in a fresh window must not flip windowCopy to "following".
+    vi.resetModules();
+    vi.doMock("../src/client/locales/preload-all", () => ({ preloadedLocales: undefined }));
+    vi.doMock("../src/client/locales/en", () => actualEn);
+    vi.doMock("../src/client/locales/ko", async () => {
+      if (failKo) throw new Error("offline ko");
+      return actualKo;
+    });
+    saved.set("piik:ui-lang", "en");
+    const copy2 = await import("../src/client/ui/copy");
+    await copy2.ensureCurrentLocale();
+    expect(copy2.hasCopyPreference()).toBe(true);
+    copy2.applyWindowCopy("ko");
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(copy2.hasCopyPreference()).toBe(true);
+    expect(copy2.say("join.title")).toBe(actualEn.en["join.title"]);
+  });
+
+  it("keeps Japanese startup copy when the ja chunk fails after en has already loaded", async () => {
+    vi.resetModules();
+    vi.doMock("../src/client/locales/preload-all", () => ({ preloadedLocales: undefined }));
+    const actualEn = await vi.importActual<typeof import("../src/client/locales/en")>("../src/client/locales/en");
+    vi.doMock("../src/client/locales/en", () => actualEn);
+    vi.doMock("../src/client/locales/ja", async () => {
+      await new Promise(resolve => setTimeout(resolve, 5));
+      throw new Error("ja chunk failed");
+    });
+
+    vi.stubGlobal("navigator", { language: "ja-JP" });
+    vi.stubGlobal("document", { documentElement: { lang: "ja" } });
+    const location = { hostname: "demo.piik.tv", pathname: "/r/abc" };
+    vi.stubGlobal("location", location);
+    vi.stubGlobal("window", {
+      top: {},
+      location,
+      localStorage: { getItem: () => null, setItem: vi.fn() },
+      addEventListener: () => {},
+    });
+
+    const [{ createElement }, { renderToStaticMarkup }, { StartupFailure }, copy] = await Promise.all([
+      import("react"),
+      import("react-dom/server"),
+      import("../src/client/components/living/StartupFailure"),
+      import("../src/client/ui/copy"),
+    ]);
+
+    await expect(copy.ensureCurrentLocale()).rejects.toThrow();
+    expect(copy.t("ja", "startup.failed")).toBe("ページを読み込めませんでした");
+    const html = renderToStaticMarkup(createElement(StartupFailure, { detail: "ja chunk failed" }));
+    expect(html).toContain("ページを読み込めませんでした");
+    expect(html).toContain("トラブルシューティング");
+    expect(html).not.toContain("Page couldn’t load");
   });
 });

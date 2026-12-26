@@ -10,7 +10,11 @@ export type FullscreenVideo = HTMLVideoElement & {
   webkitPresentationMode?: string;
 };
 
+/** A video's own events that can change what videoFullscreenState reports, besides the document's fullscreenchange. */
+export const videoFullscreenEvents = ["loadedmetadata", "webkitbeginfullscreen", "webkitendfullscreen", "webkitpresentationmodechanged"] as const;
+
 export function videoFullscreenState(video: FullscreenVideo) {
+  const document = video.ownerDocument;
   const screen = video.parentElement;
   const pageSupported = Boolean(document.fullscreenEnabled && screen?.requestFullscreen);
   const nativeSupported = typeof (video.webkitEnterFullscreen ?? video.webkitEnterFullScreen) === "function";
@@ -27,6 +31,7 @@ export function videoFullscreenState(video: FullscreenVideo) {
 // Request in the original click stack: fullscreen consumes user activation.
 // Native events, rather than a successful method call, confirm Safari entry.
 export async function toggleVideoFullscreen(video: FullscreenVideo): Promise<void> {
+  const document = video.ownerDocument;
   const screen = video.parentElement;
   const state = videoFullscreenState(video);
   if (screen && document.fullscreenElement === screen) {

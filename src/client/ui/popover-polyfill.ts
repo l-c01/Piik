@@ -1,18 +1,12 @@
 import { apply } from "@oddbird/popover-polyfill/fn";
 
-const openAutoPopover = '[popover="auto"]:popover-open';
-
+// Let the innermost menu handle Escape before the polyfill closes its parents.
 document.addEventListener("keydown", event => {
   if (event.key !== "Escape" || event.defaultPrevented) return;
-  // In Piik, nested auto popovers belong to their containing disclosure.
-  const popover = [...document.querySelectorAll<HTMLElement>(openAutoPopover)]
-    .find(layer => !layer.querySelector(openAutoPopover));
-  if (!popover) return;
-
+  const selector = '[popover="auto"]:popover-open';
+  const top = [...document.querySelectorAll<HTMLElement>(selector)].find(menu => !menu.querySelector(selector));
+  if (!top) return;
   event.preventDefault();
-  if (!event.isComposing) popover.hidePopover();
+  if (!event.isComposing) top.hidePopover();
 });
-
-// Run after component key handlers and before OddBird's document handler,
-// which closes every open auto popover on Escape.
 apply();
