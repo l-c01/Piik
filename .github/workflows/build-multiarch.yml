@@ -37,6 +37,20 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Install documentation dependencies
+        run: npm ci --prefix site/docs
+
+      - name: Prepare shared Web dependencies
+        run: rustup toolchain install 1.91.0 --profile minimal --target wasm32-unknown-unknown
+
+      - uses: ./.github/actions/rust-tool
+        with:
+          tool: wasm-bindgen
+
+      - uses: ./.github/actions/rust-tool
+        with:
+          tool: cargo-about
+
       - name: Build web assets
         run: npm run build:web
         env:
